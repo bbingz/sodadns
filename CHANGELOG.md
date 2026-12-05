@@ -2,6 +2,21 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-05 (Open-source documentation, Issue/PR correspondence, and CI template validation)
+
+- **GitHub Issue Forms & PR Template Correspondence (`.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md`, `CONTRIBUTING.md`, `scripts/ci-check.sh`)**:
+  - Added `.github/ISSUE_TEMPLATE/config.yml` (`blank_issues_enabled: false`, routing security vulnerabilities directly to GitHub Security Advisories per `SECURITY.md` and linking `README.md` troubleshooting).
+  - Added three structured GitHub Issue Forms (`bug_report.yml` `[Bug]:`, `routing_dns.yml` `[Routing]:`, `feature_request.yml` `[Feature]:`) capturing redacted config, `sodadns render --validate` / `sodadns test` output, routing variables, and repository invariant checks.
+  - Added `.github/pull_request_template.md` mapped 1:1 to the three Issue Form categories plus Docs/CI maintenance, enforcing `Closes #` linking, architectural/security invariants, verification reporting (`CHECKS_RUN` / `CHECKS_NOT_RUN`), and docs/changelog updates.
+  - Expanded `scripts/ci-check.sh` Step 5 (`yaml_files`) to syntax-validate `.github/ISSUE_TEMPLATE/*.yml` alongside `deploy/*.yaml` and `.github/workflows/*.yml`.
+- **Documentation (`README.md`, `README.zh-CN.md`, `CONTRIBUTING.md`, `SECURITY.md`)**:
+  - Overhauled English [`README.md`](README.md) with language switcher (`English | 简体中文`), header badges, highlights, table of contents, explicit split-horizon evaluation order, `docker run` + local build instructions alongside both Compose presets, copy-pasteable `/data/custom/*` rule examples, categorized environment variable tables (including exact default pinned DoH `OVERSEAS_UPSTREAMS` and schemeless upstream rejection under `SOCKS5`), observability (including `/api/reload` and `/api/plugins/{tag}/reload|flush`) & AdGuardHome integration guide, Linux ARM64 container benchmark table (`96.1k QPS` warm `A`, `2.17M` queries, `0` errors), and contributing/security/license references.
+  - Added [`README.zh-CN.md`](README.zh-CN.md) as a Simplified Chinese companion guide linking back to canonical English `README.md`.
+  - Added concise [`CONTRIBUTING.md`](CONTRIBUTING.md) (engineering invariants, Issue-to-PR correspondence table, zero-dependency Go rule, local CI/E2E commands, PR checklist) and [`SECURITY.md`](SECURITY.md) (security defaults summary and private vulnerability disclosure via GitHub Security Advisories).
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check covering `deploy/*.yaml`, `.github/workflows/*.yml`, and `.github/ISSUE_TEMPLATE/*.yml`, `actionlint`, working-tree + git-history hygiene); GitHub Issue Form schema & 1:1 Issue-to-PR mapping check PASS; GFM heading anchor & relative-link verification across all Markdown docs PASS (`0` private path/IP/hostname leaks).
+  - `CHECKS_NOT_RUN`: Docker build and live E2E — documentation, GitHub template, and CI YAML-list changes only; no Go, Dockerfile, Compose, or runtime script logic was modified.
+
 ## 2026-12-05 (Pre-release hardening: staged LKG safety, split-horizon isolation, production concurrency, compliance, and clean public history)
 
 - **Custom-File Safety, LKG Boot Recovery, & Hot-Reload Hardening (`cmd/sodadns/`, `internal/render/`, `internal/supervisor/`)**:

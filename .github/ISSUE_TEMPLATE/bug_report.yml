@@ -1,0 +1,96 @@
+name: Bug Report
+description: Report a runtime crash, hot-reload, LKG recovery, container, CLI, or CI/build bug.
+title: "[Bug]: "
+labels:
+  - bug
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for reproducible bugs in `sodadns`, config rendering, process supervision, container runtime, or CI scripts.
+        For split-horizon or custom rule routing problems, use **DNS Routing / Split-Horizon Issue**.
+        For security vulnerabilities, use **GitHub Security Advisories** instead of a public issue (see `SECURITY.md`).
+        English is preferred; if writing in Chinese, include a short English summary.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Controller / CLI (cmd/sodadns)
+        - Config & Sizing (internal/config)
+        - Renderer & Validation (internal/render)
+        - Supervisor & Hot-Reload (internal/supervisor)
+        - Probe / Benchmark (internal/probe)
+        - Docker / Compose / CI
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: SodaDNS Version or Image Tag
+      description: Output of `sodadns version`, container image tag, or commit SHA.
+      placeholder: "v0.1.0 / ghcr.io/bbingz/sodadns:latest / f97d139"
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Host Environment
+      description: OS, architecture, container runtime, and deployment preset.
+      placeholder: "Ubuntu 24.04 linux/amd64, Docker 27.x, deploy/docker-compose.campus.yaml"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Redacted Configuration
+      description: Paste relevant environment variables or Compose excerpt. Redact `SOCKS5` passwords, `API_PASS`, and upstream URL path tokens.
+      render: yaml
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands, file edits, or DNS queries that trigger the bug.
+      placeholder: |
+        1. Start container with ...
+        2. Edit `/data/custom/...`
+        3. Run `sodadns test` or query `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Validation Output and Logs
+      description: Output of `sodadns render --validate`, `sodadns test`, and relevant `docker logs sodadns` lines (redacted).
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I redacted all SOCKS5 credentials, API passwords, private URL tokens, and personal host details.
+          required: true
+        - label: This report does not describe an undisclosed security vulnerability.
+          required: true
+        - label: I checked existing issues and README troubleshooting notes.
+          required: true

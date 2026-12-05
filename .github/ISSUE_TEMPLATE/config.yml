@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/bbingz/sodadns/security/advisories/new
+    about: Do not open a public issue for security bugs. Report ACL bypasses, secret leaks, split-horizon leakage, or privilege issues privately via GitHub Security Advisories (see SECURITY.md).
+  - name: Documentation & Troubleshooting
+    url: https://github.com/bbingz/sodadns#troubleshooting--runtime-notes
+    about: Check README.md (or README.zh-CN.md) for environment variables, custom rule examples, PaoPaoDNS migration, and common port 53 / systemd-resolved fixes.

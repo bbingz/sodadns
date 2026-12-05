@@ -42,7 +42,7 @@ shellcheck "${scripts[@]}"
 echo "shellcheck: ok (${#scripts[@]} scripts)"
 
 step "5/7 Validating YAML syntax"
-yaml_files=(deploy/*.yaml .github/workflows/*.yml)
+yaml_files=(deploy/*.yaml .github/workflows/*.yml .github/ISSUE_TEMPLATE/*.yml)
 if [[ "${#yaml_files[@]}" -eq 0 ]]; then
   echo "no YAML files found to validate" >&2
   exit 1

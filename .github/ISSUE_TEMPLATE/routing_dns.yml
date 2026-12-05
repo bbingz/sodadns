@@ -1,0 +1,89 @@
+name: DNS Routing / Split-Horizon Issue
+description: Report wrong CN/overseas routing, intranet leakage, IPv6/HTTPS policy mismatch, or custom rule behavior.
+title: "[Routing]: "
+labels:
+  - routing
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when a domain resolves through the wrong pipeline, an intranet domain leaks overseas, or `/data/custom/*` rules do not behave as expected.
+        If this exposes a security boundary bypass (such as an ACL bypass), report it privately via **GitHub Security Advisories** (`SECURITY.md`).
+
+  - type: dropdown
+    id: routing_area
+    attributes:
+      label: Routing Area
+      options:
+        - CN vs. Overseas split (CNAUTO / GeoIP / GeoSite)
+        - Local / Intranet isolation (local_domains / unbound_custom.conf)
+        - IPv6 or BLOCK_HTTPS policy
+        - CUSTOM_FORWARD / AUTO_FORWARD / force_forward.txt
+        - force_ttl_rules.txt / hosts.txt / RULES_TTL
+        - SOCKS5 / OVERSEAS_UPSTREAMS / DNSSEC
+        - AdGuardHome or PaoPaoDNS migration
+    validations:
+      required: true
+
+  - type: input
+    id: domain_qtype
+    attributes:
+      label: Affected Domain and Query Type
+      description: Name the exact domain (or redacted example) and record type.
+      placeholder: "example.com A / corp.internal AAAA / service.example HTTPS"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: SodaDNS Version or Image Tag
+      placeholder: "v0.1.0 / ghcr.io/bbingz/sodadns:latest / f97d139"
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Observed Routing Result
+      description: State which upstream should handle the query and what answer/RCODE/TTL you observed instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: env_vars
+    attributes:
+      label: Active Routing Environment Variables
+      description: Include `CNAUTO`, `CNFALL`, `IPV6`, `UNBOUND_IPV6`, `BLOCK_HTTPS`, `DNSSEC`, `ALLOW_CLIENTS`, `CUSTOM_FORWARD`, `AUTO_FORWARD`, `USE_HOSTS`, and redacted `OVERSEAS_UPSTREAMS` / `SOCKS5`.
+      render: yaml
+    validations:
+      required: true
+
+  - type: textarea
+    id: custom_rules
+    attributes:
+      label: Relevant /data/custom/* Rules (Redacted)
+      description: Paste only the lines from `force_cn.txt`, `force_nocn.txt`, `force_forward.txt`, `force_ttl_rules.txt`, `hosts.txt`, or `unbound_custom.conf` involved in this case.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Query and Validation Output
+      description: Paste `dig` (or `nslookup`), `sodadns test`, and `sodadns render --validate` output.
+      render: text
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I redacted all credentials, personal paths, and internal secrets.
+          required: true
+        - label: I ran `sodadns render --validate` and checked container logs for validation or LKG fallback warnings.
+          required: true
