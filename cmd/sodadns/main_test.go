@@ -212,6 +212,12 @@ func TestLoadProbeDefaults(t *testing.T) {
 			{name: "loopback_v6", raw: "::1", set: true, want: "::1"},
 			{name: "bracketed_v6", raw: " [::1] ", set: true, want: "::1"},
 			{name: "invalid_ip", raw: "not-an-ip", set: true, want: "127.0.0.1"},
+			{name: "multi_v4_v6", raw: "127.0.0.1,::1", set: true, want: "127.0.0.1"},
+			{name: "multi_bracketed_v6_first", raw: "[::1],127.0.0.1", set: true, want: "::1"},
+			{name: "multi_lan_dual_stack", raw: "192.168.1.2,fd00::2", set: true, want: "192.168.1.2"},
+			{name: "multi_invalid_wildcard_mix", raw: "0.0.0.0,127.0.0.1", set: true, want: "127.0.0.1"},
+			{name: "multi_invalid_v6_wildcard_mix", raw: "::,::1", set: true, want: "127.0.0.1"},
+			{name: "multi_invalid_empty_segment", raw: "192.168.1.2,", set: true, want: "127.0.0.1"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -808,6 +814,13 @@ func TestTestSubcommand(t *testing.T) {
 		stderr.Reset()
 		if code := runCLI([]string{"test", "--quick"}, &stdout, &stderr); code != 0 {
 			t.Fatalf("test --quick with LISTEN_ADDR=0.0.0.0 expected exit 0, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+
+		t.Setenv("LISTEN_ADDR", "127.0.0.1,::1")
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"test", "--quick"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("test --quick with LISTEN_ADDR=127.0.0.1,::1 expected exit 0, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
 		}
 	})
 

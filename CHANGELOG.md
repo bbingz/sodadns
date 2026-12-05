@@ -2,6 +2,24 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-05 (Multi-address LISTEN_ADDR binding, Closes #3)
+
+- **Multi-Address Parsing & Canonical Accessors (`internal/config/config.go`, `internal/config/config_test.go`)**:
+  - Exported `ParseListenAddrs(raw string)` to parse comma-separated IP literals (supporting optional `[...]` IPv6 brackets, unmapping IPv4-mapped IPv6 addresses, rejecting empty segments and zoned IPs, deduplicating in first-seen order, and rejecting wildcard `0.0.0.0`/`::` mixed with additional addresses to prevent dual-stack `EADDRINUSE` collisions).
+  - Added `Config.ListenAddrs` alongside backward-compatible `Config.ListenAddr` (first normalized IP) and canonical accessors `EffectiveListenIPs()`, `ListenAddresses()`, and `ListenAddress()`.
+- **Multi-Listener Rendering & Isolated Start Probe (`internal/render/oxidns.go`, `internal/render/files.go`, `internal/render/render_test.go`)**:
+  - Updated `RenderOxiDNSConfigWithOptions` to emit `udp_server`/`tcp_server` for index `0` (preserving exact tag compatibility for single-address and wildcard configs) and `udp_server_<n>`/`tcp_server_<n>` for additional listeners, and extended `healthcheck_clients` to include `/32` and `/128` CIDRs for every non-loopback, non-unspecified bound IP.
+  - Reset both `probeCfg.ListenAddr` and `probeCfg.ListenAddrs` to `127.0.0.1` inside `probeOxiDNSStartOnce` so dry-run validation probes an isolated ephemeral loopback port regardless of configured multi-address `LISTEN_ADDR`.
+- **Supervisor Readiness & CLI Probe Defaults (`internal/supervisor/supervisor.go`, `internal/supervisor/supervisor_test.go`, `cmd/sodadns/main.go`, `cmd/sodadns/main_test.go`)**:
+  - Added `oxiDNSProbeAddrs` and updated `startAndVerifyOxiDNS` to verify readiness across every configured listen address under one shared readiness deadline.
+  - Updated `loadProbeDefaults()` to reuse `config.ParseListenAddrs` and target the first parsed address (normalizing unspecified addresses to loopback and falling back to `127.0.0.1` on invalid input).
+- **E2E & Documentation (`scripts/live-e2e.sh`, `README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Extended `dns_query.py` with IPv6 and TCP support and added Stage 19 (`19/19`) to `scripts/live-e2e.sh` verifying read-only non-local multi-address `render --validate`, wildcard-mixing rejection, dual-stack (`127.0.0.1,::1`) UDP/TCP/healthcheck queries, and `sodadns test --quick` explicit and auto-selected targets.
+  - Updated `README.md` and `README.zh-CN.md` to document multi-address `LISTEN_ADDR` syntax, `systemd-resolved` examples, and the 19-stage E2E suite.
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on all 44 embedded `<<'PY'` blocks in `scripts/live-e2e.sh` + IPv6 UDP/TCP `dns_query.py` smoke + Markdown link/anchor verification PASS.
+  - `CHECKS_NOT_RUN`: Local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; verified by GitHub Actions CI `live-e2e` on PR).
+
 ## 2026-12-05 (Go-supervised verified rule updater, configurable mirrors, and SIGUSR1 trigger, Closes #2)
 
 - **Configurable Rule Mirror URLs & Schedule (`internal/config/config.go`, `internal/config/config_test.go`)**:

@@ -199,6 +199,7 @@ type Config struct {
 	TZ                     string
 	DNSPort                int
 	ListenAddr             string
+	ListenAddrs            []string
 	AllowClients           []string
 	UnboundPort            int
 	UnboundIPv6            bool
@@ -238,12 +239,33 @@ type Config struct {
 	Sizing                 Sizing
 }
 
-func (c Config) ListenAddress() string {
-	port := strconv.Itoa(c.DNSPort)
-	if c.ListenAddr == "" {
-		return ":" + port
+func (c Config) EffectiveListenIPs() []string {
+	if len(c.ListenAddrs) > 0 {
+		out := make([]string, len(c.ListenAddrs))
+		copy(out, c.ListenAddrs)
+		return out
 	}
-	return net.JoinHostPort(c.ListenAddr, port)
+	if c.ListenAddr != "" {
+		return []string{c.ListenAddr}
+	}
+	return nil
+}
+
+func (c Config) ListenAddresses() []string {
+	port := strconv.Itoa(c.DNSPort)
+	ips := c.EffectiveListenIPs()
+	if len(ips) == 0 {
+		return []string{":" + port}
+	}
+	addrs := make([]string, len(ips))
+	for i, ip := range ips {
+		addrs[i] = net.JoinHostPort(ip, port)
+	}
+	return addrs
+}
+
+func (c Config) ListenAddress() string {
+	return c.ListenAddresses()[0]
 }
 
 func Load(res SystemResources) (Config, error) {
@@ -297,11 +319,14 @@ func LoadFromEnv(lookup func(string) (string, bool), res SystemResources) (Confi
 		return Config{}, err
 	}
 	if raw, ok := env.get("LISTEN_ADDR"); ok {
-		addr, err := parseListenIP("LISTEN_ADDR", raw)
+		addrs, err := ParseListenAddrs(raw)
 		if err != nil {
 			return Config{}, err
 		}
-		cfg.ListenAddr = addr
+		if len(addrs) > 0 {
+			cfg.ListenAddrs = addrs
+			cfg.ListenAddr = addrs[0]
+		}
 	}
 	if raw, ok := env.get("ALLOW_CLIENTS"); ok {
 		clients, err := parseAllowClients(raw)
@@ -740,8 +765,52 @@ func parsePort(raw string) (int, error) {
 	return p, nil
 }
 
+func ParseListenAddrs(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	hasUnspecified := false
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			return nil, &ValidationError{
+				Field:   "LISTEN_ADDR",
+				Value:   raw,
+				Message: "must not contain empty address elements",
+			}
+		}
+		addr, err := parseListenIP("LISTEN_ADDR", item)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		if ip, err := netip.ParseAddr(addr); err == nil && ip.IsUnspecified() {
+			hasUnspecified = true
+		}
+		out = append(out, addr)
+	}
+	if len(out) > 1 && hasUnspecified {
+		return nil, &ValidationError{
+			Field:   "LISTEN_ADDR",
+			Value:   raw,
+			Message: "cannot combine wildcard address with additional listen addresses",
+		}
+	}
+	return out, nil
+}
+
 func parseListenIP(field, raw string) (string, error) {
-	trimmed := strings.TrimPrefix(strings.TrimSuffix(raw, "]"), "[")
+	trimmed := raw
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		trimmed = trimmed[1 : len(trimmed)-1]
+	}
 	ip, err := netip.ParseAddr(trimmed)
 	if err != nil || ip.Zone() != "" {
 		return "", &ValidationError{

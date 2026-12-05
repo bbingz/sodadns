@@ -355,8 +355,8 @@ func (s *Supervisor) startAndVerifyOxiDNS(ctx context.Context, logOut io.Writer)
 	if checkFn == nil {
 		return next, nil
 	}
-	addr := oxiDNSProbeAddr(s.cfg)
-	if err := s.waitChildReady(ctx, next, addr, checkFn, "oxidns"); err != nil {
+	addrs := oxiDNSProbeAddrs(s.cfg)
+	if err := s.waitChildReadyAddrs(ctx, next, addrs, checkFn, "oxidns"); err != nil {
 		next.stop(s.shutdownTimeout())
 		return nil, err
 	}
@@ -370,10 +370,36 @@ func (s *Supervisor) waitChildReady(
 	readyCheck func(ctx context.Context, addr string) error,
 	name string,
 ) error {
-	timeout := s.readyTimeout()
-	interval := s.readyInterval()
+	return s.waitChildReadyAddrs(ctx, child, []string{addr}, readyCheck, name)
+}
 
+func (s *Supervisor) waitChildReadyAddrs(
+	ctx context.Context,
+	child *childProcess,
+	addrs []string,
+	readyCheck func(ctx context.Context, addr string) error,
+	name string,
+) error {
+	timeout := s.readyTimeout()
 	deadline := time.Now().Add(timeout)
+	for _, addr := range addrs {
+		if err := s.waitChildAddrReady(ctx, child, addr, readyCheck, name, timeout, deadline); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Supervisor) waitChildAddrReady(
+	ctx context.Context,
+	child *childProcess,
+	addr string,
+	readyCheck func(ctx context.Context, addr string) error,
+	name string,
+	timeout time.Duration,
+	deadline time.Time,
+) error {
+	interval := s.readyInterval()
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
@@ -471,22 +497,28 @@ func DefaultOxiDNSReadyCheck(ctx context.Context, addr string) error {
 	return DefaultReadyCheck(ctx, addr)
 }
 
-func oxiDNSProbeAddr(cfg config.Config) string {
-	host := cfg.ListenAddr
-	if host == "" {
-		host = "127.0.0.1"
-	} else if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
-		if ip.Is6() {
-			host = "::1"
-		} else {
-			host = "127.0.0.1"
-		}
-	}
+func oxiDNSProbeAddrs(cfg config.Config) []string {
 	port := cfg.DNSPort
 	if port <= 0 {
 		port = 53
 	}
-	return net.JoinHostPort(host, strconv.Itoa(port))
+	portStr := strconv.Itoa(port)
+	ips := cfg.EffectiveListenIPs()
+	if len(ips) == 0 {
+		return []string{net.JoinHostPort("127.0.0.1", portStr)}
+	}
+	addrs := make([]string, 0, len(ips))
+	for _, host := range ips {
+		if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
+			if ip.Is6() {
+				host = "::1"
+			} else {
+				host = "127.0.0.1"
+			}
+		}
+		addrs = append(addrs, net.JoinHostPort(host, portStr))
+	}
+	return addrs
 }
 
 func (s *Supervisor) unboundReadyCheck() func(ctx context.Context, addr string) error {

@@ -218,9 +218,9 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 | --- | --- | --- |
 | `TZ` | `Asia/Shanghai` | Timezone for logs and scheduled rule updates (`04:15` local time). |
 | `DNSPORT` | `53` | Frontend UDP and TCP listen port. |
-| `LISTEN_ADDR` | empty (`:53`) | Optional IP literal to bind (e.g. `127.0.0.1` or a LAN IP). Automatically honored by `sodadns test` and `sodadns bench`. |
+| `LISTEN_ADDR` | empty (`:53`) | Optional IP literal or comma-separated IP list to bind (e.g. `127.0.0.1`, `127.0.0.1,192.168.1.2`, or `192.168.1.2,fd00::2`; deduplicated in order; cannot combine `0.0.0.0` or `::` with additional addresses). `sodadns test` and `sodadns bench` default to the first configured address. |
 | `UNBOUND_PORT` | `5301` | Internal loopback UDP/TCP port for Unbound (must differ from `DNSPORT`). |
-| `ALLOW_CLIENTS` | `127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10` | Comma-separated client IPs or CIDRs allowed to query SodaDNS (all others receive `REFUSED`). Set `any` or `all` to disable the ACL. Loopback (`127.0.0.0/8`, `::1/128`) and the bound `LISTEN_ADDR` remain permitted solely for `localhost. A` container healthchecks and readiness probes. |
+| `ALLOW_CLIENTS` | `127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10` | Comma-separated client IPs or CIDRs allowed to query SodaDNS (all others receive `REFUSED`). Set `any` or `all` to disable the ACL. Loopback (`127.0.0.0/8`, `::1/128`) and the bound `LISTEN_ADDR` address(es) remain permitted solely for `localhost. A` container healthchecks and readiness probes. |
 
 ### Split-Horizon, IPv6 & Upstream Routing
 
@@ -345,11 +345,11 @@ Legacy `kkkgo/PaoPaoDNS` stored user files directly under `/data/`. SodaDNS keep
 
 On hosts running `systemd-resolved`, the stub listener binds `127.0.0.53:53`, preventing SodaDNS from binding `0.0.0.0:53` in `network_mode: host`. Choose one of two fixes:
 
-1. **Bind SodaDNS to your LAN IP only** (keeps `systemd-resolved` intact):
+1. **Bind SodaDNS to specific IP(s)** (keeps `systemd-resolved` intact; accepts a single IP or a comma-separated list such as `127.0.0.1,192.168.1.2` or `192.168.1.2,fd00::2`, without mixing wildcard `0.0.0.0`/`::`):
 
 ```yaml
 environment:
-  LISTEN_ADDR: "192.168.1.2"
+  LISTEN_ADDR: "127.0.0.1,192.168.1.2"
   DNSPORT: "53"
 ```
 
@@ -388,7 +388,7 @@ Run the full local CI gate (zero Docker required — `gofmt`, native + `linux/am
 ./scripts/ci-check.sh
 ```
 
-Run the 18-stage live end-to-end verification suite against real Unbound and OxiDNS binaries:
+Run the 19-stage live end-to-end verification suite against real Unbound and OxiDNS binaries:
 
 ```sh
 ./scripts/live-e2e.sh

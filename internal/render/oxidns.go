@@ -131,7 +131,7 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 		b.WriteString("    type: ip_set\n")
 		b.WriteString("    args:\n")
 		b.WriteString("      ips:\n")
-		for _, cidr := range healthcheckClientCIDRs(cfg.ListenAddr) {
+		for _, cidr := range healthcheckClientCIDRs(cfg.EffectiveListenIPs()) {
 			fmt.Fprintf(&b, "        - %s\n", yamlQuote(cidr))
 		}
 		b.WriteByte('\n')
@@ -686,18 +686,27 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 		b.WriteString("      - exec: goto resolve_unclassified\n\n")
 	}
 
-	listen := yamlQuote(cfg.ListenAddress())
-	b.WriteString("  - tag: udp_server\n")
-	b.WriteString("    type: udp_server\n")
-	b.WriteString("    args:\n")
-	b.WriteString("      entry: main_sequence\n")
-	fmt.Fprintf(&b, "      listen: %s\n\n", listen)
+	for i, addr := range cfg.ListenAddresses() {
+		udpTag := "udp_server"
+		tcpTag := "tcp_server"
+		if i > 0 {
+			udpTag = fmt.Sprintf("udp_server_%d", i)
+			tcpTag = fmt.Sprintf("tcp_server_%d", i)
+			b.WriteByte('\n')
+		}
+		listen := yamlQuote(addr)
+		fmt.Fprintf(&b, "  - tag: %s\n", udpTag)
+		b.WriteString("    type: udp_server\n")
+		b.WriteString("    args:\n")
+		b.WriteString("      entry: main_sequence\n")
+		fmt.Fprintf(&b, "      listen: %s\n\n", listen)
 
-	b.WriteString("  - tag: tcp_server\n")
-	b.WriteString("    type: tcp_server\n")
-	b.WriteString("    args:\n")
-	b.WriteString("      entry: main_sequence\n")
-	fmt.Fprintf(&b, "      listen: %s\n", listen)
+		fmt.Fprintf(&b, "  - tag: %s\n", tcpTag)
+		b.WriteString("    type: tcp_server\n")
+		b.WriteString("    args:\n")
+		b.WriteString("      entry: main_sequence\n")
+		fmt.Fprintf(&b, "      listen: %s\n", listen)
+	}
 
 	return b.String()
 }
@@ -733,23 +742,39 @@ func writeMinPositiveTTLStep(b *strings.Builder, enabled bool) {
 	b.WriteString("        exec: \"$ttl_min_positive\"\n")
 }
 
-func healthcheckClientCIDRs(listenAddr string) []string {
+func healthcheckClientCIDRs(listenIPs []string) []string {
 	out := []string{"127.0.0.0/8", "::1/128"}
-	if listenAddr == "" {
-		return out
+	seen := map[string]struct{}{
+		"127.0.0.0/8": {},
+		"::1/128":     {},
 	}
-	ip, err := netip.ParseAddr(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(listenAddr), "]"), "["))
-	if err != nil {
-		return out
-	}
-	ip = ip.Unmap()
-	if ip.IsLoopback() || ip.IsUnspecified() {
-		return out
-	}
-	if ip.Is4() {
-		out = append(out, ip.String()+"/32")
-	} else {
-		out = append(out, ip.String()+"/128")
+	for _, listenAddr := range listenIPs {
+		trimmed := strings.TrimSpace(listenAddr)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			trimmed = trimmed[1 : len(trimmed)-1]
+		}
+		ip, err := netip.ParseAddr(trimmed)
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		var cidr string
+		if ip.Is4() {
+			cidr = ip.String() + "/32"
+		} else {
+			cidr = ip.String() + "/128"
+		}
+		if _, dup := seen[cidr]; dup {
+			continue
+		}
+		seen[cidr] = struct{}{}
+		out = append(out, cidr)
 	}
 	return out
 }
