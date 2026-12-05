@@ -110,14 +110,19 @@ func ParseUnboundCustomLocalDomainsWithBaseDir(path, baseDir string) []string {
 
 	parseUnboundCustomFile(path, baseDir, 0, visited, localZones, privateOwners, domainRules)
 
-	outSet := make(map[string]struct{}, len(domainRules)+len(privateOwners))
+	outSet := make(map[string]struct{}, len(domainRules)+len(localZones)+len(privateOwners))
 	for rule := range domainRules {
 		outSet[rule] = struct{}{}
+	}
+	for zone, zoneType := range localZones {
+		if classifyLocalZoneType(zoneType) == localZonePureBlocking {
+			outSet["domain:"+zone] = struct{}{}
+		}
 	}
 	for owner := range privateOwners {
 		coveredByAuthZone := false
 		for zone, zoneType := range localZones {
-			if !isAuthoritativeLocalZoneType(zoneType) {
+			if classifyLocalZoneType(zoneType) == localZoneNonAuthoritative {
 				continue
 			}
 			if owner == zone || strings.HasSuffix(owner, "."+zone) {
@@ -250,14 +255,30 @@ func parseUnboundCustomFile(
 	}
 }
 
-func isAuthoritativeLocalZoneType(zoneType string) bool {
-	switch strings.ToLower(strings.TrimSpace(zoneType)) {
-	case "static", "redirect", "deny", "refuse", "inform_redirect", "inform_deny",
-		"always_deny", "always_refuse", "always_nxdomain", "always_nodata", "always_null":
-		return true
-	default:
-		return false
-	}
+type localZonePolicy uint8
+
+const (
+	localZoneNonAuthoritative localZonePolicy = iota
+	localZoneDataBacked
+	localZonePureBlocking
+)
+
+var localZonePolicies = map[string]localZonePolicy{
+	"static":          localZoneDataBacked,
+	"redirect":        localZoneDataBacked,
+	"inform_redirect": localZoneDataBacked,
+	"deny":            localZonePureBlocking,
+	"refuse":          localZonePureBlocking,
+	"inform_deny":     localZonePureBlocking,
+	"always_deny":     localZonePureBlocking,
+	"always_refuse":   localZonePureBlocking,
+	"always_nxdomain": localZonePureBlocking,
+	"always_nodata":   localZonePureBlocking,
+	"always_null":     localZonePureBlocking,
+}
+
+func classifyLocalZoneType(zoneType string) localZonePolicy {
+	return localZonePolicies[strings.ToLower(strings.TrimSpace(zoneType))]
 }
 
 func stripUnboundComment(line string) string {

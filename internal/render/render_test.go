@@ -1541,6 +1541,117 @@ stub-zone:
 	}
 }
 
+func TestParseUnboundCustomPureBlockingLocalZones(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "unbound_custom.conf")
+	content := `
+server:
+  local-zone: "nx.example." always_nxdomain
+  local-zone: "nodata.example." always_nodata
+  local-zone: "null.example." always_null
+  local-zone: "aref.example." always_refuse
+  local-zone: "adeny.example." always_deny
+  local-zone: "deny.example." deny
+  local-zone: "refuse.example." refuse
+  local-zone: "ideny.example." inform_deny
+  local-zone: "canceled.example." always_nxdomain
+  local-zone: "canceled.example." transparent
+  local-zone: "." always_nxdomain
+  local-zone: "bare-static.example." static
+  local-zone: "bare-redirect.example." redirect
+  local-zone: "bare-inform-redirect.example." inform_redirect
+  local-zone: "public-mock.example." static
+  local-data: "public-mock.example. 60 IN A 93.184.216.34"
+`
+	mustWrite(t, path, content)
+
+	got := ParseUnboundCustomLocalDomains(path)
+	want := []string{
+		"domain:adeny.example",
+		"domain:aref.example",
+		"domain:deny.example",
+		"domain:ideny.example",
+		"domain:nodata.example",
+		"domain:null.example",
+		"domain:nx.example",
+		"domain:refuse.example",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ParseUnboundCustomLocalDomains() = %v, want %v", got, want)
+	}
+}
+
+func TestRenderOxiDNSLocalDomainExps(t *testing.T) {
+	res := config.SystemResources{CPUs: 2, MemoryMB: 2048, NofileSoft: 65536, NofileHard: 65536, GOOS: "linux"}
+	cfg := baseTestConfig(t, nil, res)
+	got := RenderOxiDNSConfig(cfg)
+
+	start := strings.Index(got, "  - tag: local_domains\n")
+	if start < 0 {
+		t.Fatalf("missing local_domains plugin in rendered config")
+	}
+	rest := got[start:]
+	end := strings.Index(rest, "\n\n")
+	if end < 0 {
+		t.Fatalf("missing terminator for local_domains block")
+	}
+	block := rest[:end]
+
+	seen := make(map[string]int)
+	for _, line := range strings.Split(block, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, `- "`) || !strings.HasSuffix(trimmed, `"`) {
+			continue
+		}
+		exp := strings.TrimSuffix(strings.TrimPrefix(trimmed, `- "`), `"`)
+		seen[exp]++
+		if seen[exp] > 1 {
+			t.Fatalf("duplicate local_domains entry %q", exp)
+		}
+	}
+
+	required := []string{
+		"domain:lan",
+		"domain:local",
+		"domain:home.arpa",
+		"domain:invalid",
+		"domain:internal",
+		"domain:localhost",
+		"domain:10.in-addr.arpa",
+		"domain:127.in-addr.arpa",
+		"domain:254.169.in-addr.arpa",
+		"domain:168.192.in-addr.arpa",
+		"domain:c.f.ip6.arpa",
+		"domain:d.f.ip6.arpa",
+		"domain:8.e.f.ip6.arpa",
+		"domain:9.e.f.ip6.arpa",
+		"domain:a.e.f.ip6.arpa",
+		"domain:b.e.f.ip6.arpa",
+	}
+	for i := 16; i <= 31; i++ {
+		required = append(required, fmt.Sprintf("domain:%d.172.in-addr.arpa", i))
+	}
+	for i := 64; i <= 127; i++ {
+		required = append(required, fmt.Sprintf("domain:%d.100.in-addr.arpa", i))
+	}
+	for _, exp := range required {
+		if seen[exp] != 1 {
+			t.Errorf("expected local_domains to contain %q once, got count %d", exp, seen[exp])
+		}
+	}
+
+	forbidden := []string{
+		"domain:15.172.in-addr.arpa",
+		"domain:32.172.in-addr.arpa",
+		"domain:63.100.in-addr.arpa",
+		"domain:128.100.in-addr.arpa",
+	}
+	for _, exp := range forbidden {
+		if seen[exp] != 0 {
+			t.Errorf("expected local_domains NOT to contain out-of-range zone %q", exp)
+		}
+	}
+}
+
 func TestRound2StagingLKGAndLowFDFloor(t *testing.T) {
 	lowFD := config.SystemResources{CPUs: 4, MemoryMB: 1024, NofileSoft: 256, NofileHard: 256, GOOS: "linux"}
 	cfgLow := baseTestConfig(t, map[string]string{"UNBOUND_THREADS": "4"}, lowFD)

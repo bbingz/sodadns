@@ -1711,15 +1711,17 @@ echo "(c) valid force_ttl_rules.txt restarted oxidns cleanly (${NOAPI_OXI_PID} -
 stop_clean_and_verify "${NOAPI_PID}" "${NOAPI_RUN_DIR}" "sodadns API_ENABLE=no WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes under default API_ENABLE=no verified."
 
-step "17/17 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, and RR-P2-1 private-IP local preservation"
+step "17/17 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
 read -r LKG_DNS_PORT LKG_UB_PORT < <(alloc_ports tcpudp tcpudp)
 LKG_DATA_DIR="${WORK_DIR}/lkg-data"
 LKG_RUN_DIR="${WORK_DIR}/lkg-run"
 mkdir -p "${LKG_DATA_DIR}/custom" "${LKG_RUN_DIR}"
 cp -a "${SEED_CUSTOM_DIR}/." "${LKG_DATA_DIR}/custom/"
+printf 'domain:blocked-local.example\n' >> "${LKG_DATA_DIR}/custom/force_nocn.txt"
 cat >> "${LKG_DATA_DIR}/custom/unbound_custom.conf" <<'EOF'
   local-zone: "corp-priv.example." static
   local-data: "nas.corp-priv.example. 60 IN A 192.168.1.50"
+  local-zone: "blocked-local.example." always_nxdomain
 EOF
 
 DATA_DIR="${LKG_DATA_DIR}" \
@@ -1761,6 +1763,28 @@ assert res["rcode"] == 0 and "192.168.1.50" in res["ips"], f"expected 192.168.1.
 assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "private-IP unbound_custom.conf record leaked to overseas mock"
 PY
 echo "(a) unbound_custom.conf private-IP domain stayed local with 0 overseas queries: ${priv_res}"
+
+ov_before_block="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+block_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${LKG_DNS_PORT}" sub.blocked-local.example A)"
+ov_after_block="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+python3 - "${block_res}" "${ov_before_block}" "${ov_after_block}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 3, f"expected NXDOMAIN for pure-blocking local-zone: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "pure-blocking local-zone leaked to overseas mock despite force_nocn"
+PY
+echo "(a2) pure-blocking local-zone stayed local ahead of force_nocn with 0 overseas queries: ${block_res}"
+
+ov_before_cgnat="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+cgnat_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${LKG_DNS_PORT}" 1.0.64.100.in-addr.arpa PTR)"
+ov_after_cgnat="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+python3 - "${cgnat_res}" "${ov_before_cgnat}" "${ov_after_cgnat}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 3, f"expected local NXDOMAIN for CGNAT PTR: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "CGNAT reverse PTR leaked to overseas mock"
+PY
+echo "(a3) CGNAT reverse zone PTR stayed local with 0 overseas queries: ${cgnat_res}"
 
 printf 'not-an-ip clobber-test.lan\n' >> "${LKG_DATA_DIR}/custom/hosts.txt"
 lkg_bad_logged=0
