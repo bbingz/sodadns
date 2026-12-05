@@ -2756,3 +2756,141 @@ func TestSupervisorWatchUnboundLocalSyncPendingAndAPIOnDecoupling(t *testing.T) 
 		}
 	})
 }
+
+func TestMultiListenAddrReadiness(t *testing.T) {
+	t.Run("probe_addrs_normalization", func(t *testing.T) {
+		cases := []struct {
+			name string
+			cfg  config.Config
+			want []string
+		}{
+			{
+				name: "empty_default",
+				cfg:  config.Config{DNSPort: 5353},
+				want: []string{"127.0.0.1:5353"},
+			},
+			{
+				name: "legacy_single_listen_addr",
+				cfg:  config.Config{DNSPort: 5353, ListenAddr: "192.0.2.10"},
+				want: []string{"192.0.2.10:5353"},
+			},
+			{
+				name: "unspecified_v4",
+				cfg:  config.Config{DNSPort: 5353, ListenAddr: "0.0.0.0", ListenAddrs: []string{"0.0.0.0"}},
+				want: []string{"127.0.0.1:5353"},
+			},
+			{
+				name: "unspecified_v6",
+				cfg:  config.Config{DNSPort: 5353, ListenAddr: "::", ListenAddrs: []string{"::"}},
+				want: []string{"[::1]:5353"},
+			},
+			{
+				name: "multi_dual_stack",
+				cfg: config.Config{
+					DNSPort:     5353,
+					ListenAddr:  "127.0.0.1",
+					ListenAddrs: []string{"127.0.0.1", "192.0.2.10", "::1"},
+				},
+				want: []string{"127.0.0.1:5353", "192.0.2.10:5353", "[::1]:5353"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := oxiDNSProbeAddrs(tc.cfg)
+				if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+					t.Fatalf("oxiDNSProbeAddrs() = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("checks_every_listen_addr_and_fails_if_second_unreachable", func(t *testing.T) {
+		newSup := func(t *testing.T, check func(ctx context.Context, addr string) error) (*Supervisor, *syncBuffer) {
+			t.Helper()
+			tmp := t.TempDir()
+			runDir := filepath.Join(tmp, "run")
+			paths := render.RenderedPaths{
+				UnboundConf: filepath.Join(runDir, "unbound.conf"),
+				OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+				StagedDir:   filepath.Join(runDir, "custom"),
+			}
+			writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+			writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+			seedEmptyCustomFiles(t, paths.StagedDir)
+
+			cfg := config.Config{
+				DNSPort:     15353,
+				ListenAddr:  "127.0.0.1",
+				ListenAddrs: []string{"127.0.0.1", "::1"},
+				UnboundPort: 15301,
+				WatchCustom: false,
+				Paths: config.Paths{
+					DataDir:    filepath.Join(tmp, "data"),
+					CustomDir:  filepath.Join(tmp, "custom"),
+					RunDir:     runDir,
+					RulesDir:   filepath.Join(tmp, "rules"),
+					UnboundBin: helperBinPath,
+					OxiDNSBin:  helperBinPath,
+				},
+			}
+			var logBuf syncBuffer
+			sup := New(cfg, paths, &logBuf)
+			sup.ReadyCheck = func(context.Context, string) error { return nil }
+			sup.OxiDNSReadyCheck = check
+			sup.ReadyTimeout = 250 * time.Millisecond
+			sup.ReadyInterval = 20 * time.Millisecond
+			sup.ShutdownTimeout = 2 * time.Second
+			return sup, &logBuf
+		}
+
+		t.Run("all_addrs_ready", func(t *testing.T) {
+			var (
+				mu     sync.Mutex
+				probed []string
+			)
+			sup, _ := newSup(t, func(_ context.Context, addr string) error {
+				mu.Lock()
+				probed = append(probed, addr)
+				mu.Unlock()
+				return nil
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			errCh := make(chan error, 1)
+			go func() { errCh <- sup.Run(ctx) }()
+			cleanupSupervisor(t, cancel, errCh)
+
+			waitForCondition(t, 2*time.Second, "both listen addrs probed", func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(probed) >= 2
+			})
+			cancel()
+			if err := <-errCh; err != nil {
+				t.Fatalf("expected clean shutdown, got: %v", err)
+			}
+			mu.Lock()
+			got := append([]string(nil), probed...)
+			mu.Unlock()
+			want := []string{"127.0.0.1:15353", "[::1]:15353"}
+			if strings.Join(got, ",") != strings.Join(want, ",") {
+				t.Fatalf("OxiDNSReadyCheck probed %v, want %v", got, want)
+			}
+		})
+
+		t.Run("second_addr_unreachable_fails_startup", func(t *testing.T) {
+			sup, _ := newSup(t, func(_ context.Context, addr string) error {
+				if addr == "[::1]:15353" {
+					return errors.New("connection refused on second listener")
+				}
+				return nil
+			})
+			err := sup.Run(context.Background())
+			if err == nil {
+				t.Fatalf("expected startup readiness failure when second address is unreachable")
+			}
+			if !strings.Contains(err.Error(), "[::1]:15353") {
+				t.Fatalf("expected error naming unreachable second address [::1]:15353, got: %v", err)
+			}
+		})
+	})
+}

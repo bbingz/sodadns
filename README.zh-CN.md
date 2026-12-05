@@ -176,7 +176,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DNSPORT` / `LISTEN_ADDR` | `53` / 空 | 监听端口与可选绑定 IP（宿主机跑 `systemd-resolved` 时建议显式指定内网 IP）。 |
+| `DNSPORT` / `LISTEN_ADDR` | `53` / 空 | 监听端口与可选绑定 IP（支持逗号分隔多地址，如 `127.0.0.1,192.168.1.2` 或 `192.168.1.2,fd00::2`，禁止与 `0.0.0.0`/`::` 混用；宿主机跑 `systemd-resolved` 时建议显式指定本地与内网 IP；`sodadns test`/`bench` 默认探测首个地址）。 |
 | `UNBOUND_PORT` | `5301` | 内部 Unbound 环回端口（须不同于 `DNSPORT`）。 |
 | `ALLOW_CLIENTS` | 环回 + RFC1918 + CGNAT + ULA + 链路本地 | 允许查询的客户端 IP/CIDR 列表（其余 `REFUSED`）；填 `any` 关闭 ACL。 |
 | `CNAUTO` / `CNFALL` | `yes` / `no` | 开启中国分流；`CNFALL=yes` 时国内递归超时回退 `CN_FALLBACK_UPSTREAMS`（`223.5.5.5,119.29.29.29`）。 |
@@ -212,7 +212,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 ## 常见排错与运行注意事项
 
-- **Ubuntu/Debian 53 端口被 `systemd-resolved` 占用**：通过 `LISTEN_ADDR` 仅绑定内网 IP（推荐），或在 `/etc/systemd/resolved.conf.d/` 设置 `DNSStubListener=no` 后重启 `systemd-resolved`。
+- **Ubuntu/Debian 53 端口被 `systemd-resolved` 占用**：通过 `LISTEN_ADDR` 仅绑定指定本地/内网 IP（支持逗号分隔多地址，如 `127.0.0.1,192.168.1.2` 或 `192.168.1.2,fd00::2`，不可与 `0.0.0.0`/`::` 混用，推荐），或在 `/etc/systemd/resolved.conf.d/` 设置 `DNSStubListener=no` 后重启 `systemd-resolved`。
 - **非 root 绑定 53 端口**：切勿给容器加 `security_opt: [no-new-privileges:true]`，否则 Linux 会屏蔽 `/usr/local/bin/oxidns` 上的 `cap_net_bind_service=+ep` 文件能力。
 - **优雅停机**：保持 `stop_grace_period: 20s`（或 `docker run --stop-timeout 20`），确保 `oxidns` 与 `unbound` 依次完成优雅退出与缓存落盘。
 
@@ -224,7 +224,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 - `sodadns run [--skip-validate]`：完整启动、校验/自愈、LKG 持久化与双进程托管。
 - `sodadns test [--quick]`：执行自检（容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
 - `sodadns bench --workload warm|nxdomain|nodata|mixed`：内置多并发 UDP 压测工具。
-- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（18 阶段真实二进制端到端测试）。
+- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（19 阶段真实二进制端到端测试）。
 
 ### 实测性能（Linux ARM64 容器，32 并发 UDP，217 万请求 0 错误）
 

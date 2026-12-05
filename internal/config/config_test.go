@@ -1994,3 +1994,185 @@ func TestUpdateScheduleNextRun(t *testing.T) {
 		})
 	}
 }
+
+func TestParseListenAddrsAndAccessors(t *testing.T) {
+	t.Run("valid_cases", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			raw       string
+			port      string
+			wantIPs   []string
+			wantAddrs []string
+			wantFirst string
+		}{
+			{
+				name:      "empty_wildcard",
+				raw:       "",
+				port:      "5353",
+				wantIPs:   nil,
+				wantAddrs: []string{":5353"},
+				wantFirst: ":5353",
+			},
+			{
+				name:      "single_ipv4",
+				raw:       "127.0.0.1",
+				port:      "5353",
+				wantIPs:   []string{"127.0.0.1"},
+				wantAddrs: []string{"127.0.0.1:5353"},
+				wantFirst: "127.0.0.1:5353",
+			},
+			{
+				name:      "single_ipv6",
+				raw:       "::1",
+				port:      "5353",
+				wantIPs:   []string{"::1"},
+				wantAddrs: []string{"[::1]:5353"},
+				wantFirst: "[::1]:5353",
+			},
+			{
+				name:      "single_bracketed_ipv6",
+				raw:       "[fd00::2]",
+				port:      "5353",
+				wantIPs:   []string{"fd00::2"},
+				wantAddrs: []string{"[fd00::2]:5353"},
+				wantFirst: "[fd00::2]:5353",
+			},
+			{
+				name:      "single_v4_mapped_ipv6",
+				raw:       "::ffff:127.0.0.1",
+				port:      "5353",
+				wantIPs:   []string{"127.0.0.1"},
+				wantAddrs: []string{"127.0.0.1:5353"},
+				wantFirst: "127.0.0.1:5353",
+			},
+			{
+				name:      "multi_ipv4",
+				raw:       "127.0.0.1,192.168.1.2",
+				port:      "5353",
+				wantIPs:   []string{"127.0.0.1", "192.168.1.2"},
+				wantAddrs: []string{"127.0.0.1:5353", "192.168.1.2:5353"},
+				wantFirst: "127.0.0.1:5353",
+			},
+			{
+				name:      "multi_dual_stack_bracketed_with_spaces",
+				raw:       " 192.168.1.2 , [fd00::2] ",
+				port:      "53",
+				wantIPs:   []string{"192.168.1.2", "fd00::2"},
+				wantAddrs: []string{"192.168.1.2:53", "[fd00::2]:53"},
+				wantFirst: "192.168.1.2:53",
+			},
+			{
+				name:      "multi_loopback_dual_stack",
+				raw:       "127.0.0.1,::1",
+				port:      "5353",
+				wantIPs:   []string{"127.0.0.1", "::1"},
+				wantAddrs: []string{"127.0.0.1:5353", "[::1]:5353"},
+				wantFirst: "127.0.0.1:5353",
+			},
+			{
+				name:      "deduplicate_preserving_order",
+				raw:       "127.0.0.1,::1,::ffff:127.0.0.1,[::1]",
+				port:      "5353",
+				wantIPs:   []string{"127.0.0.1", "::1"},
+				wantAddrs: []string{"127.0.0.1:5353", "[::1]:5353"},
+				wantFirst: "127.0.0.1:5353",
+			},
+			{
+				name:      "duplicate_wildcard_collapses_to_single",
+				raw:       "0.0.0.0,0.0.0.0",
+				port:      "5353",
+				wantIPs:   []string{"0.0.0.0"},
+				wantAddrs: []string{"0.0.0.0:5353"},
+				wantFirst: "0.0.0.0:5353",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotParsed, err := config.ParseListenAddrs(tc.raw)
+				if err != nil {
+					t.Fatalf("ParseListenAddrs(%q) unexpected error: %v", tc.raw, err)
+				}
+				if !reflect.DeepEqual(gotParsed, tc.wantIPs) {
+					t.Fatalf("ParseListenAddrs(%q) = %v, want %v", tc.raw, gotParsed, tc.wantIPs)
+				}
+
+				env := map[string]string{"DNSPORT": tc.port}
+				if tc.raw != "" {
+					env["LISTEN_ADDR"] = tc.raw
+				}
+				cfg, err := config.LoadFromEnv(envMap(env), defaultLinuxRes)
+				if err != nil {
+					t.Fatalf("LoadFromEnv(%q) unexpected error: %v", tc.raw, err)
+				}
+				if !reflect.DeepEqual(cfg.ListenAddrs, tc.wantIPs) {
+					t.Errorf("ListenAddrs = %v, want %v", cfg.ListenAddrs, tc.wantIPs)
+				}
+				wantPrimary := ""
+				if len(tc.wantIPs) > 0 {
+					wantPrimary = tc.wantIPs[0]
+				}
+				if cfg.ListenAddr != wantPrimary {
+					t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, wantPrimary)
+				}
+				eff := cfg.EffectiveListenIPs()
+				if !reflect.DeepEqual(eff, tc.wantIPs) {
+					t.Errorf("EffectiveListenIPs() = %v, want %v", eff, tc.wantIPs)
+				}
+				if len(eff) > 0 {
+					eff[0] = "203.0.113.254"
+					if cfg.ListenAddrs[0] == "203.0.113.254" {
+						t.Errorf("EffectiveListenIPs() returned aliased slice")
+					}
+				}
+				if got := cfg.ListenAddresses(); !reflect.DeepEqual(got, tc.wantAddrs) {
+					t.Errorf("ListenAddresses() = %v, want %v", got, tc.wantAddrs)
+				}
+				if got := cfg.ListenAddress(); got != tc.wantFirst {
+					t.Errorf("ListenAddress() = %q, want %q", got, tc.wantFirst)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy_struct_literal_compat", func(t *testing.T) {
+		cfg := config.Config{DNSPort: 5353, ListenAddr: "192.168.1.2"}
+		if got := cfg.EffectiveListenIPs(); !reflect.DeepEqual(got, []string{"192.168.1.2"}) {
+			t.Errorf("EffectiveListenIPs() = %v, want [192.168.1.2]", got)
+		}
+		if got := cfg.ListenAddresses(); !reflect.DeepEqual(got, []string{"192.168.1.2:5353"}) {
+			t.Errorf("ListenAddresses() = %v, want [192.168.1.2:5353]", got)
+		}
+		if got := cfg.ListenAddress(); got != "192.168.1.2:5353" {
+			t.Errorf("ListenAddress() = %q, want 192.168.1.2:5353", got)
+		}
+	})
+
+	t.Run("invalid_cases", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "trailing_comma", raw: "127.0.0.1,"},
+			{name: "leading_comma", raw: ",127.0.0.1"},
+			{name: "double_comma", raw: "127.0.0.1,,::1"},
+			{name: "blank_middle_element", raw: "127.0.0.1, ,::1"},
+			{name: "comma_only", raw: ","},
+			{name: "wildcard_v4_with_specific", raw: "0.0.0.0,127.0.0.1"},
+			{name: "specific_with_wildcard_v4", raw: "127.0.0.1,0.0.0.0"},
+			{name: "wildcard_v6_with_specific", raw: "::,::1"},
+			{name: "wildcard_v4_and_v6", raw: "0.0.0.0,::"},
+			{name: "zoned_ipv6", raw: "fe80::1%eth0"},
+			{name: "multi_with_zoned_ipv6", raw: "127.0.0.1,fe80::1%eth0"},
+			{name: "multi_with_hostname", raw: "127.0.0.1,localhost"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := config.ParseListenAddrs(tc.raw)
+				assertValidationField(t, err, "LISTEN_ADDR")
+				_, err = config.LoadFromEnv(envMap(map[string]string{"LISTEN_ADDR": tc.raw}), defaultLinuxRes)
+				assertValidationField(t, err, "LISTEN_ADDR")
+			})
+		}
+	})
+}

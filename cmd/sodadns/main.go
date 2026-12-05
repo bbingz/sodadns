@@ -423,18 +423,17 @@ func loadProbeDefaults() probeDefaults {
 		ExpectHTTPSBlocked: true,
 	}
 	if raw, ok := os.LookupEnv("LISTEN_ADDR"); ok {
-		trimmed := strings.TrimSpace(raw)
-		trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
-		if ip, err := netip.ParseAddr(trimmed); err == nil {
-			ip = ip.Unmap()
-			if ip.IsUnspecified() {
-				if ip.Is6() {
-					defaults.ListenAddr = "::1"
+		if addrs, err := config.ParseListenAddrs(raw); err == nil && len(addrs) > 0 {
+			if ip, err := netip.ParseAddr(addrs[0]); err == nil {
+				if ip.IsUnspecified() {
+					if ip.Is6() {
+						defaults.ListenAddr = "::1"
+					} else {
+						defaults.ListenAddr = "127.0.0.1"
+					}
 				} else {
-					defaults.ListenAddr = "127.0.0.1"
+					defaults.ListenAddr = ip.String()
 				}
-			} else {
-				defaults.ListenAddr = ip.String()
 			}
 		}
 	}

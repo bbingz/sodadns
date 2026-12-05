@@ -776,6 +776,7 @@ func probeOxiDNSStartOnce(ctx context.Context, cfg config.Config, ttlRules TTLSe
 
 	probeCfg := cfg
 	probeCfg.ListenAddr = "127.0.0.1"
+	probeCfg.ListenAddrs = []string{"127.0.0.1"}
 	probeCfg.DNSPort = dnsPort
 	probeCfg.APIEnable = true
 	probeCfg.APIListen = net.JoinHostPort("127.0.0.1", strconv.Itoa(apiPort))

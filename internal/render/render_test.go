@@ -1073,6 +1073,14 @@ func TestValidateRenderedRealBinaries(t *testing.T) {
 			},
 			res: darwinRes,
 		},
+		{
+			name: "multi_listen_addr_dual_stack",
+			env: map[string]string{
+				"LISTEN_ADDR": "127.0.0.1,::1",
+				"DNSPORT":     "15353",
+			},
+			res: darwinRes,
+		},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -1890,5 +1898,89 @@ func TestValidateAndPromoteDatRule(t *testing.T) {
 			"--selector\ncn",
 			"--selector\ngeolocation-!cn",
 		)
+	})
+}
+
+func TestRenderMultiListenAddr(t *testing.T) {
+	res := config.SystemResources{CPUs: 4, MemoryMB: 4096, NofileSoft: 65536, NofileHard: 65536, GOOS: "linux"}
+
+	t.Run("multi_address_renders_indexed_servers_and_healthcheck_cidrs", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"LISTEN_ADDR": "127.0.0.1,192.168.1.2,fd00::2",
+			"DNSPORT":     "53",
+		}, res)
+		got := RenderOxiDNSConfig(cfg)
+		mustContain(t, got,
+			"  - tag: udp_server\n    type: udp_server\n    args:\n      entry: main_sequence\n      listen: \"127.0.0.1:53\"\n",
+			"  - tag: tcp_server\n    type: tcp_server\n    args:\n      entry: main_sequence\n      listen: \"127.0.0.1:53\"\n",
+			"  - tag: udp_server_1\n    type: udp_server\n    args:\n      entry: main_sequence\n      listen: \"192.168.1.2:53\"\n",
+			"  - tag: tcp_server_1\n    type: tcp_server\n    args:\n      entry: main_sequence\n      listen: \"192.168.1.2:53\"\n",
+			"  - tag: udp_server_2\n    type: udp_server\n    args:\n      entry: main_sequence\n      listen: \"[fd00::2]:53\"\n",
+			"  - tag: tcp_server_2\n    type: tcp_server\n    args:\n      entry: main_sequence\n      listen: \"[fd00::2]:53\"\n",
+		)
+		hcStart := strings.Index(got, "tag: healthcheck_clients")
+		hcEnd := strings.Index(got, "tag: allowed_clients")
+		if hcStart < 0 || hcEnd <= hcStart {
+			t.Fatalf("missing healthcheck_clients section:\n%s", got)
+		}
+		hcSection := got[hcStart:hcEnd]
+		mustContain(t, hcSection,
+			`- "127.0.0.0/8"`,
+			`- "::1/128"`,
+			`- "192.168.1.2/32"`,
+			`- "fd00::2/128"`,
+		)
+	})
+
+	t.Run("single_and_empty_preserve_exact_server_tags", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			env        map[string]string
+			wantListen string
+		}{
+			{name: "empty", env: nil, wantListen: `listen: ":53"`},
+			{name: "single", env: map[string]string{"LISTEN_ADDR": "192.168.1.2"}, wantListen: `listen: "192.168.1.2:53"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := baseTestConfig(t, tc.env, res)
+				got := RenderOxiDNSConfig(cfg)
+				mustContain(t, got, "tag: udp_server", "tag: tcp_server", tc.wantListen)
+				mustNotContain(t, got, "udp_server_1", "tcp_server_1")
+			})
+		}
+	})
+
+	t.Run("probe_start_isolates_multi_listen_addr_to_loopback", func(t *testing.T) {
+		capturedPath := filepath.Join(t.TempDir(), "captured-probe.yaml")
+		fakeOxi := filepath.Join(t.TempDir(), "fake-oxidns.sh")
+		script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "check" ]; then
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-c" ]; then
+      cp "$2" %q
+      break
+    fi
+    shift
+  done
+  exit 1
+fi
+exit 0
+`, capturedPath)
+		if err := os.WriteFile(fakeOxi, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := baseTestConfig(t, map[string]string{
+			"LISTEN_ADDR": "192.0.2.10,2001:db8::10",
+			"DNSPORT":     "53",
+			"OXIDNS_BIN":  fakeOxi,
+		}, res)
+		stageDir := t.TempDir()
+		customDir := t.TempDir()
+		_ = probeOxiDNSStartOnce(context.Background(), cfg, TTLSets{}, nil, customDir, stageDir)
+
+		probeYAML := mustRead(t, capturedPath)
+		mustContain(t, probeYAML, "tag: udp_server", "tag: tcp_server", `listen: "127.0.0.1:`)
+		mustNotContain(t, probeYAML, "192.0.2.10", "2001:db8::10", "udp_server_1", "tcp_server_1")
 	})
 }
