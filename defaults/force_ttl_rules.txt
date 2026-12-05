@@ -1,0 +1,28 @@
+# SodaDNS custom per-domain forward, static IP, and CNAME redirect rules.
+# Lines starting with '#' are comments; inline comments require leading whitespace.
+#
+# Forward to specific upstream(s) (applies fixed RULES_TTL when RULES_TTL > 0):
+#   domain@server[:port][,server2[:port]]
+#   corp.example@198.51.100.53:53,203.0.113.53:53
+#   full:auth.corp.example@tcp://198.51.100.53:53
+#   ipv6.corp.example@[2001:db8::53]:53
+#
+# Forward notes:
+#   - Supported matchers: domain (default), full:, regexp: (keyword: is not supported here).
+#   - Rules evaluate in file order (first match wins); consecutive lines with identical upstreams merge.
+#   - Per-domain forwards evaluate before local_domains and bypass SOCKS5 and IPV6 AAAA filtering.
+#   - Duplicate redirects use last-wins; duplicate static IP rules merge into multi-record responses.
+#
+# Static A/AAAA override (@@ matches domain/wildcard, @@@ matches exact):
+#   pattern@@IP
+#   pattern@@@IP
+#   app.example@@192.0.2.10
+#   app.example@@2001:db8::10
+#   exact.example@@@192.0.2.20
+#   k8s.*.example@@192.0.2.30
+#
+# CNAME redirect (@@ matches domain/wildcard, @@@ matches exact):
+#   pattern@@target.domain
+#   pattern@@@target.domain
+#   alias.example@@target.example
+#   exact-alias.example@@@target.example

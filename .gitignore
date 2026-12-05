@@ -1,0 +1,8 @@
+/sodadns
+bin/
+dist/
+.DS_Store
+*.local.env
+*.rdb
+*.tmp
+coverage.out

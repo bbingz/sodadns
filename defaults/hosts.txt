@@ -1,0 +1,10 @@
+# SodaDNS custom static DNS hosts entries (enabled when USE_HOSTS=yes).
+# Format: OxiDNS hosts rules, one mapping per line. Lines starting with '#' are comments.
+#
+# Syntax:
+#   <ip-address> <domain> [alias ...]
+#
+# Examples:
+#   192.168.1.1 router.lan
+#   192.168.1.10 nas.lan storage.lan
+#   fd00::10 nas.lan

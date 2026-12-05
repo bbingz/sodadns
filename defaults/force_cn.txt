@@ -1,0 +1,12 @@
+# SodaDNS custom domains forced through the China (CN) recursive/domestic pipeline.
+# Format: OxiDNS domain_set rules, one entry per line. Lines starting with '#' are comments.
+#
+# Supported prefixes:
+#   domain:example.cn    - matches example.cn and all subdomains (default when prefix is omitted)
+#   full:api.example.cn  - matches api.example.cn exactly
+#   keyword:internal     - matches any domain containing "internal"
+#   regexp:^cdn[0-9]+\.  - matches domains matching the regular expression
+#
+# Examples:
+#   example.cn
+#   full:time.apple.com

@@ -1,0 +1,61 @@
+services:
+  sodadns:
+    image: ${SODADNS_IMAGE:-ghcr.io/bbingz/sodadns:latest}
+    container_name: sodadns
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 20s
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    mem_limit: 8g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      # Named volume initializes automatically with image ownership (10001:10001).
+      # To use a host bind mount instead: mkdir -p ./data && chown -R 10001:10001 ./data
+      # then replace the entry below with `- ./data:/data`.
+      - sodadns_data:/data
+    environment:
+      TZ: Asia/Shanghai
+      # On hosts running systemd-resolved (127.0.0.53:53), set LISTEN_ADDR to a specific LAN interface IP
+      # (or disable DNSStubListener) so SodaDNS does not hit EADDRINUSE on 0.0.0.0:53.
+      LISTEN_ADDR: "${LISTEN_ADDR:-}"
+      DNSPORT: "53"
+      UNBOUND_PORT: "5301"
+      CNAUTO: "yes"
+      CNFALL: "no"
+      IPV6: "no"
+      UNBOUND_IPV6: "no"
+      BLOCK_HTTPS: "yes"
+      DNSSEC: "no"
+      UPDATE: weekly
+      WATCH_CUSTOM: "yes"
+      MIN_TTL: "30"
+      MAX_TTL: "600"
+      NEG_CACHE_TTL: "300"
+      LAZY_CACHE_TTL: "300"
+      CACHE_PERSIST: "no"
+      LOG_LEVEL: warn
+      API_ENABLE: "yes"
+      API_LISTEN: "127.0.0.1:9199"
+      API_WEBUI: "no"
+      # Recommended on shared network_mode: host servers so co-located services cannot access the loopback API unauthenticated.
+      API_USER: "${API_USER:-}"
+      API_PASS: "${API_PASS:-}"
+      SOCKS5: "${SOCKS5:-}"
+      # Client CIDR allowlist for DNS queries.
+      # Safe default allows loopback, RFC1918 private LANs, CGNAT (100.64.0.0/10), IPv6 ULA (fc00::/7), and link-local (fe80::/10).
+      # Restrict or extend with comma-separated campus subnets as needed, or set "any" to allow all clients.
+      # ALLOW_CLIENTS: "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,::1/128,fc00::/7,fe80::/10"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  sodadns_data:

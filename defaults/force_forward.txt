@@ -1,0 +1,16 @@
+# SodaDNS custom domains forced through the CUSTOM_FORWARD upstream pipeline.
+# Format: OxiDNS domain_set rules, one entry per line. Lines starting with '#' are comments.
+# Active only when CUSTOM_FORWARD is configured.
+#
+# Supported prefixes:
+#   domain:corp.example      - matches corp.example and all subdomains (default when prefix is omitted)
+#   full:vpn.corp.example    - matches vpn.corp.example exactly
+#   keyword:corp-internal    - matches any domain containing "corp-internal"
+#   regexp:^dev-[0-9]+\.     - matches domains matching the regular expression
+#
+# Note: when CNAUTO=yes, local-only domains (*.lan, *.local, *.home.arpa, *.invalid,
+# *.internal, localhost, and RFC1918/ULA reverse zones) short-circuit locally before force_forward.
+#
+# Examples:
+#   corp.example
+#   full:api.corp.example

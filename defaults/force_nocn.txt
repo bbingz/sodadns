@@ -1,0 +1,12 @@
+# SodaDNS custom domains forced through the overseas upstream pipeline.
+# Format: OxiDNS domain_set rules, one entry per line. Lines starting with '#' are comments.
+#
+# Supported prefixes:
+#   domain:example.org   - matches example.org and all subdomains (default when prefix is omitted)
+#   full:www.example.org - matches www.example.org exactly
+#   keyword:blocked      - matches any domain containing "blocked"
+#   regexp:^edge-.*\.    - matches domains matching the regular expression
+#
+# Examples:
+#   example.org
+#   full:dns.google

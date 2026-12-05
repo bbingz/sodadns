@@ -1,0 +1,1667 @@
+package render
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bbingz/sodadns/internal/config"
+)
+
+const testDNSSECRootKey = ". 86400 IN DNSKEY 257 3 8 AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU=\n"
+
+func baseTestConfig(t *testing.T, env map[string]string, res config.SystemResources) config.Config {
+	t.Helper()
+	merged := map[string]string{
+		"DATA_DIR":     filepath.Join(t.TempDir(), "data"),
+		"RUN_DIR":      filepath.Join(t.TempDir(), "run"),
+		"DEFAULTS_DIR": filepath.Join(t.TempDir(), "defaults"),
+		"WEBUI_DIR":    filepath.Join(t.TempDir(), "webui"),
+	}
+	for k, v := range env {
+		merged[k] = v
+	}
+	cfg, err := config.LoadFromEnv(func(key string) (string, bool) {
+		v, ok := merged[key]
+		return v, ok
+	}, res)
+	if err != nil {
+		t.Fatalf("LoadFromEnv failed: %v", err)
+	}
+	return cfg
+}
+
+func TestRenderUnboundConfigMatrix(t *testing.T) {
+	linuxRes := config.SystemResources{CPUs: 4, MemoryMB: 4096, NofileSoft: 65536, NofileHard: 65536, GOOS: "linux"}
+	darwinRes := config.SystemResources{CPUs: 4, MemoryMB: 4096, NofileSoft: 10240, NofileHard: 65536, GOOS: "darwin"}
+
+	t.Run("linux_default", func(t *testing.T) {
+		cfg := baseTestConfig(t, nil, linuxRes)
+		got := RenderUnboundConfig(cfg)
+
+		mustContain(t, got,
+			"interface: 127.0.0.1",
+			"port: 5301",
+			"access-control: 127.0.0.0/8 allow",
+			"do-ip4: yes",
+			"do-ip6: no",
+			"prefer-ip4: yes",
+			"num-threads: 4",
+			"stream-wait-size: 32m",
+			"msg-cache-size: 128m",
+			"rrset-cache-size: 256m",
+			"msg-cache-slabs: 4",
+			"rrset-cache-slabs: 4",
+			"infra-cache-slabs: 4",
+			"key-cache-slabs: 4",
+			"so-reuseport: yes",
+			"so-rcvbuf: 4m",
+			"so-sndbuf: 4m",
+			"cache-max-ttl: 3600",
+			"cache-max-negative-ttl: 300",
+			"serve-expired: yes",
+			"serve-expired-ttl: 259200",
+			"serve-expired-reply-ttl: 30",
+			"serve-expired-client-timeout: 1200",
+			"prefetch: yes",
+			"qname-minimisation: no",
+			"rrset-roundrobin: yes",
+			"minimal-responses: yes",
+			"harden-glue: yes",
+			"fast-server-permil: 1000",
+			"fast-server-num: 3",
+			`module-config: "iterator"`,
+			`chroot: ""`,
+			`username: ""`,
+			`logfile: ""`,
+			"use-syslog: no",
+			`identity: "SodaDNS"`,
+			"hide-identity: yes",
+			"hide-version: yes",
+			"verbosity: 0",
+			`include-toplevel: "`+filepath.Join(OxiDNSCustomDir(cfg), "unbound_custom.conf")+`"`,
+		)
+		mustNotContain(t, got,
+			"auto-trust-anchor-file:",
+			"unblock-lan-zones:",
+			"insecure-lan-zones:",
+		)
+	})
+
+	t.Run("darwin_dnssec_and_unbound_ipv6_enabled", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"DNSSEC":            "yes",
+			"UNBOUND_IPV6":      "yes",
+			"IPV6":              "no",
+			"LOG_LEVEL":         "debug",
+			"SERVE_EXPIRED_TTL": "0",
+			"NEG_CACHE_TTL":     "0",
+		}, darwinRes)
+		got := RenderUnboundConfig(cfg)
+
+		mustContain(t, got,
+			"verbosity: 2",
+			"do-ip6: yes",
+			"prefer-ip4: yes",
+			"so-reuseport: no",
+			`module-config: "validator iterator"`,
+			`auto-trust-anchor-file: "`+filepath.Join(cfg.Paths.RulesDir, "root.key")+`"`,
+			"cache-max-negative-ttl: 0",
+			"serve-expired: no",
+		)
+		mustNotContain(t, got,
+			"so-rcvbuf:",
+			"so-sndbuf:",
+			"serve-expired-ttl:",
+			"serve-expired-reply-ttl:",
+			"unblock-lan-zones:",
+			"insecure-lan-zones:",
+		)
+	})
+
+	t.Run("serve_expired_reply_ttl_never_zero", func(t *testing.T) {
+		cfg := baseTestConfig(t, nil, darwinRes)
+		cfg.ServeExpiredTTL = 3600
+		cfg.ServeExpiredReplyTTL = 0
+		got := RenderUnboundConfig(cfg)
+
+		mustContain(t, got,
+			"serve-expired: yes",
+			"serve-expired-ttl: 3600",
+			"serve-expired-reply-ttl: 30",
+		)
+		mustNotContain(t, got, "serve-expired-reply-ttl: 0")
+	})
+
+	t.Run("unbound_ipv6_is_decoupled_from_client_ipv6_modes", func(t *testing.T) {
+		for _, mode := range []string{"no", "yes", "cn_only", "cn_prefer_v4", "prefer_v4"} {
+			cfg := baseTestConfig(t, map[string]string{"IPV6": mode}, darwinRes)
+			got := RenderUnboundConfig(cfg)
+			mustContain(t, got, "do-ip6: no", "prefer-ip4: yes")
+		}
+		cfg := baseTestConfig(t, map[string]string{"IPV6": "no", "UNBOUND_IPV6": "yes"}, darwinRes)
+		got := RenderUnboundConfig(cfg)
+		mustContain(t, got, "do-ip6: yes")
+	})
+}
+
+func TestFallbackThresholdMs(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want int
+	}{
+		{in: 0, want: 1500},
+		{in: 200 * time.Millisecond, want: 500},
+		{in: 1500 * time.Millisecond, want: 750},
+		{in: 3 * time.Second, want: 1500},
+		{in: 10 * time.Second, want: 2000},
+	}
+	for _, tc := range cases {
+		if got := fallbackThresholdMs(tc.in); got != tc.want {
+			t.Errorf("fallbackThresholdMs(%s) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRenderOxiDNSConfigMatrix(t *testing.T) {
+	res := config.SystemResources{CPUs: 2, MemoryMB: 2048, NofileSoft: 65536, NofileHard: 65536, GOOS: "linux"}
+
+	t.Run("default_split_horizon_acl_and_ordering", func(t *testing.T) {
+		cfg := baseTestConfig(t, nil, res)
+		got := RenderOxiDNSConfig(cfg)
+
+		mustContain(t, got,
+			`level: "warn"`,
+			"tag: allowed_clients",
+			"type: ip_set",
+			`- "127.0.0.0/8"`,
+			`- "192.168.0.0/16"`,
+			"tag: geoip_cn",
+			"tag: geosite_cn",
+			"tag: geosite_nocn",
+			"tag: local_domains",
+			`- "domain:lan"`,
+			`- "domain:home.arpa"`,
+			`- "domain:168.192.in-addr.arpa"`,
+			`- "domain:31.172.in-addr.arpa"`,
+			`- "domain:d.f.ip6.arpa"`,
+			"tag: force_cn",
+			"tag: force_nocn",
+			"tag: empty_nodata",
+			"tag: cache_main",
+			"short_circuit: true",
+			"cache_negative: true",
+			"max_negative_ttl: 300",
+			"negative_ttl_without_soa: 60",
+			"lazy_cache_ttl: 86400",
+			"tag: ttl_min_positive",
+			"min: 30",
+			"tag: forward_unbound",
+			`addr: "tcp+pipeline://127.0.0.1:5301"`,
+			"max_conns: ",
+			"tag: forward_overseas",
+			"concurrent: 2",
+			"response_selection: balanced",
+			"tag: download_rules",
+			"tag: reload_rules",
+			"tag: rules_cron",
+			`schedule: "15 4 * * 3"`,
+			"tag: resolve_local",
+			"tag: resolve_overseas",
+			"tag: resolve_cn",
+			"tag: try_non_a_unbound",
+			"tag: fallback_non_a_aaaa",
+			"threshold: 1500",
+			"tag: resolve_non_a_aaaa",
+			"tag: try_unclassified_unbound",
+			`matches: "rcode NXDOMAIN"`,
+			`matches: "resp_ip $geoip_cn"`,
+			`- "rcode NOERROR"`,
+			`- "!has_wanted_ans"`,
+			"tag: fallback_unclassified",
+			"primary: try_unclassified_unbound",
+			"secondary: resolve_overseas",
+			"tag: resolve_unclassified",
+			"tag: main_sequence",
+			`matches: "!client_ip $allowed_clients"`,
+			"exec: reject REFUSED",
+			`matches: "qtype 64 65"`,
+			`matches: "qtype AAAA"`,
+			`exec: "$cache_main"`,
+			"tag: udp_server",
+			"tag: tcp_server",
+			`listen: ":53"`,
+		)
+		mustNotContain(t, got,
+			"\napi:",
+			"\nnetwork:",
+			"tag: custom_hosts",
+			"tag: metrics_main",
+			"tag: forward_cn_fallback",
+			"tag: fallback_cn",
+			"dump_file:",
+			"outbound: overseas_proxy",
+			"prefer_ipv4",
+			"min_positive_ttl:",
+			"paopaodns",
+		)
+
+		mainSection := got[strings.Index(got, "tag: main_sequence"):]
+		assertOrdered(t, mainSection,
+			`matches: "!client_ip $allowed_clients"`,
+			`exec: "$cache_main"`,
+			`matches: "qname $local_domains"`,
+			`matches: "qname $force_cn"`,
+			`matches: "qname $force_nocn"`,
+			`matches: "qname $geosite_cn"`,
+			`matches: "qname $geosite_nocn"`,
+			`matches: "!qtype A AAAA"`,
+			`exec: goto resolve_unclassified`,
+		)
+	})
+
+	t.Run("pure_recursive_cnauto_no_allow_any", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"CNAUTO":         "no",
+			"ALLOW_CLIENTS":  "any",
+			"BLOCK_HTTPS":    "no",
+			"IPV6":           "prefer_v4",
+			"NEG_CACHE_TTL":  "0",
+			"LAZY_CACHE_TTL": "0",
+			"MIN_TTL":        "0",
+		}, res)
+		got := RenderOxiDNSConfig(cfg)
+
+		mustContain(t, got,
+			"tag: cache_main",
+			"cache_negative: false",
+			"tag: ttl_min_positive",
+			"max: 3600",
+			"tag: forward_unbound",
+			"tag: prefer_ipv4_unbound",
+			"probe_executor: forward_unbound",
+			"tag: main_sequence",
+			`exec: "$cache_main"`,
+			`exec: "$prefer_ipv4_unbound"`,
+			`exec: "$forward_unbound"`,
+		)
+		mustNotContain(t, got,
+			"tag: allowed_clients",
+			"client_ip",
+			"tag: geoip_cn",
+			"tag: geosite_cn",
+			"tag: geosite_nocn",
+			"tag: local_domains",
+			"tag: force_cn",
+			"tag: force_nocn",
+			"tag: empty_nodata",
+			"tag: forward_overseas",
+			"tag: forward_cn_fallback",
+			"tag: prefer_ipv4_overseas",
+			"tag: download_rules",
+			"tag: reload_rules",
+			"tag: rules_cron",
+			"tag: resolve_overseas",
+			"tag: resolve_cn",
+			"tag: resolve_non_a_aaaa",
+			"tag: resolve_unclassified",
+			"exec: prefer_ipv4",
+			"max_negative_ttl:",
+			"lazy_cache_ttl:",
+			"min_positive_ttl:",
+			"min: ",
+		)
+	})
+
+	t.Run("full_features_and_quoting", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"DNSPORT":            "5353",
+			"LISTEN_ADDR":        "::1",
+			"UNBOUND_PORT":       "5309",
+			"CNAUTO":             "yes",
+			"CNFALL":             "yes",
+			"USE_HOSTS":          "yes",
+			"IPV6":               "cn_only",
+			"SOCKS5":             "user:p@ss@127.0.0.1:1080",
+			"OVERSEAS_UPSTREAMS": "https://dns.google/dns-query@8.8.8.8",
+			"UPDATE":             "daily",
+			"CACHE_PERSIST":      "yes",
+			"NEG_CACHE_TTL":      "25",
+			"QUERY_TIMEOUT":      "1500ms",
+			"API_ENABLE":         "yes",
+			"API_LISTEN":         "127.0.0.1:9199",
+			"API_WEBUI":          "yes",
+			"API_USER":           "admin",
+			"API_PASS":           `sec"ret: #1`,
+			"LOG_LEVEL":          "off",
+		}, res)
+		got := RenderOxiDNSConfig(cfg)
+
+		mustContain(t, got,
+			`level: "off"`,
+			"api:\n  http:\n",
+			`listen: "127.0.0.1:9199"`,
+			"type: basic",
+			`username: "admin"`,
+			`password: "sec\"ret: #1"`,
+			"webui:\n      root: ",
+			`socks5: "user:p@ss@127.0.0.1:1080"`,
+			"tag: custom_hosts",
+			"tag: metrics_main",
+			"name: sodadns",
+			"tag: empty_nodata",
+			"tag: forward_cn_fallback",
+			"tag: try_cn_only",
+			"tag: fallback_cn",
+			"primary: try_cn_only",
+			"secondary: forward_cn_fallback",
+			"threshold: 750",
+			`exec: "$fallback_cn"`,
+			"negative_ttl_without_soa: 25",
+			"dump_file: ",
+			"dump_interval: 600",
+			`timeout: "1500ms"`,
+			"outbound: overseas_proxy",
+			`schedule: "15 4 * * *"`,
+			`listen: "[::1]:5353"`,
+		)
+		mustNotContain(t, got, "name: paopaodns")
+
+		mainSection := got[strings.Index(got, "tag: main_sequence"):]
+		assertOrdered(t, mainSection,
+			`matches: "!client_ip $allowed_clients"`,
+			`exec: "$metrics_main"`,
+			`exec: "$custom_hosts"`,
+			`exec: "$cache_main"`,
+		)
+		if !strings.Contains(got, "tag: forward_overseas\n    type: forward\n    args:\n      concurrent: 1\n") {
+			t.Fatalf("expected single overseas upstream to set concurrent: 1")
+		}
+		if RenderOxiDNSConfig(cfg) != got {
+			t.Fatalf("RenderOxiDNSConfig is not deterministic")
+		}
+	})
+
+	t.Run("ipv6_cn_prefer_v4_only_affects_overseas", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"IPV6":        "cn_prefer_v4",
+			"BLOCK_HTTPS": "no",
+			"UPDATE":      "no",
+		}, res)
+		got := RenderOxiDNSConfig(cfg)
+
+		mustContain(t, got,
+			"tag: prefer_ipv4_overseas",
+			"probe_executor: forward_overseas",
+			`exec: "$prefer_ipv4_overseas"`,
+		)
+		mustNotContain(t, got,
+			"tag: prefer_ipv4_unbound",
+			"tag: prefer_ipv4_unclassified",
+			"exec: prefer_ipv4",
+			"tag: empty_nodata",
+			"tag: download_rules",
+			"tag: rules_cron",
+		)
+	})
+
+	t.Run("ipv6_prefer_v4_uses_named_plugins_everywhere", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"IPV6":        "prefer_v4",
+			"CNFALL":      "yes",
+			"BLOCK_HTTPS": "no",
+			"UPDATE":      "no",
+		}, res)
+		got := RenderOxiDNSConfig(cfg)
+
+		mustContain(t, got,
+			"tag: prefer_ipv4_unbound",
+			"probe_executor: forward_unbound",
+			"tag: prefer_ipv4_overseas",
+			"probe_executor: forward_overseas",
+			`exec: "$prefer_ipv4_unbound"`,
+			`exec: "$prefer_ipv4_overseas"`,
+		)
+		mustNotContain(t, got,
+			"tag: prefer_ipv4_unclassified",
+			"exec: prefer_ipv4\n",
+			"tag: empty_nodata",
+			"tag: download_rules",
+			"tag: rules_cron",
+		)
+	})
+
+	t.Run("ipv6_cn_only_blocks_aaaa_only_in_resolve_overseas", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"IPV6":        "cn_only",
+			"BLOCK_HTTPS": "no",
+		}, res)
+		got := RenderOxiDNSConfig(cfg)
+
+		mainSection := got[strings.Index(got, "tag: main_sequence"):]
+		if strings.Contains(mainSection, `matches: "qtype AAAA"`) {
+			t.Fatalf("IPv6CNOnly must not block AAAA globally in main_sequence")
+		}
+		resOverseasIdx := strings.Index(got, "tag: resolve_overseas")
+		resCNIdx := strings.Index(got, "tag: resolve_cn")
+		if resOverseasIdx < 0 || resCNIdx < 0 || !strings.Contains(got[resOverseasIdx:resCNIdx], `matches: "qtype AAAA"`) {
+			t.Fatalf("IPv6CNOnly must block AAAA inside resolve_overseas")
+		}
+		mustContain(t, got, "secondary: resolve_overseas")
+	})
+
+	t.Run("custom_forward_with_ttl_and_socks5_no_proxy", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"SOCKS5":             "198.51.100.1:1080",
+			"CUSTOM_FORWARD":     "198.51.100.53:53, tls://dns.example@203.0.113.53",
+			"CUSTOM_FORWARD_TTL": "120",
+			"AUTO_FORWARD":       "no",
+		}, res)
+		got := RenderOxiDNSConfig(cfg)
+
+		mustContain(t, got,
+			"tag: force_forward",
+			"tag: cache_custom_forward",
+			"tag: forward_custom",
+			`addr: "198.51.100.53:53"`,
+			`addr: "tls://dns.example"`,
+			`dial_addr: "203.0.113.53"`,
+			"tag: ttl_custom_forward",
+			"min: 120",
+			"tag: resolve_custom_forward",
+			`exec: "$cache_custom_forward"`,
+			`exec: "$forward_custom"`,
+			`exec: "$ttl_custom_forward"`,
+			"primary: try_non_a_unbound\n      secondary: resolve_overseas",
+			"primary: try_unclassified_unbound\n      secondary: resolve_overseas",
+		)
+
+		fwdCustomIdx := strings.Index(got, "tag: forward_custom")
+		ttlCustomIdx := strings.Index(got, "tag: ttl_custom_forward")
+		if fwdCustomIdx < 0 || ttlCustomIdx < 0 || strings.Contains(got[fwdCustomIdx:ttlCustomIdx], "outbound: overseas_proxy") {
+			t.Fatalf("forward_custom must not use outbound: overseas_proxy")
+		}
+
+		mainSection := got[strings.Index(got, "tag: main_sequence"):]
+		assertOrdered(t, mainSection,
+			`matches: "qname $local_domains"`,
+			"matches: \"qname $force_forward\"\n        exec: goto resolve_custom_forward",
+			`exec: "$cache_main"`,
+			`matches: "qname $force_cn"`,
+			"matches: \"qname $force_nocn\"\n        exec: goto resolve_overseas",
+			`matches: "qname $geosite_cn"`,
+			"matches: \"qname $geosite_nocn\"\n        exec: goto resolve_overseas",
+		)
+	})
+
+	t.Run("custom_forward_auto_forward_and_ipv6_modes", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"CUSTOM_FORWARD": "198.51.100.53:53",
+			"AUTO_FORWARD":   "yes",
+			"IPV6":           "cn_prefer_v4",
+		}, res)
+		got := RenderOxiDNSConfig(cfg)
+
+		mustContain(t, got,
+			"tag: cache_custom_forward",
+			"tag: cache_unclassified_autoforward",
+			"tag: prefer_ipv4_custom_forward",
+			"probe_executor: forward_custom",
+			`exec: "$prefer_ipv4_custom_forward"`,
+			"primary: try_non_a_unbound\n      secondary: resolve_custom_forward_uncached",
+			"primary: try_unclassified_unbound\n      secondary: resolve_custom_forward_uncached",
+		)
+		mustNotContain(t, got, "tag: ttl_custom_forward")
+
+		mainSection := got[strings.Index(got, "tag: main_sequence"):]
+		mustContain(t, mainSection,
+			"matches: \"qname $force_nocn\"\n        exec: goto resolve_overseas",
+			"matches: \"qname $geosite_nocn\"\n        exec: goto resolve_custom_forward",
+		)
+		if strings.Contains(mainSection, `exec: "$cache_main"`) {
+			t.Fatalf("AUTO_FORWARD=yes must not wrap main_sequence with lazy cache_main")
+		}
+
+		cfgCNOnly := baseTestConfig(t, map[string]string{
+			"CUSTOM_FORWARD": "198.51.100.53:53",
+			"IPV6":           "cn_only",
+			"BLOCK_HTTPS":    "no",
+		}, res)
+		gotCNOnly := RenderOxiDNSConfig(cfgCNOnly)
+		resCustomIdx := strings.Index(gotCNOnly, "tag: resolve_custom_forward")
+		fwdOverseasIdx := strings.Index(gotCNOnly, "tag: forward_overseas")
+		if resCustomIdx < 0 || fwdOverseasIdx < 0 || !strings.Contains(gotCNOnly[resCustomIdx:fwdOverseasIdx], `matches: "qtype AAAA"`) {
+			t.Fatalf("IPv6CNOnly must block AAAA inside resolve_custom_forward")
+		}
+
+		cfgNoCN := baseTestConfig(t, map[string]string{
+			"CNAUTO":         "no",
+			"CUSTOM_FORWARD": "198.51.100.53:53",
+		}, res)
+		gotNoCN := RenderOxiDNSConfig(cfgNoCN)
+		mainNoCN := gotNoCN[strings.Index(gotNoCN, "tag: main_sequence"):]
+		assertOrdered(t, mainNoCN,
+			`matches: "qname $force_forward"`,
+			`exec: goto resolve_custom_forward`,
+			`exec: "$cache_main"`,
+			`exec: "$forward_unbound"`,
+		)
+	})
+
+	t.Run("ttl_rules_all_forms_and_main_sequence_order", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"API_ENABLE":     "yes",
+			"USE_HOSTS":      "yes",
+			"CUSTOM_FORWARD": "198.51.100.53:53",
+			"RULES_TTL":      "15",
+		}, res)
+		rules := TTLSets{
+			HostEntries: []string{
+				"domain:app.example 192.0.2.10 2001:db8::10",
+				"full:exact.example 192.0.2.20",
+			},
+			RedirectRules: []string{
+				"domain:alias.example target.example",
+			},
+			ForwardGroups: []TTLForwardGroup{
+				{
+					Domains:   []string{"domain:corp.example"},
+					Upstreams: []string{"198.51.100.53:53", "203.0.113.53:53"},
+				},
+			},
+		}
+		got := RenderOxiDNSConfigWithRules(cfg, rules)
+
+		mustContain(t, got,
+			"tag: ttl_rules_fix",
+			"fix: 15",
+			"tag: ttl_rules_hosts",
+			"format: oxidns",
+			`- "domain:app.example 192.0.2.10 2001:db8::10"`,
+			"tag: ttl_rules_redirect",
+			`- "domain:alias.example target.example"`,
+			"tag: ttl_rules_cache",
+			"size: 4096",
+			"tag: ttl_rules_domains_0",
+			"tag: ttl_rules_forward_0",
+			"tag: resolve_ttl_rules_0",
+			`exec: "$ttl_rules_cache"`,
+			`exec: "$ttl_rules_forward_0"`,
+			`exec: "$ttl_rules_fix"`,
+		)
+
+		mainSection := got[strings.Index(got, "tag: main_sequence"):]
+		assertOrdered(t, mainSection,
+			`matches: "!client_ip $allowed_clients"`,
+			`exec: "$metrics_main"`,
+			`exec: "$custom_hosts"`,
+			`exec: "$ttl_rules_hosts"`,
+			`exec: "$ttl_rules_fix"`,
+			`matches: "qtype 64 65"`,
+			`matches: "qtype AAAA"`,
+			`exec: "$ttl_rules_redirect"`,
+			`matches: "qname $ttl_rules_domains_0"`,
+			`exec: goto resolve_ttl_rules_0`,
+			`matches: "qname $local_domains"`,
+			`matches: "qname $force_forward"`,
+			`exec: "$cache_main"`,
+			`matches: "qname $force_cn"`,
+			`matches: "qname $force_nocn"`,
+			`matches: "qname $geosite_cn"`,
+			`matches: "qname $geosite_nocn"`,
+			`matches: "!qtype A AAAA"`,
+			`exec: goto resolve_unclassified`,
+		)
+
+		redirectOnly := RenderOxiDNSConfigWithRules(cfg, TTLSets{
+			RedirectRules: []string{"domain:alias.example target.example"},
+		})
+		mustContain(t, redirectOnly, "tag: ttl_rules_redirect")
+		mustNotContain(t, redirectOnly, "tag: ttl_rules_fix", "tag: ttl_rules_hosts", "tag: ttl_rules_cache")
+
+		cfgZeroTTL := baseTestConfig(t, map[string]string{"RULES_TTL": "0"}, res)
+		zeroTTL := RenderOxiDNSConfigWithRules(cfgZeroTTL, rules)
+		mustContain(t, zeroTTL, "tag: ttl_rules_hosts", "tag: ttl_rules_forward_0")
+		mustNotContain(t, zeroTTL, "tag: ttl_rules_fix")
+	})
+
+	t.Run("dnssec_preserves_servfail", func(t *testing.T) {
+		cfgDNSSEC := baseTestConfig(t, map[string]string{
+			"DNSSEC":        "yes",
+			"CNFALL":        "yes",
+			"MAX_TTL":       "600",
+			"LISTEN_ADDR":   "192.168.1.2",
+			"ALLOW_CLIENTS": "198.51.100.0/24",
+		}, res)
+		gotDNSSEC := RenderOxiDNSConfigWithOptions(cfgDNSSEC, TTLSets{}, OxiDNSCustomDir(cfgDNSSEC), []string{"domain:corp.example", "full:nas.office.example"})
+		mustContain(t, gotDNSSEC,
+			"runtime:\n  worker_threads: ",
+			`selectors: ["cn"]`,
+			"max_conns: 128",
+			"tag: healthcheck_clients",
+			`- "192.168.1.2/32"`,
+			"tag: healthcheck_localhost",
+			`- "domain:corp.example"`,
+			`- "full:nas.office.example"`,
+			"IN SOA ns.sodadns.invalid.",
+			"max: 600",
+		)
+		mustNotContain(t, gotDNSSEC, `"private"`)
+		mustContain(t, RenderUnboundConfig(cfgDNSSEC), "cache-max-ttl: 600")
+		tryUnclass := gotDNSSEC[strings.Index(gotDNSSEC, "tag: try_unclassified_unbound"):strings.Index(gotDNSSEC, "tag: fallback_unclassified")]
+		mustContain(t, tryUnclass, "matches: \"rcode SERVFAIL\"\n        exec: accept")
+		tryCN := gotDNSSEC[strings.Index(gotDNSSEC, "tag: try_cn_only"):strings.Index(gotDNSSEC, "tag: fallback_cn")]
+		mustNotContain(t, tryCN, `matches: "rcode SERVFAIL"`)
+		tryNonA := gotDNSSEC[strings.Index(gotDNSSEC, "tag: try_non_a_unbound"):strings.Index(gotDNSSEC, "tag: fallback_non_a_aaaa")]
+		mustNotContain(t, tryNonA, `matches: "rcode SERVFAIL"`)
+	})
+}
+
+func TestMaterializeIdempotencyRefreshAndDNSSEC(t *testing.T) {
+	res := config.SystemResources{CPUs: 2, MemoryMB: 1024, NofileSoft: 65536, NofileHard: 65536, GOOS: "darwin"}
+
+	t.Run("idempotent_seeding_preserves_user_edits_and_newer_rules", func(t *testing.T) {
+		cfg := baseTestConfig(t, nil, res)
+		if err := os.MkdirAll(cfg.Paths.DefaultsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tOld := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+		tCron := time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC)
+
+		mustWrite(t, filepath.Join(cfg.Paths.DefaultsDir, "force_cn.txt"), "# default force_cn\n")
+		mustWrite(t, filepath.Join(cfg.Paths.DefaultsDir, "unbound_custom.conf"), "# default custom\n")
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.DefaultsDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n", tOld)
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.DefaultsDir, "geoip.dat"), "geoip-v1", tOld)
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.DefaultsDir, "geosite.dat"), "geosite-v1", tOld)
+
+		paths1, err := Materialize(cfg)
+		if err != nil {
+			t.Fatalf("first Materialize failed: %v", err)
+		}
+
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "force_cn.txt")); got != "# default force_cn\n" {
+			t.Fatalf("unexpected seeded force_cn.txt: %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt")); got != "" {
+			t.Fatalf("expected empty seeded hosts.txt, got %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "force_forward.txt")); got != "" {
+			t.Fatalf("expected empty seeded force_forward.txt, got %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt")); got != "" {
+			t.Fatalf("expected empty seeded force_ttl_rules.txt, got %q", got)
+		}
+
+		userForceCN := "full:user.cn\n"
+		userForceNoCN := "full:user.org\n"
+		userForceForward := "domain:corp.example\n"
+		userTTLRules := "app.example@@192.0.2.10\n"
+		userHosts := "10.0.0.1 mybox.lan\n"
+		userUnbound := "server:\n  private-domain: \"lan\"\n"
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_cn.txt"), userForceCN)
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_nocn.txt"), userForceNoCN)
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_forward.txt"), userForceForward)
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt"), userTTLRules)
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt"), userHosts)
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "unbound_custom.conf"), userUnbound)
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.RulesDir, "geoip.dat"), "geoip-updated-by-cron", tCron)
+
+		paths2, err := Materialize(cfg)
+		if err != nil {
+			t.Fatalf("second Materialize failed: %v", err)
+		}
+		if paths1 != paths2 {
+			t.Fatalf("paths changed across runs: %+v vs %+v", paths1, paths2)
+		}
+
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "force_cn.txt")); got != userForceCN {
+			t.Fatalf("force_cn.txt overwritten: %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "force_nocn.txt")); got != userForceNoCN {
+			t.Fatalf("force_nocn.txt overwritten: %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "force_forward.txt")); got != userForceForward {
+			t.Fatalf("force_forward.txt overwritten: %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt")); got != userTTLRules {
+			t.Fatalf("force_ttl_rules.txt overwritten: %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt")); got != userHosts {
+			t.Fatalf("hosts.txt overwritten: %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.CustomDir, "unbound_custom.conf")); got != userUnbound {
+			t.Fatalf("unbound_custom.conf overwritten: %q", got)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.RulesDir, "geoip.dat")); got != "geoip-updated-by-cron" {
+			t.Fatalf("newer cron geoip.dat downgraded: %q", got)
+		}
+
+		unbound2 := mustReadBytes(t, paths2.UnboundConf)
+		oxidns2 := mustReadBytes(t, paths2.OxiDNSYAML)
+		mustContain(t, string(oxidns2), "tag: ttl_rules_hosts", `domain:app.example 192.0.2.10`)
+
+		paths3, err := Materialize(cfg)
+		if err != nil {
+			t.Fatalf("third Materialize failed: %v", err)
+		}
+		if !bytes.Equal(unbound2, mustReadBytes(t, paths3.UnboundConf)) {
+			t.Fatalf("unbound.conf differs across idempotent runs")
+		}
+		if !bytes.Equal(oxidns2, mustReadBytes(t, paths3.OxiDNSYAML)) {
+			t.Fatalf("oxidns.yaml differs across idempotent runs")
+		}
+
+		// Invalid force_ttl_rules.txt fails Materialize with line-numbered error.
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt"), "invalid-rule-no-separator\n")
+		if _, err := Materialize(cfg); err == nil || !strings.Contains(err.Error(), "force_ttl_rules.txt:1:") {
+			t.Fatalf("expected Materialize to fail on invalid force_ttl_rules.txt, got: %v", err)
+		}
+
+		for _, dir := range []string{cfg.Paths.CustomDir, cfg.Paths.RulesDir, cfg.Paths.RunDir} {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".tmp-") {
+					t.Fatalf("leftover temp file in %s: %s", dir, e.Name())
+				}
+			}
+		}
+	})
+
+	t.Run("rule_mtime_refresh_upgrades_older_and_restores_empty", func(t *testing.T) {
+		cfg := baseTestConfig(t, nil, res)
+		if err := os.MkdirAll(cfg.Paths.DefaultsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tV1 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+		tV2 := time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
+		tV3 := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.DefaultsDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n", tV1)
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.DefaultsDir, "geoip.dat"), "geoip-v1", tV1)
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.DefaultsDir, "geosite.dat"), "geosite-v1", tV1)
+
+		if _, err := Materialize(cfg); err != nil {
+			t.Fatalf("initial Materialize failed: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.RulesDir, "geoip.dat")); got != "geoip-v1" {
+			t.Fatalf("unexpected initial geoip.dat: %q", got)
+		}
+
+		// Newer baked DefaultsDir/geoip.dat refreshes older RulesDir/geoip.dat.
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.DefaultsDir, "geoip.dat"), "geoip-v2-image", tV2)
+		if _, err := Materialize(cfg); err != nil {
+			t.Fatalf("upgrade Materialize failed: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.RulesDir, "geoip.dat")); got != "geoip-v2-image" {
+			t.Fatalf("expected newer DefaultsDir/geoip.dat to refresh RulesDir, got %q", got)
+		}
+
+		// Newer RulesDir/geoip.dat is NOT downgraded by older DefaultsDir/geoip.dat.
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.RulesDir, "geoip.dat"), "geoip-v3-cron", tV3)
+		if _, err := Materialize(cfg); err != nil {
+			t.Fatalf("preserve Materialize failed: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.RulesDir, "geoip.dat")); got != "geoip-v3-cron" {
+			t.Fatalf("expected newer RulesDir/geoip.dat to be preserved, got %q", got)
+		}
+
+		// Empty (0-byte) RulesDir/geoip.dat is restored from DefaultsDir even with newer mtime.
+		mustWriteWithTime(t, filepath.Join(cfg.Paths.RulesDir, "geoip.dat"), "", tV3.Add(time.Hour))
+		if _, err := Materialize(cfg); err != nil {
+			t.Fatalf("empty restore Materialize failed: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(cfg.Paths.RulesDir, "geoip.dat")); got != "geoip-v2-image" {
+			t.Fatalf("expected empty geoip.dat to be restored from defaults, got %q", got)
+		}
+	})
+
+	t.Run("dnssec_root_key_seed_preserve_and_bootstrap", func(t *testing.T) {
+		tOld := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+		tNew := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+
+		// Seeds from DefaultsDir and does NOT overwrite existing non-empty root.key even if DefaultsDir is newer.
+		cfgSeed := baseTestConfig(t, map[string]string{"CNAUTO": "no", "DNSSEC": "yes"}, res)
+		if err := os.MkdirAll(cfgSeed.Paths.DefaultsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteWithTime(t, filepath.Join(cfgSeed.Paths.DefaultsDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n", tOld)
+		mustWriteWithTime(t, filepath.Join(cfgSeed.Paths.DefaultsDir, "root.key"), ". 86400 IN DNSKEY 257 3 8 v1\n", tOld)
+
+		if _, err := Materialize(cfgSeed); err != nil {
+			t.Fatalf("Materialize DNSSEC seed failed: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(cfgSeed.Paths.RulesDir, "root.key")); got != ". 86400 IN DNSKEY 257 3 8 v1\n" {
+			t.Fatalf("unexpected seeded root.key: %q", got)
+		}
+
+		// Simulate Unbound RFC 5011 update on root.key; newer DefaultsDir/root.key must NOT overwrite it.
+		mustWriteWithTime(t, filepath.Join(cfgSeed.Paths.RulesDir, "root.key"), ". 86400 IN DNSKEY 257 3 8 rfc5011\n", tOld)
+		mustWriteWithTime(t, filepath.Join(cfgSeed.Paths.DefaultsDir, "root.key"), ". 86400 IN DNSKEY 257 3 8 v2\n", tNew)
+		if _, err := Materialize(cfgSeed); err != nil {
+			t.Fatalf("Materialize DNSSEC preserve failed: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(cfgSeed.Paths.RulesDir, "root.key")); got != ". 86400 IN DNSKEY 257 3 8 rfc5011\n" {
+			t.Fatalf("existing root.key must not be overwritten by DefaultsDir, got %q", got)
+		}
+
+		// Bootstraps via UNBOUND_ANCHOR_BIN (exit code 1 is valid when file created).
+		fakeAnchor := filepath.Join(t.TempDir(), "fake-unbound-anchor.sh")
+		script := "#!/bin/sh\nif [ \"$1\" = \"-a\" ]; then\n  printf '%s\\n' '. 86400 IN DNSKEY 257 3 8 bootstrapped' > \"$2\"\n  exit 1\nfi\nexit 2\n"
+		if err := os.WriteFile(fakeAnchor, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfgAnchor := baseTestConfig(t, map[string]string{
+			"CNAUTO":             "no",
+			"DNSSEC":             "yes",
+			"UNBOUND_ANCHOR_BIN": fakeAnchor,
+		}, res)
+		if err := os.MkdirAll(cfgAnchor.Paths.RulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(cfgAnchor.Paths.RulesDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+
+		if _, err := Materialize(cfgAnchor); err != nil {
+			t.Fatalf("Materialize DNSSEC anchor bootstrap failed: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(cfgAnchor.Paths.RulesDir, "root.key")); got != ". 86400 IN DNSKEY 257 3 8 bootstrapped\n" {
+			t.Fatalf("unexpected bootstrapped root.key: %q", got)
+		}
+
+		// Fails clearly when root.key cannot be seeded or bootstrapped.
+		cfgFail := baseTestConfig(t, map[string]string{
+			"CNAUTO":             "no",
+			"DNSSEC":             "yes",
+			"UNBOUND_ANCHOR_BIN": filepath.Join(t.TempDir(), "nonexistent-unbound-anchor"),
+		}, res)
+		if err := os.MkdirAll(cfgFail.Paths.RulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(cfgFail.Paths.RulesDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+		if _, err := Materialize(cfgFail); err == nil || !strings.Contains(err.Error(), "root.key") {
+			t.Fatalf("expected root.key bootstrap error, got: %v", err)
+		}
+	})
+
+	t.Run("missing_required_rules_returns_error", func(t *testing.T) {
+		cfg := baseTestConfig(t, nil, res)
+		if _, err := Materialize(cfg); err == nil || !strings.Contains(err.Error(), "root.hints") {
+			t.Fatalf("expected missing root.hints error, got: %v", err)
+		}
+
+		mustWrite(t, filepath.Join(cfg.Paths.RulesDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+		if _, err := Materialize(cfg); err == nil || !strings.Contains(err.Error(), "geoip.dat") {
+			t.Fatalf("expected missing geoip.dat error with CNAUTO=yes, got: %v", err)
+		}
+
+		cfgNoCN := baseTestConfig(t, map[string]string{"CNAUTO": "no"}, res)
+		if err := os.MkdirAll(cfgNoCN.Paths.RulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(cfgNoCN.Paths.RulesDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+		if _, err := Materialize(cfgNoCN); err != nil {
+			t.Fatalf("CNAUTO=no should not require geoip/geosite: %v", err)
+		}
+	})
+
+	t.Run("dangling_symlink_in_custom_dir_is_never_overwritten", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{"CNAUTO": "no"}, res)
+		if err := os.MkdirAll(cfg.Paths.CustomDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dangling := filepath.Join(cfg.Paths.CustomDir, "unbound_custom.conf")
+		if err := os.Symlink("/nonexistent/target.conf", dangling); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedFileIfMissing(cfg.Paths.DefaultsDir, "unbound_custom.conf", dangling, true); err != nil {
+			t.Fatalf("seedFileIfMissing failed on dangling symlink: %v", err)
+		}
+		info, err := os.Lstat(dangling)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected dangling symlink to remain a symlink, got mode %v", info.Mode())
+		}
+	})
+}
+
+func TestValidateRenderedRealBinaries(t *testing.T) {
+	unboundCheck := findTestBinary("UNBOUND_CHECK_TEST_BIN", "unbound-checkconf",
+		"/opt/homebrew/sbin/unbound-checkconf",
+		"/usr/sbin/unbound-checkconf",
+	)
+	unboundAnchor := findTestBinary("UNBOUND_ANCHOR_TEST_BIN", "unbound-anchor",
+		"/opt/homebrew/sbin/unbound-anchor",
+		"/usr/sbin/unbound-anchor",
+	)
+	oxidnsBin := findTestBinary("OXIDNS_TEST_BIN", "oxidns",
+		"/usr/local/bin/oxidns",
+	)
+	rulesDir := findRulesDir(
+		os.Getenv("RULES_TEST_DIR"),
+		"/usr/share/sodadns/defaults",
+	)
+
+	if unboundCheck == "" || oxidnsBin == "" || rulesDir == "" {
+		t.Skipf("real binaries/rules unavailable (unbound-checkconf=%q oxidns=%q rules=%q)", unboundCheck, oxidnsBin, rulesDir)
+	}
+	t.Logf("validating with unbound-checkconf=%s unbound-anchor=%s oxidns=%s rules=%s", unboundCheck, unboundAnchor, oxidnsBin, rulesDir)
+
+	repoDefaults := filepath.Join("..", "..", "defaults")
+	linuxRes := config.SystemResources{CPUs: 4, MemoryMB: 4096, NofileSoft: 65536, NofileHard: 65536, GOOS: "linux"}
+	darwinRes := config.SystemResources{CPUs: 2, MemoryMB: 2048, NofileSoft: 10240, NofileHard: 65536, GOOS: "darwin"}
+
+	profiles := []struct {
+		name string
+		env  map[string]string
+		res  config.SystemResources
+	}{
+		{
+			name: "default_cnauto_ipv6_no",
+			env:  nil,
+			res:  darwinRes,
+		},
+		{
+			name: "pure_recursive_dnssec_prefer_v4_allow_any",
+			env: map[string]string{
+				"CNAUTO":        "no",
+				"DNSSEC":        "yes",
+				"IPV6":          "prefer_v4",
+				"ALLOW_CLIENTS": "any",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "full_cnauto_cnfall_socks5_api_loopback_auth_webui_hosts_persist_daily",
+			env: map[string]string{
+				"DNSPORT":       "15353",
+				"LISTEN_ADDR":   "127.0.0.1",
+				"UNBOUND_PORT":  "15301",
+				"CNAUTO":        "yes",
+				"CNFALL":        "yes",
+				"USE_HOSTS":     "yes",
+				"SOCKS5":        "user:p@ss@127.0.0.1:1080",
+				"UPDATE":        "daily",
+				"CACHE_PERSIST": "yes",
+				"QUERY_TIMEOUT": "1500ms",
+				"API_ENABLE":    "yes",
+				"API_LISTEN":    "127.0.0.1:19199",
+				"API_WEBUI":     "yes",
+				"API_USER":      "admin",
+				"API_PASS":      `p@ss: "quoted" #1`,
+				"LOG_LEVEL":     "off",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "api_non_loopback_with_auth_and_unbound_ipv6",
+			env: map[string]string{
+				"API_ENABLE":   "yes",
+				"API_LISTEN":   "0.0.0.0:19199",
+				"API_USER":     "ops",
+				"API_PASS":     "s3cr3t!",
+				"UNBOUND_IPV6": "yes",
+				"DNSSEC":       "yes",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "ipv6_cn_only_monthly_neg_zero",
+			env: map[string]string{
+				"IPV6":          "cn_only",
+				"UPDATE":        "monthly",
+				"NEG_CACHE_TTL": "0",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "ipv6_cn_prefer_v4_yes_only6",
+			env: map[string]string{
+				"IPV6": "yes_only6",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "ipv6_prefer_v4_only6_cnfall_update_no",
+			env: map[string]string{
+				"IPV6":        "only6",
+				"CNFALL":      "yes",
+				"BLOCK_HTTPS": "no",
+				"UPDATE":      "no",
+				"LISTEN_ADDR": "::1",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "linux_ipv6_yes_serve_expired_off",
+			env: map[string]string{
+				"SERVE_EXPIRED_TTL": "0",
+				"IPV6":              "yes",
+				"LOG_LEVEL":         "debug",
+			},
+			res: linuxRes,
+		},
+		{
+			name: "custom_forward_with_ttl_auto_forward_no",
+			env: map[string]string{
+				"CUSTOM_FORWARD":     "198.51.100.53:53, tls://dns.example@203.0.113.53",
+				"CUSTOM_FORWARD_TTL": "120",
+				"AUTO_FORWARD":       "no",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "custom_forward_auto_forward_yes_ipv6_cn_prefer_v4",
+			env: map[string]string{
+				"CUSTOM_FORWARD": "198.51.100.53:53",
+				"AUTO_FORWARD":   "yes",
+				"IPV6":           "cn_prefer_v4",
+			},
+			res: darwinRes,
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	for _, tc := range profiles {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{
+				"UNBOUND_CHECK_BIN": unboundCheck,
+				"OXIDNS_BIN":        oxidnsBin,
+				"DEFAULTS_DIR":      repoDefaults,
+			}
+			if unboundAnchor != "" {
+				env["UNBOUND_ANCHOR_BIN"] = unboundAnchor
+			}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			cfg := baseTestConfig(t, env, tc.res)
+
+			if err := os.MkdirAll(cfg.Paths.RulesDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range ruleSeedFiles {
+				if err := os.Symlink(filepath.Join(rulesDir, name), filepath.Join(cfg.Paths.RulesDir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if cfg.DNSSEC && unboundAnchor == "" {
+				mustWrite(t, filepath.Join(cfg.Paths.RulesDir, "root.key"), testDNSSECRootKey)
+			}
+
+			paths, err := Materialize(cfg)
+			if err != nil {
+				t.Fatalf("Materialize failed: %v", err)
+			}
+			if err := ValidateRendered(ctx, cfg, paths); err != nil {
+				t.Fatalf("ValidateRendered failed: %v", err)
+			}
+		})
+	}
+
+	t.Run("validate_and_heal_restores_corrupt_dat", func(t *testing.T) {
+		defaultsDir := filepath.Join(t.TempDir(), "defaults")
+		if err := os.MkdirAll(defaultsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range ruleSeedFiles {
+			if err := os.Symlink(filepath.Join(rulesDir, name), filepath.Join(defaultsDir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cfg := baseTestConfig(t, map[string]string{
+			"UNBOUND_CHECK_BIN": unboundCheck,
+			"OXIDNS_BIN":        oxidnsBin,
+			"DEFAULTS_DIR":      defaultsDir,
+		}, darwinRes)
+
+		paths, err := Materialize(cfg)
+		if err != nil {
+			t.Fatalf("Materialize failed: %v", err)
+		}
+
+		// Corrupt geoip.dat with invalid non-empty payload and newer timestamp.
+		corruptPath := filepath.Join(cfg.Paths.RulesDir, "geoip.dat")
+		mustWriteWithTime(t, corruptPath, "not-a-valid-protobuf-geoip-file", time.Now().Add(time.Hour))
+
+		if err := ValidateRendered(ctx, cfg, paths); err == nil || !strings.Contains(err.Error(), "geoip.dat") {
+			t.Fatalf("expected ValidateRendered to fail on corrupt geoip.dat, got: %v", err)
+		}
+
+		var healLog bytes.Buffer
+		if err := ValidateAndHeal(ctx, cfg, paths, &healLog); err != nil {
+			t.Fatalf("ValidateAndHeal failed to heal corrupt geoip.dat: %v\nlog:\n%s", err, healLog.String())
+		}
+		if !strings.Contains(healLog.String(), "restoring geoip.dat from") {
+			t.Fatalf("expected heal warning log for geoip.dat, got: %q", healLog.String())
+		}
+		if strings.Contains(healLog.String(), "restoring geosite.dat") {
+			t.Fatalf("healthy geosite.dat must not be overwritten when only geoip.dat is corrupt, got: %q", healLog.String())
+		}
+		if err := ValidateRendered(ctx, cfg, paths); err != nil {
+			t.Fatalf("ValidateRendered still fails after heal: %v", err)
+		}
+
+		cfgHosts := baseTestConfig(t, map[string]string{
+			"UNBOUND_CHECK_BIN": unboundCheck,
+			"OXIDNS_BIN":        oxidnsBin,
+			"DEFAULTS_DIR":      defaultsDir,
+			"USE_HOSTS":         "yes",
+		}, darwinRes)
+		pathsHosts, err := Materialize(cfgHosts)
+		if err != nil {
+			t.Fatalf("Materialize hosts failed: %v", err)
+		}
+		futureTime := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+		geoipPath := filepath.Join(cfgHosts.Paths.RulesDir, "geoip.dat")
+		if err := os.Chtimes(geoipPath, futureTime, futureTime); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(pathsHosts.StagedDir, "hosts.txt"), "not-an-ip bad.lan\n")
+		var nonDatLog bytes.Buffer
+		if err := ValidateAndHeal(ctx, cfgHosts, pathsHosts, &nonDatLog); err == nil {
+			t.Fatalf("expected ValidateAndHeal to reject invalid hosts.txt via start probe")
+		}
+		if strings.Contains(nonDatLog.String(), "restoring geoip.dat") {
+			t.Fatalf("ValidateAndHeal must not overwrite healthy geoip.dat on hosts error: %q", nonDatLog.String())
+		}
+		stAfter, err := os.Stat(geoipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stAfter.ModTime().Equal(futureTime) {
+			t.Fatalf("healthy geoip.dat mtime changed from %v to %v", futureTime, stAfter.ModTime())
+		}
+	})
+
+	t.Run("rejects_invalid_config_with_stderr", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"UNBOUND_CHECK_BIN": unboundCheck,
+			"OXIDNS_BIN":        oxidnsBin,
+			"CNAUTO":            "no",
+		}, darwinRes)
+		if err := os.MkdirAll(cfg.Paths.RulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(rulesDir, "root.hints"), filepath.Join(cfg.Paths.RulesDir, "root.hints")); err != nil {
+			t.Fatal(err)
+		}
+		paths, err := Materialize(cfg)
+		if err != nil {
+			t.Fatalf("Materialize failed: %v", err)
+		}
+
+		mustWrite(t, paths.OxiDNSYAML, "plugins:\n  - tag: broken\n    type: nonexistent_plugin_xyz\n")
+		if err := ValidateRendered(ctx, cfg, paths); err == nil || !strings.Contains(err.Error(), "oxidns check") {
+			t.Fatalf("expected oxidns check failure, got: %v", err)
+		}
+
+		mustWrite(t, paths.UnboundConf, "server:\n  totally-invalid-directive: yes\n")
+		if err := ValidateRendered(ctx, cfg, paths); err == nil || !strings.Contains(err.Error(), "unbound-checkconf") {
+			t.Fatalf("expected unbound-checkconf failure, got: %v", err)
+		}
+		if err := ValidateAndHeal(ctx, cfg, paths, nil); err == nil || !strings.Contains(err.Error(), "unbound-checkconf") {
+			t.Fatalf("expected ValidateAndHeal to fail immediately on unbound-checkconf error, got: %v", err)
+		}
+	})
+
+	t.Run("rules_ttl_all_forms_and_stage_validate_hot_reload", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{
+			"UNBOUND_CHECK_BIN":  unboundCheck,
+			"OXIDNS_BIN":         oxidnsBin,
+			"DEFAULTS_DIR":       repoDefaults,
+			"CUSTOM_FORWARD":     "198.51.100.53:53",
+			"CUSTOM_FORWARD_TTL": "120",
+			"RULES_TTL":          "15",
+		}, darwinRes)
+		if err := os.MkdirAll(cfg.Paths.RulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cfg.Paths.CustomDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range ruleSeedFiles {
+			if err := os.Symlink(filepath.Join(rulesDir, name), filepath.Join(cfg.Paths.RulesDir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		ttlRulesContent := strings.Join([]string{
+			"# All three rule forms for real oxidns check",
+			"corp.example@198.51.100.53:53,203.0.113.53:53",
+			"app.example@@192.0.2.10",
+			"app.example@@2001:db8::10",
+			"exact.example@@@192.0.2.20",
+			"k8s.*.example@@192.0.2.30",
+			"dl[0-8].example@@192.0.2.40",
+			"alias.example@@target.example",
+		}, "\n") + "\n"
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt"), ttlRulesContent)
+
+		paths, err := Materialize(cfg)
+		if err != nil {
+			t.Fatalf("Materialize with TTL rules failed: %v", err)
+		}
+		if err := ValidateRendered(ctx, cfg, paths); err != nil {
+			t.Fatalf("ValidateRendered with all TTL rule forms failed: %v", err)
+		}
+		if err := ValidateUnboundFile(ctx, cfg, paths.UnboundConf); err != nil {
+			t.Fatalf("ValidateUnboundFile failed on valid unbound.conf: %v", err)
+		}
+
+		// StageAndValidateOxiDNS updates oxidns.yaml atomically on valid edit.
+		updatedRules := ttlRulesContent + "extra.example@@192.0.2.99\n"
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt"), updatedRules)
+		if err := StageAndValidateOxiDNS(ctx, cfg, paths.OxiDNSYAML); err != nil {
+			t.Fatalf("StageAndValidateOxiDNS failed on valid update: %v", err)
+		}
+		validYAML := mustReadBytes(t, paths.OxiDNSYAML)
+		mustContain(t, string(validYAML), "domain:extra.example 192.0.2.99")
+
+		// StageAndValidateOxiDNS rejects syntax error and leaves existing oxidns.yaml untouched.
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt"), "broken-line-no-at\n")
+		if err := StageAndValidateOxiDNS(ctx, cfg, paths.OxiDNSYAML); err == nil || !strings.Contains(err.Error(), "force_ttl_rules.txt:1:") {
+			t.Fatalf("expected StageAndValidateOxiDNS syntax error, got: %v", err)
+		}
+		if !bytes.Equal(validYAML, mustReadBytes(t, paths.OxiDNSYAML)) {
+			t.Fatalf("StageAndValidateOxiDNS modified oxidns.yaml despite syntax error")
+		}
+
+		// StageAndValidateOxiDNS rejects oxidns check failure and leaves existing oxidns.yaml untouched.
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt"), updatedRules)
+		badCfg := cfg
+		badCfg.LogLevel = config.LogLevel("bogus")
+		if err := StageAndValidateOxiDNS(ctx, badCfg, paths.OxiDNSYAML); err == nil || !strings.Contains(err.Error(), "oxidns check") {
+			t.Fatalf("expected StageAndValidateOxiDNS oxidns check failure, got: %v", err)
+		}
+		if !bytes.Equal(validYAML, mustReadBytes(t, paths.OxiDNSYAML)) {
+			t.Fatalf("StageAndValidateOxiDNS modified oxidns.yaml despite oxidns check failure")
+		}
+
+		entries, err := os.ReadDir(filepath.Dir(paths.OxiDNSYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".tmp-") {
+				t.Fatalf("leftover staged temp file: %s", e.Name())
+			}
+		}
+
+		cfgHostsStage := baseTestConfig(t, map[string]string{
+			"UNBOUND_CHECK_BIN": unboundCheck,
+			"OXIDNS_BIN":        oxidnsBin,
+			"DEFAULTS_DIR":      repoDefaults,
+			"USE_HOSTS":         "yes",
+		}, darwinRes)
+		if err := os.MkdirAll(cfgHostsStage.Paths.RulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cfgHostsStage.Paths.CustomDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range ruleSeedFiles {
+			if err := os.Symlink(filepath.Join(rulesDir, name), filepath.Join(cfgHostsStage.Paths.RulesDir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWrite(t, filepath.Join(cfgHostsStage.Paths.CustomDir, "hosts.txt"), "192.0.2.10 ok.lan\n")
+		mustWrite(t, filepath.Join(cfgHostsStage.Paths.CustomDir, "force_cn.txt"), "domain:ok.cn\n")
+		pathsStage, err := Materialize(cfgHostsStage)
+		if err != nil {
+			t.Fatalf("Materialize staged hosts failed: %v", err)
+		}
+		goodStageYAML := mustReadBytes(t, pathsStage.OxiDNSYAML)
+		goodStagedHosts := mustRead(t, filepath.Join(pathsStage.StagedDir, "hosts.txt"))
+		goodStagedForceCN := mustRead(t, filepath.Join(pathsStage.StagedDir, "force_cn.txt"))
+
+		mustWrite(t, filepath.Join(cfgHostsStage.Paths.CustomDir, "hosts.txt"), "not-an-ip bad.lan\n")
+		if err := StageAndValidateOxiDNS(ctx, cfgHostsStage, pathsStage.OxiDNSYAML); err == nil || !IsValidationFailure(err) {
+			t.Fatalf("expected ValidationFailureError for invalid hosts.txt, got: %v", err)
+		}
+		if !bytes.Equal(goodStageYAML, mustReadBytes(t, pathsStage.OxiDNSYAML)) {
+			t.Fatalf("StageAndValidateOxiDNS mutated oxidns.yaml on bad hosts.txt")
+		}
+		if got := mustRead(t, filepath.Join(pathsStage.StagedDir, "hosts.txt")); got != goodStagedHosts {
+			t.Fatalf("StageAndValidateOxiDNS mutated staged hosts.txt on bad hosts.txt: %q", got)
+		}
+
+		mustWrite(t, filepath.Join(cfgHostsStage.Paths.CustomDir, "hosts.txt"), "192.0.2.10 ok.lan\n")
+		mustWrite(t, filepath.Join(cfgHostsStage.Paths.CustomDir, "force_cn.txt"), "regexp:([\n")
+		if err := StageAndValidateProviderFile(ctx, cfgHostsStage, "force_cn.txt"); err == nil || !IsValidationFailure(err) {
+			t.Fatalf("expected ValidationFailureError for bad force_cn.txt regex, got: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(pathsStage.StagedDir, "force_cn.txt")); got != goodStagedForceCN {
+			t.Fatalf("StageAndValidateProviderFile mutated staged force_cn.txt on bad regex: %q", got)
+		}
+
+		mustWrite(t, filepath.Join(cfgHostsStage.Paths.CustomDir, "force_cn.txt"), "domain:updated.cn\n")
+		if err := StageAndValidateProviderFile(ctx, cfgHostsStage, "force_cn.txt"); err != nil {
+			t.Fatalf("StageAndValidateProviderFile failed on valid update: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(pathsStage.StagedDir, "force_cn.txt")); got != "domain:updated.cn\n" {
+			t.Fatalf("expected staged force_cn.txt updated, got: %q", got)
+		}
+		if err := RollbackProviderFile(cfgHostsStage, "force_cn.txt"); err != nil {
+			t.Fatalf("RollbackProviderFile failed: %v", err)
+		}
+		if got := mustRead(t, filepath.Join(pathsStage.StagedDir, "force_cn.txt")); got != goodStagedForceCN {
+			t.Fatalf("RollbackProviderFile did not restore previous force_cn.txt: %q", got)
+		}
+
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "unbound_custom.conf"), "server:\n  totally-invalid-option: yes\n")
+		if _, err := StageAndValidateUnbound(ctx, cfg, paths.UnboundConf); err == nil || !strings.Contains(err.Error(), "unbound-checkconf") {
+			t.Fatalf("expected StageAndValidateUnbound error on invalid unbound_custom.conf, got: %v", err)
+		}
+		if err := ValidateUnboundFile(ctx, cfg, paths.UnboundConf); err != nil {
+			t.Fatalf("expected live staged unbound.conf to remain valid after rejected edit, got: %v", err)
+		}
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "unbound_custom.conf"), "forward-zone:\n  name: \"corp.internal.\"\n  forward-addr: 192.0.2.53\n")
+		changed, err := StageAndValidateUnbound(ctx, cfg, paths.UnboundConf)
+		if err != nil {
+			t.Fatalf("StageAndValidateUnbound failed on valid forward-zone: %v", err)
+		}
+		if !changed {
+			t.Fatalf("expected localDomainsChanged=true when adding forward-zone")
+		}
+	})
+}
+
+func findTestBinary(envKey, lookName string, fallbacks ...string) string {
+	if p := os.Getenv(envKey); p != "" {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	if p, err := exec.LookPath(lookName); err == nil {
+		return p
+	}
+	for _, p := range fallbacks {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func findRulesDir(candidates ...string) string {
+	for _, dir := range candidates {
+		if dir == "" {
+			continue
+		}
+		ok := true
+		for _, f := range ruleSeedFiles {
+			if st, err := os.Stat(filepath.Join(dir, f)); err != nil || st.IsDir() {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return dir
+		}
+	}
+	return ""
+}
+
+func assertOrdered(t *testing.T, haystack string, needles ...string) {
+	t.Helper()
+	prev := -1
+	prevNeedle := ""
+	for _, n := range needles {
+		idx := strings.Index(haystack, n)
+		if idx < 0 {
+			t.Fatalf("expected output to contain %q\n--- output ---\n%s", n, haystack)
+		}
+		if idx <= prev {
+			t.Fatalf("expected %q (pos %d) after %q (pos %d)\n--- output ---\n%s", n, idx, prevNeedle, prev, haystack)
+		}
+		prev = idx
+		prevNeedle = n
+	}
+}
+
+func mustContain(t *testing.T, haystack string, needles ...string) {
+	t.Helper()
+	for _, n := range needles {
+		if !strings.Contains(haystack, n) {
+			t.Errorf("expected output to contain %q\n--- output ---\n%s", n, haystack)
+		}
+	}
+}
+
+func mustNotContain(t *testing.T, haystack string, needles ...string) {
+	t.Helper()
+	for _, n := range needles {
+		if strings.Contains(haystack, n) {
+			t.Errorf("expected output NOT to contain %q\n--- output ---\n%s", n, haystack)
+		}
+	}
+}
+
+func mustWrite(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %q: %v", path, err)
+	}
+}
+
+func mustWriteWithTime(t *testing.T, path, content string, mtime time.Time) {
+	t.Helper()
+	mustWrite(t, path, content)
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatalf("chtimes %q: %v", path, err)
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	return string(mustReadBytes(t, path))
+}
+
+func mustReadBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %q: %v", path, err)
+	}
+	return b
+}
+
+func TestParseUnboundCustomLocalDomains(t *testing.T) {
+	dir := t.TempDir()
+	baseDir := t.TempDir()
+	incPath := filepath.Join(baseDir, "rel-extra.conf")
+	mustWrite(t, incPath, "auth-zone:\n  name: \"auth.example.\"\n")
+
+	path := filepath.Join(dir, "unbound_custom.conf")
+	content := `
+server:
+  local-zone: "corp.example." static
+  local-data: "nas.corp.example. 60 IN A 192.168.1.50"
+  local-zone: "ir.example." inform_redirect
+  local-data: "ir.example. 60 IN A 10.9.0.1"
+  local-zone: "id.example." inform_deny
+  local-data: "a.id.example. 60 IN A 10.9.0.2"
+  local-zone: "ad.example." always_deny
+  local-data: "a.ad.example. 60 IN A 10.9.0.3"
+  local-zone: "trans.example." transparent
+  local-data: 'priv.trans.example. 60 IN A 192.168.2.50'
+  local-zone: "inf.example." inform
+  local-data: "priv.inf.example. 60 IN A 192.168.3.50"
+  local-data: "bare.office.example. 60 IN A 10.20.30.40"
+  local-data: "cgnat.office.example. 60 IN A 100.64.1.2"
+  local-data: "ula.office.example. 60 IN AAAA fd12::1"
+  local-zone: "public-mock.example." static
+  local-data: "public-mock.example. 60 IN A 93.184.216.34"
+  include: "rel-extra.conf"
+forward-zone:
+  name: "intranet.example."
+  forward-addr: 192.168.1.53
+forward-zone: name: 'inline.example.'
+  forward-addr: 192.168.1.54
+forward-zone:
+  name: "."
+  forward-addr: 1.1.1.1
+stub-zone:
+  name: "campus.example"
+  stub-addr: 10.0.0.53
+`
+	mustWrite(t, path, content)
+
+	got := ParseUnboundCustomLocalDomainsWithBaseDir(path, baseDir)
+	want := []string{
+		"domain:ad.example",
+		"domain:auth.example",
+		"domain:campus.example",
+		"domain:corp.example",
+		"domain:id.example",
+		"domain:inline.example",
+		"domain:intranet.example",
+		"domain:ir.example",
+		"full:bare.office.example",
+		"full:cgnat.office.example",
+		"full:priv.inf.example",
+		"full:priv.trans.example",
+		"full:ula.office.example",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ParseUnboundCustomLocalDomainsWithBaseDir() = %v, want %v", got, want)
+	}
+}
+
+func TestRound2StagingLKGAndLowFDFloor(t *testing.T) {
+	lowFD := config.SystemResources{CPUs: 4, MemoryMB: 1024, NofileSoft: 256, NofileHard: 256, GOOS: "linux"}
+	cfgLow := baseTestConfig(t, map[string]string{"UNBOUND_THREADS": "4"}, lowFD)
+	if cfgLow.Sizing.IncomingNumTCP < 4 {
+		gotLow := RenderOxiDNSConfig(cfgLow)
+		wantLine := fmt.Sprintf("max_conns: %d", cfgLow.Sizing.IncomingNumTCP)
+		mustContain(t, gotLow, wantLine)
+	}
+
+	oxidnsBin := os.Getenv("OXIDNS_TEST_BIN")
+	rulesDir := os.Getenv("RULES_TEST_DIR")
+	unboundCheck := findTestBinary("UNBOUND_CHECK_TEST_BIN", "unbound-checkconf", "/opt/homebrew/sbin/unbound-checkconf", "/usr/sbin/unbound-checkconf")
+	if oxidnsBin == "" || rulesDir == "" || unboundCheck == "" {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	res := config.SystemResources{CPUs: 4, MemoryMB: 4096, NofileSoft: 10240, NofileHard: 65536, GOOS: "darwin"}
+	cfg := baseTestConfig(t, map[string]string{
+		"UNBOUND_CHECK_BIN": unboundCheck,
+		"OXIDNS_BIN":        oxidnsBin,
+		"DEFAULTS_DIR":      rulesDir,
+		"USE_HOSTS":         "yes",
+	}, res)
+	if err := os.MkdirAll(cfg.Paths.CustomDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt"), "192.0.2.10 ok.lan\n")
+
+	var bootLog bytes.Buffer
+	paths, err := PrepareForRun(ctx, cfg, false, &bootLog)
+	if err != nil {
+		t.Fatalf("initial PrepareForRun failed: %v", err)
+	}
+	goodStaged := mustRead(t, filepath.Join(paths.StagedDir, "hosts.txt"))
+
+	mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt"), "not-an-ip broken.lan\n")
+	if _, err := RenderAndValidateReadOnly(ctx, cfg); err == nil {
+		t.Fatalf("expected RenderAndValidateReadOnly to reject bad hosts.txt")
+	}
+	if got := mustRead(t, filepath.Join(paths.StagedDir, "hosts.txt")); got != goodStaged {
+		t.Fatalf("RenderAndValidateReadOnly clobbered live RunDir/custom/hosts.txt: %q", got)
+	}
+
+	if err := os.RemoveAll(cfg.Paths.RunDir); err != nil {
+		t.Fatal(err)
+	}
+	var rebootLog bytes.Buffer
+	rebootPaths, err := PrepareForRun(ctx, cfg, false, &rebootLog)
+	if err != nil {
+		t.Fatalf("PrepareForRun reboot should fall back to LKG snapshot, got error: %v\nlog:\n%s", err, rebootLog.String())
+	}
+	if !strings.Contains(rebootLog.String(), "falling back to persisted last-known-good snapshot") {
+		t.Fatalf("expected LKG fallback warning, got:\n%s", rebootLog.String())
+	}
+	if got := mustRead(t, filepath.Join(rebootPaths.StagedDir, "hosts.txt")); got != goodStaged {
+		t.Fatalf("expected LKG hosts.txt restored to RunDir/custom, got %q", got)
+	}
+}
+
+func TestRound3PlainRenderGuardSweepAndPerFileLKG(t *testing.T) {
+	res := config.SystemResources{CPUs: 4, MemoryMB: 4096, NofileSoft: 10240, NofileHard: 65536, GOOS: "darwin"}
+	cfg := baseTestConfig(t, map[string]string{
+		"CNAUTO":    "no",
+		"USE_HOSTS": "yes",
+	}, res)
+	if err := os.MkdirAll(cfg.Paths.DefaultsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(cfg.Paths.DefaultsDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+	if err := os.MkdirAll(cfg.Paths.CustomDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt"), "192.0.2.10 ok.lan\n")
+
+	paths, err := MaterializeIfNotLive(cfg)
+	if err != nil {
+		t.Fatalf("initial MaterializeIfNotLive failed: %v", err)
+	}
+	if err := SaveLastKnownGoodAll(cfg, paths.StagedDir); err != nil {
+		t.Fatalf("SaveLastKnownGoodAll failed: %v", err)
+	}
+
+	mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt"), "not-an-ip poisoned.lan\n")
+	if _, err := MaterializeIfNotLive(cfg); err == nil {
+		t.Fatalf("expected MaterializeIfNotLive to refuse overwriting existing live RunDir")
+	}
+	if got := mustRead(t, filepath.Join(paths.StagedDir, "hosts.txt")); strings.Contains(got, "poisoned.lan") {
+		t.Fatalf("MaterializeIfNotLive clobbered live RunDir/custom/hosts.txt: %q", got)
+	}
+
+	mustWrite(t, filepath.Join(paths.StagedDir, "hosts.txt"), "not-an-ip polluted-run.lan\n")
+	mustWrite(t, filepath.Join(paths.StagedDir, "unbound_custom.conf"), "forward-zone:\n  name: \"corp.lan.\"\n  forward-addr: 192.0.2.53\n")
+	if err := SaveLastKnownGoodUnbound(cfg); err != nil {
+		t.Fatalf("SaveLastKnownGoodUnbound failed: %v", err)
+	}
+	lkgHosts := mustRead(t, filepath.Join(LastKnownGoodDir(cfg), "hosts.txt"))
+	if strings.Contains(lkgHosts, "polluted-run.lan") {
+		t.Fatalf("SaveLastKnownGoodUnbound copied unvalidated hosts.txt into LKG: %q", lkgHosts)
+	}
+	lkgUnbound := mustRead(t, filepath.Join(LastKnownGoodDir(cfg), "unbound_custom.conf"))
+	if !strings.Contains(lkgUnbound, "corp.lan") {
+		t.Fatalf("SaveLastKnownGoodUnbound did not persist unbound_custom.conf: %q", lkgUnbound)
+	}
+
+	activeTmp := filepath.Join(cfg.Paths.RunDir, ".tmp-stage-live-sentinel")
+	if err := os.MkdirAll(activeTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	okBin := filepath.Join(t.TempDir(), "ok.sh")
+	if err := os.WriteFile(okBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Paths.UnboundCheckBin = okBin
+	cfg.Paths.OxiDNSBin = okBin
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = RenderAndValidateReadOnly(ctx, cfg)
+	if _, err := os.Stat(activeTmp); err != nil {
+		t.Fatalf("RenderAndValidateReadOnly swept active watcher temp dir: %v", err)
+	}
+}

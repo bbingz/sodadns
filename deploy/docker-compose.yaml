@@ -1,0 +1,57 @@
+services:
+  sodadns:
+    image: ${SODADNS_IMAGE:-ghcr.io/bbingz/sodadns:latest}
+    container_name: sodadns
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 20s
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      # Named volume initializes automatically with image ownership (10001:10001).
+      # To use a host bind mount instead: mkdir -p ./data && chown -R 10001:10001 ./data
+      # then replace the entry below with `- ./data:/data`.
+      - sodadns_data:/data
+    environment:
+      TZ: Asia/Shanghai
+      DNSPORT: "53"
+      UNBOUND_PORT: "5301"
+      CNAUTO: "yes"
+      CNFALL: "no"
+      IPV6: "no"
+      UNBOUND_IPV6: "no"
+      BLOCK_HTTPS: "yes"
+      DNSSEC: "no"
+      UPDATE: weekly
+      WATCH_CUSTOM: "yes"
+      LOG_LEVEL: warn
+      # Optional third forwarding branch (e.g., side-router / FakeIP / corporate DNS)
+      # CUSTOM_FORWARD: "udp://192.168.1.2:53"
+      # CUSTOM_FORWARD_TTL: "0"
+      # AUTO_FORWARD: "no"
+      # Optional fixed TTL (seconds) for /data/custom/force_ttl_rules.txt entries
+      # RULES_TTL: "0"
+      # Client CIDR allowlist for DNS queries.
+      # Safe default allows loopback, RFC1918 private LANs, CGNAT (100.64.0.0/10), IPv6 ULA (fc00::/7), and link-local (fe80::/10).
+      # Customize with comma-separated CIDRs for your LAN/campus subnets, or set "any" to allow all clients.
+      # ALLOW_CLIENTS: "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,::1/128,fc00::/7,fe80::/10"
+      # Optional SOCKS5 upstream proxy, e.g. socks5://127.0.0.1:1080
+      # SOCKS5: ""
+      # Optional loopback-only management API and WebUI
+      # API_ENABLE: "yes"
+      # API_LISTEN: "127.0.0.1:9199"
+      # API_WEBUI: "yes"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  sodadns_data:

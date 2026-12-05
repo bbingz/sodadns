@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go-and-lint:
+    name: Go test and lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Ensure YAML validator and actionlint are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ruby >/dev/null 2>&1 && ! python3 -c 'import yaml' >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+          if ! command -v actionlint >/dev/null 2>&1; then
+            go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+            echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Run full CI check gate
+        shell: bash
+        run: ./scripts/ci-check.sh
+
+  live-e2e:
+    name: Live E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Unbound and DNS tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unbound unbound-anchor dnsutils
+          sudo systemctl disable --now unbound || true
+          sudo install -m 0755 /usr/sbin/unbound /usr/local/bin/unbound
+          sudo install -m 0755 /usr/sbin/unbound-checkconf /usr/local/bin/unbound-checkconf
+          sudo install -m 0755 /usr/sbin/unbound-anchor /usr/local/bin/unbound-anchor
+
+      - name: Install OxiDNS v1.7.1
+        shell: bash
+        env:
+          OXIDNS_VERSION: v1.7.1
+          OXIDNS_SHA256: 6c82984e477d70d0c9259a6c7997496e248c78a384b2b7585908bba7f4af854c
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL --retry 3 \
+            "https://github.com/svenshi/oxidns/releases/download/${OXIDNS_VERSION}/oxidns-x86_64-unknown-linux-musl.tar.gz" \
+            -o "${tmpdir}/oxidns.tar.gz"
+          echo "${OXIDNS_SHA256}  ${tmpdir}/oxidns.tar.gz" | sha256sum -c -
+          tar -xzf "${tmpdir}/oxidns.tar.gz" -C "${tmpdir}"
+          sudo install -m 0755 "${tmpdir}/oxidns" /usr/local/bin/oxidns
+          sudo mkdir -p /usr/share/sodadns
+          sudo cp -a "${tmpdir}/webui" /usr/share/sodadns/webui
+
+      - name: Run live E2E test suite
+        shell: bash
+        env:
+          UNBOUND_BIN: /usr/local/bin/unbound
+          UNBOUND_CHECK_BIN: /usr/local/bin/unbound-checkconf
+          UNBOUND_ANCHOR_BIN: /usr/local/bin/unbound-anchor
+        run: ./scripts/live-e2e.sh
+
+  docker-build-smoke:
+    name: Docker build smoke (amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: sodadns:ci
+          build-args: |
+            VERSION=ci-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test render, config validation, and bundled licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm sodadns:ci render --validate
+          docker run --rm -e DNSSEC=yes sodadns:ci render --validate
+          docker run --rm --entrypoint /bin/sh sodadns:ci -c '
+            set -eu
+            for f in LICENSE THIRD_PARTY_NOTICES.md oxidns-LICENSE unbound-LICENSE go-LICENSE; do
+              test -s "/usr/share/licenses/sodadns/${f}"
+            done
+          '
+
+      - name: Smoke test running container (cap_drop + privileged port 53 + healthcheck)
+        shell: bash
+        run: |
+          set -euo pipefail
+          container_name="sodadns-ci-smoke"
+          cleanup() {
+            docker rm -f "${container_name}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "${container_name}" \
+            --cap-drop=ALL \
+            --cap-add=NET_BIND_SERVICE \
+            --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
+            --health-interval=2s \
+            --health-start-period=2s \
+            -e LISTEN_ADDR=127.0.0.1 \
+            -e DNSPORT=53 \
+            -e UNBOUND_PORT=5301 \
+            -e ALLOW_CLIENTS=198.51.100.0/24 \
+            -e UPDATE=no \
+            -e API_ENABLE=yes \
+            -e API_LISTEN=127.0.0.1:19199 \
+            sodadns:ci
+
+          healthy=0
+          for _ in $(seq 1 30); do
+            if [ "$(docker inspect -f '{{.State.Running}}' "${container_name}")" != "true" ]; then
+              echo "container exited before becoming healthy" >&2
+              break
+            fi
+            status="$(docker inspect -f '{{.State.Health.Status}}' "${container_name}")"
+            if [ "${status}" = "healthy" ]; then
+              healthy=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "${healthy}" -ne 1 ]; then
+            echo "container failed healthcheck; status=$(docker inspect -f '{{.State.Health.Status}}' "${container_name}" 2>/dev/null || true)" >&2
+            docker logs "${container_name}" >&2 || true
+            exit 1
+          fi
+
+          docker exec "${container_name}" /usr/local/bin/sodadns test --quick --cn-domain localhost. --timeout 2s
+
+          uid="$(docker exec "${container_name}" id -u)"
+          if [ "${uid}" != "10001" ]; then
+            echo "expected non-root uid 10001, got ${uid}" >&2
+            exit 1
+          fi
+
+      - name: Cleanup smoke container
+        if: always()
+        shell: bash
+        run: docker rm -f sodadns-ci-smoke >/dev/null 2>&1 || true

@@ -1,0 +1,16 @@
+.git
+.github
+.DS_Store
+*.env
+.env*
+*.log
+*.tmp
+*.bak
+*.out
+coverage.*
+CHANGELOG.md
+MEMO.md
+AGENTS.md
+README.md
+deploy/
+scripts/
