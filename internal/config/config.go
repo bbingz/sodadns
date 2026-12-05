@@ -61,6 +61,11 @@ func ParseIPv6Mode(raw string) (IPv6Mode, error) {
 	}
 }
 
+const (
+	DefaultGeoIPURL   = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
+	DefaultGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+)
+
 type UpdateSchedule string
 
 const (
@@ -84,6 +89,33 @@ func (u UpdateSchedule) CronExpr() (string, bool) {
 		return "15 4 1 * *", true
 	default:
 		return "", false
+	}
+}
+
+func (u UpdateSchedule) NextRun(now time.Time) (time.Time, bool) {
+	loc := now.Location()
+	switch u {
+	case UpdateDaily:
+		next := time.Date(now.Year(), now.Month(), now.Day(), 4, 15, 0, 0, loc)
+		if !next.After(now) {
+			next = time.Date(now.Year(), now.Month(), now.Day()+1, 4, 15, 0, 0, loc)
+		}
+		return next, true
+	case UpdateWeekly:
+		daysUntilWed := (int(time.Wednesday) - int(now.Weekday()) + 7) % 7
+		next := time.Date(now.Year(), now.Month(), now.Day()+daysUntilWed, 4, 15, 0, 0, loc)
+		if !next.After(now) {
+			next = time.Date(now.Year(), now.Month(), now.Day()+daysUntilWed+7, 4, 15, 0, 0, loc)
+		}
+		return next, true
+	case UpdateMonthly:
+		next := time.Date(now.Year(), now.Month(), 1, 4, 15, 0, 0, loc)
+		if !next.After(now) {
+			next = time.Date(now.Year(), now.Month()+1, 1, 4, 15, 0, 0, loc)
+		}
+		return next, true
+	default:
+		return time.Time{}, false
 	}
 }
 
@@ -185,6 +217,8 @@ type Config struct {
 	UseHosts               bool
 	DNSSEC                 bool
 	Update                 UpdateSchedule
+	GeoIPURL               string
+	GeoSiteURL             string
 	CacheSize              int
 	LazyCacheTTL           int
 	MinTTL                 int
@@ -242,6 +276,8 @@ func LoadFromEnv(lookup func(string) (string, bool), res SystemResources) (Confi
 		UseHosts:             false,
 		DNSSEC:               false,
 		Update:               UpdateWeekly,
+		GeoIPURL:             DefaultGeoIPURL,
+		GeoSiteURL:           DefaultGeoSiteURL,
 		CacheSize:            0,
 		LazyCacheTTL:         86400,
 		MinTTL:               30,
@@ -378,6 +414,20 @@ func LoadFromEnv(lookup func(string) (string, bool), res SystemResources) (Confi
 			return Config{}, err
 		}
 		cfg.Update = sched
+	}
+	if raw, ok := env.get("GEOIP_URL"); ok {
+		u, err := parseRuleDownloadURL("GEOIP_URL", raw)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.GeoIPURL = u
+	}
+	if raw, ok := env.get("GEOSITE_URL"); ok {
+		u, err := parseRuleDownloadURL("GEOSITE_URL", raw)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.GeoSiteURL = u
 	}
 
 	if cfg.CacheSize, err = env.nonNegIntOr("CACHE_SIZE", cfg.CacheSize); err != nil {
@@ -1018,6 +1068,76 @@ func validateUpstreamAddr(field, addr, rawItem string) error {
 		Value:   redactUpstream(rawItem),
 		Message: "must be IP, IP:port, [IPv6]:port, host, host:port, or scheme://...",
 	}
+}
+
+func parseRuleDownloadURL(field, raw string) (string, error) {
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", &ValidationError{
+				Field:   field,
+				Value:   RedactUpstreamValue(raw),
+				Message: "must not contain whitespace or control characters",
+			}
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", &ValidationError{
+			Field:   field,
+			Value:   RedactUpstreamValue(raw),
+			Message: "must be a valid http:// or https:// URL",
+		}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", &ValidationError{
+			Field:   field,
+			Value:   RedactUpstreamValue(raw),
+			Message: "scheme must be http or https",
+		}
+	}
+	host := u.Hostname()
+	if u.Host == "" || host == "" {
+		return "", &ValidationError{
+			Field:   field,
+			Value:   RedactUpstreamValue(raw),
+			Message: "URL is missing host",
+		}
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", &ValidationError{
+			Field:   field,
+			Value:   RedactUpstreamValue(raw),
+			Message: "port must be in 1..65535",
+		}
+	}
+	if portStr := u.Port(); portStr != "" {
+		if _, err := parsePort(portStr); err != nil {
+			return "", &ValidationError{
+				Field:   field,
+				Value:   RedactUpstreamValue(raw),
+				Message: "port must be in 1..65535",
+			}
+		}
+	}
+	if ip, ipErr := netip.ParseAddr(host); ipErr == nil {
+		if ip.Zone() != "" {
+			return "", &ValidationError{
+				Field:   field,
+				Value:   RedactUpstreamValue(raw),
+				Message: "zoned IP host is not supported",
+			}
+		}
+		return raw, nil
+	}
+	if !isValidBareHostname(host) {
+		return "", &ValidationError{
+			Field:   field,
+			Value:   RedactUpstreamValue(raw),
+			Message: "host must be a valid hostname or IP literal",
+		}
+	}
+	return raw, nil
 }
 
 func isValidBareHostname(raw string) bool {

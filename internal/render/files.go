@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -955,14 +956,26 @@ func validateDatRules(ctx context.Context, cfg config.Config) error {
 	return nil
 }
 
+func lookupDatRuleSpec(ruleName string) (datRuleSpec, bool) {
+	for _, spec := range datRuleSpecs {
+		if spec.name == ruleName {
+			return spec, true
+		}
+	}
+	return datRuleSpec{}, false
+}
+
 func validateOneDatRule(ctx context.Context, cfg config.Config, spec datRuleSpec) error {
+	return validateDatFilePath(ctx, cfg, spec, filepath.Join(cfg.Paths.RulesDir, spec.name))
+}
+
+func validateDatFilePath(ctx context.Context, cfg config.Config, spec datRuleSpec, datPath string) error {
 	tmpDir, err := os.MkdirTemp("", "sodadns-datcheck-*")
 	if err != nil {
 		return fmt.Errorf("render: create dat check temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	datPath := filepath.Join(cfg.Paths.RulesDir, spec.name)
 	outDir := filepath.Join(tmpDir, spec.kind)
 	args := []string{
 		"export-dat",
@@ -974,6 +987,66 @@ func validateOneDatRule(ctx context.Context, cfg config.Config, spec datRuleSpec
 		args = append(args, "--selector", sel)
 	}
 	return runValidator(ctx, "oxidns export-dat "+spec.name, cfg.Paths.OxiDNSBin, args...)
+}
+
+func ValidateAndPromoteDatRule(ctx context.Context, cfg config.Config, ruleName, stagedPath string) (bool, error) {
+	spec, ok := lookupDatRuleSpec(ruleName)
+	if !ok {
+		return false, fmt.Errorf("render: unsupported rule file %q", ruleName)
+	}
+	if cfg.Paths.RulesDir == "" {
+		return false, errors.New("render: RULES_DIR is empty")
+	}
+	if stagedPath == "" {
+		return false, fmt.Errorf("render: staged path for %s is empty", spec.name)
+	}
+
+	stagedSum, err := fileSHA256(stagedPath)
+	if err != nil {
+		return false, fmt.Errorf("render: hash staged %s: %w", spec.name, err)
+	}
+
+	dst := filepath.Join(cfg.Paths.RulesDir, spec.name)
+	if curSum, err := fileSHA256(dst); err == nil && curSum == stagedSum {
+		return false, nil
+	}
+
+	if err := validateDatFilePath(ctx, cfg, spec, stagedPath); err != nil {
+		return false, wrapValidationErr(ctx, err)
+	}
+	if err := os.MkdirAll(cfg.Paths.RulesDir, 0o755); err != nil {
+		return false, fmt.Errorf("render: create rules dir %q: %w", cfg.Paths.RulesDir, err)
+	}
+	if err := copyFileAtomic(stagedPath, dst, 0o644); err != nil {
+		return false, fmt.Errorf("render: promote %s: %w", spec.name, err)
+	}
+	return true, nil
+}
+
+func fileSHA256(path string) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	f, err := os.Open(path)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return zero, err
+	}
+	if info.IsDir() {
+		return zero, fmt.Errorf("%q is a directory", path)
+	}
+	if info.Size() == 0 {
+		return zero, fmt.Errorf("%q is empty", path)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return zero, err
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
 }
 
 func hasDefaultFile(defaultsDir, name string) bool {

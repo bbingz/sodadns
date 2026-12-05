@@ -7,13 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bbingz/sodadns/internal/config"
@@ -104,6 +102,7 @@ type customWatcher struct {
 	retryBackoff          map[string]time.Duration
 	lastRetrySnap         map[string]contentSnap
 	readErrs              map[string]string
+	apiMu                 *sync.Mutex
 	httpClient            *http.Client
 	sighupUnboundCh       chan<- controlReq
 	restartOxiCh          chan<- controlReq
@@ -113,11 +112,15 @@ type customWatcher struct {
 func newCustomWatcher(
 	s *Supervisor,
 	logOut io.Writer,
+	apiMu *sync.Mutex,
 	unboundAddr string,
 	sighupUnboundCh chan<- controlReq,
 	restartOxiCh chan<- controlReq,
 	checkOxiAliveCh chan<- controlReq,
 ) *customWatcher {
+	if apiMu == nil {
+		apiMu = &sync.Mutex{}
+	}
 	targets := activeWatchTargets(s.cfg)
 	w := &customWatcher{
 		cfg:               s.cfg,
@@ -141,7 +144,8 @@ func newCustomWatcher(
 		retryBackoff:      make(map[string]time.Duration, len(targets)),
 		lastRetrySnap:     make(map[string]contentSnap, len(targets)),
 		readErrs:          make(map[string]string),
-		httpClient:        newWatchHTTPClient(),
+		apiMu:             apiMu,
+		httpClient:        newOxiDNSAPIClient(),
 		sighupUnboundCh:   sighupUnboundCh,
 		restartOxiCh:      restartOxiCh,
 		checkOxiAliveCh:   checkOxiAliveCh,
@@ -558,7 +562,7 @@ func (w *customWatcher) reloadUnbound(ctx context.Context, item changedItem, all
 		return false
 	}
 
-	if err := w.sendControl(ctx, w.sighupUnboundCh); err != nil {
+	if err := sendControlReq(ctx, w.sighupUnboundCh, false); err != nil {
 		if ctx.Err() != nil {
 			return false
 		}
@@ -584,23 +588,27 @@ func (w *customWatcher) reloadUnbound(ctx context.Context, item changedItem, all
 	}
 
 	if allowCacheClear && !localChanged {
+		w.apiMu.Lock()
+		var cacheErr error
 		if w.cfg.APIEnable {
-			if baseURL, err := apiBaseURL(w.cfg.APIListen); err == nil {
-				if err := w.flushAllCaches(reloadCtx, baseURL); err != nil && ctx.Err() == nil {
-					w.markApplied(item)
-					w.logf("reloaded unbound_custom.conf via SIGHUP (cache flush failed: %v)", err)
-					return false
-				}
+			if baseURL, err := oxiDNSAPIBaseURL(w.cfg.APIListen); err == nil {
+				_, cacheErr = flushActiveOxiDNSCaches(reloadCtx, w.httpClient, w.cfg, baseURL)
 			}
 		} else {
-			if err := w.sendControlReq(ctx, w.restartOxiCh, false); err != nil {
-				if ctx.Err() != nil {
-					return false
-				}
-				w.markApplied(item)
-				w.logf("reloaded unbound_custom.conf via SIGHUP (oxidns cache-clear restart failed: %v)", err)
+			cacheErr = sendControlReq(ctx, w.restartOxiCh, false)
+		}
+		w.apiMu.Unlock()
+		if cacheErr != nil {
+			if ctx.Err() != nil {
 				return false
 			}
+			w.markApplied(item)
+			if w.cfg.APIEnable {
+				w.logf("reloaded unbound_custom.conf via SIGHUP (cache flush failed: %v)", cacheErr)
+			} else {
+				w.logf("reloaded unbound_custom.conf via SIGHUP (oxidns cache-clear restart failed: %v)", cacheErr)
+			}
+			return false
 		}
 	}
 
@@ -613,7 +621,7 @@ func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []chang
 	reloadCtx, cancel := context.WithTimeout(ctx, w.reloadTimeout)
 	defer cancel()
 
-	baseURL, err := apiBaseURL(w.cfg.APIListen)
+	baseURL, err := oxiDNSAPIBaseURL(w.cfg.APIListen)
 	if err != nil {
 		for _, item := range items {
 			w.scheduleRetry(item)
@@ -638,9 +646,14 @@ func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []chang
 			continue
 		}
 
-		status, reloadErr := w.reloadProvider(reloadCtx, baseURL, item.target.providerTag)
+		w.apiMu.Lock()
+		status, reloadErr := reloadOxiDNSProvider(reloadCtx, w.httpClient, w.cfg, baseURL, item.target.providerTag)
 		if reloadErr != nil {
 			_ = render.RollbackProviderFile(w.cfg, item.target.name)
+		}
+		w.apiMu.Unlock()
+
+		if reloadErr != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -665,11 +678,14 @@ func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []chang
 		return
 	}
 
-	if err := w.flushAllCaches(reloadCtx, baseURL); err != nil {
+	w.apiMu.Lock()
+	_, flushErr := flushActiveOxiDNSCaches(reloadCtx, w.httpClient, w.cfg, baseURL)
+	w.apiMu.Unlock()
+	if flushErr != nil {
 		if ctx.Err() != nil {
 			return
 		}
-		w.logf("hot-reloaded providers %v (cache flush failed: %v)", succeededTags, err)
+		w.logf("hot-reloaded providers %v (cache flush failed: %v)", succeededTags, flushErr)
 		return
 	}
 	w.logf("hot-reloaded providers %v and flushed cache", succeededTags)
@@ -713,7 +729,10 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 	}
 
 	if w.cfg.APIEnable {
-		baseURL, err := apiBaseURL(w.cfg.APIListen)
+		w.apiMu.Lock()
+		defer w.apiMu.Unlock()
+
+		baseURL, err := oxiDNSAPIBaseURL(w.cfg.APIListen)
 		if err != nil {
 			_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
 			retryFailure()
@@ -721,7 +740,7 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 			return
 		}
 		beforeStatus, hasBefore := w.fetchReloadStatus(reloadCtx, baseURL)
-		status, body, err := w.doAPIRequest(reloadCtx, http.MethodPost, baseURL+"/api/reload")
+		status, body, err := doOxiDNSAPIRequest(reloadCtx, w.httpClient, w.cfg, http.MethodPost, baseURL+"/api/reload")
 		if err != nil {
 			_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
 			if ctx.Err() != nil {
@@ -768,22 +787,25 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 		return
 	}
 
-	if err := w.sendControlReq(ctx, w.restartOxiCh, true); err != nil {
+	w.apiMu.Lock()
+	restartErr := sendControlReq(ctx, w.restartOxiCh, true)
+	w.apiMu.Unlock()
+	if restartErr != nil {
 		if ctx.Err() != nil {
 			return
 		}
-		if render.IsValidationFailure(err) {
+		if render.IsValidationFailure(restartErr) {
 			if fromActive {
 				retryFailure()
-				w.logf("oxidns restart rolled back while syncing local domains (will retry with backoff): %v", err)
+				w.logf("oxidns restart rolled back while syncing local domains (will retry with backoff): %v", restartErr)
 				return
 			}
 			w.markFullGroupValidationFailed(items, groupHash)
-			w.logf("oxidns restart rolled back to previous config (fix custom rules to retry): %v", err)
+			w.logf("oxidns restart rolled back to previous config (fix custom rules to retry): %v", restartErr)
 			return
 		}
 		retryFailure()
-		w.logf("oxidns restart failed (keeping previous config, will retry): %v", err)
+		w.logf("oxidns restart failed (keeping previous config, will retry): %v", restartErr)
 		return
 	}
 	w.oxiSyncPending = false
@@ -802,7 +824,7 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 }
 
 func (w *customWatcher) fetchReloadStatus(ctx context.Context, baseURL string) (reloadStatusResp, bool) {
-	status, body, err := w.doAPIRequest(ctx, http.MethodGet, baseURL+"/api/reload/status")
+	status, body, err := doOxiDNSAPIRequest(ctx, w.httpClient, w.cfg, http.MethodGet, baseURL+"/api/reload/status")
 	if err != nil || status != http.StatusOK {
 		return reloadStatusResp{}, false
 	}
@@ -842,11 +864,11 @@ func (w *customWatcher) confirmAsyncReload(ctx context.Context, baseURL string, 
 	seenProgress := false
 
 	for {
-		if err := w.sendControl(ctx, w.checkOxiAliveCh); err != nil {
+		if err := sendControlReq(ctx, w.checkOxiAliveCh, false); err != nil {
 			return err
 		}
 
-		status, body, err := w.doAPIRequest(ctx, http.MethodGet, baseURL+"/api/reload/status")
+		status, body, err := doOxiDNSAPIRequest(ctx, w.httpClient, w.cfg, http.MethodGet, baseURL+"/api/reload/status")
 		if err == nil && status == http.StatusNotFound {
 			if rem := w.reloadSettle - time.Since(start); rem > 0 {
 				if !sleepContext(ctx, rem) {
@@ -891,10 +913,10 @@ func (w *customWatcher) confirmAsyncReload(ctx context.Context, baseURL string, 
 		}
 	}
 
-	if err := w.sendControl(ctx, w.checkOxiAliveCh); err != nil {
+	if err := sendControlReq(ctx, w.checkOxiAliveCh, false); err != nil {
 		return err
 	}
-	status, body, err := w.doAPIRequest(ctx, http.MethodGet, baseURL+"/api/readyz")
+	status, body, err := doOxiDNSAPIRequest(ctx, w.httpClient, w.cfg, http.MethodGet, baseURL+"/api/readyz")
 	if err != nil {
 		return fmt.Errorf("readyz after reload: %w", err)
 	}
@@ -902,83 +924,6 @@ func (w *customWatcher) confirmAsyncReload(ctx context.Context, baseURL string, 
 		return fmt.Errorf("readyz after reload: HTTP %d: %s", status, body)
 	}
 	return nil
-}
-
-func (w *customWatcher) reloadProvider(ctx context.Context, baseURL, tag string) (int, error) {
-	endpoint := fmt.Sprintf("%s/api/plugins/%s/reload", baseURL, url.PathEscape(tag))
-	status, body, err := w.doAPIRequest(ctx, http.MethodPost, endpoint)
-	if err != nil {
-		return 0, fmt.Errorf("reload %s: %w", tag, err)
-	}
-	if status == http.StatusConflict {
-		if !sleepContext(ctx, providerBusyRetryDelay) {
-			return status, fmt.Errorf("reload %s: %w", tag, ctx.Err())
-		}
-		status, body, err = w.doAPIRequest(ctx, http.MethodPost, endpoint)
-		if err != nil {
-			return 0, fmt.Errorf("reload %s (retry): %w", tag, err)
-		}
-	}
-	if status < 200 || status >= 300 {
-		return status, fmt.Errorf("reload %s: HTTP %d: %s", tag, status, body)
-	}
-	return status, nil
-}
-
-func (w *customWatcher) flushAllCaches(ctx context.Context, baseURL string) error {
-	var firstErr error
-	for _, tag := range render.ActiveCacheTags(w.cfg) {
-		endpoint := fmt.Sprintf("%s/api/plugins/%s/flush", baseURL, url.PathEscape(tag))
-		status, body, err := w.doAPIRequest(ctx, http.MethodGet, endpoint)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("flush %s: %w", tag, err)
-			}
-			continue
-		}
-		if status < 200 || status >= 300 {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("flush %s: HTTP %d: %s", tag, status, body)
-			}
-		}
-	}
-	return firstErr
-}
-
-func (w *customWatcher) doAPIRequest(ctx context.Context, method, endpoint string) (int, string, error) {
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
-	if err != nil {
-		return 0, "", err
-	}
-	if w.cfg.APIUser != "" {
-		req.SetBasicAuth(w.cfg.APIUser, w.cfg.APIPass)
-	}
-	resp, err := w.httpClient.Do(req)
-	if err != nil {
-		return 0, "", err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode, strings.TrimSpace(string(raw)), nil
-}
-
-func (w *customWatcher) sendControl(ctx context.Context, ch chan<- controlReq) error {
-	return w.sendControlReq(ctx, ch, false)
-}
-
-func (w *customWatcher) sendControlReq(ctx context.Context, ch chan<- controlReq, rollback bool) error {
-	req := controlReq{rollback: rollback, reply: make(chan error, 1)}
-	select {
-	case ch <- req:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	select {
-	case err := <-req.reply:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func (w *customWatcher) logf(format string, args ...any) {
@@ -1025,35 +970,6 @@ func readContentSnap(path string) (contentSnap, error) {
 		exists: true,
 		sum:    sha256.Sum256(data),
 	}, nil
-}
-
-func apiBaseURL(listen string) (string, error) {
-	trimmed := strings.TrimSpace(listen)
-	if trimmed == "" {
-		return "", errors.New("API_LISTEN is empty")
-	}
-	host, port, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("invalid API_LISTEN %q: %w", listen, err)
-	}
-	if host == "" {
-		host = "127.0.0.1"
-	} else if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
-		if ip.Is6() {
-			host = "::1"
-		} else {
-			host = "127.0.0.1"
-		}
-	}
-	return "http://" + net.JoinHostPort(host, port), nil
-}
-
-func newWatchHTTPClient() *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = nil
-	return &http.Client{
-		Transport: tr,
-	}
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {
