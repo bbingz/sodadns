@@ -931,7 +931,7 @@ export DNSPORT="${DNS_PORT}"
 export UNBOUND_PORT="${UB_PORT}"
 export OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}"
 
-step "1/19 Verifying sodadns render --validate, custom file preservation, and legacy warning"
+step "1/20 Verifying sodadns render --validate, custom file preservation, and legacy warning"
 "${SODADNS_BIN}" render --validate
 for f in hosts.txt force_nocn.txt force_cn.txt unbound_custom.conf; do
   cmp -s "${SEED_CUSTOM_DIR}/${f}" "${DATA_DIR}/custom/${f}" \
@@ -944,7 +944,7 @@ grep -qF "SERVER_IP" <<< "${legacy_err}" \
   || die "expected SERVER_IP in legacy warning, got: ${legacy_err}"
 echo "Render validation, custom file preservation, and legacy env warning passed."
 
-step "2/19 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
+step "2/20 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
 printf 'corrupt-geoip-dat-payload-for-e2e\n' > "${DATA_DIR}/rules/geoip.dat"
 python3 - "${DATA_DIR}/rules/geoip.dat" <<'PY'
 import os, sys, time
@@ -980,14 +980,14 @@ grep -qF "sodadns" <<< "${metrics_body}" \
   || die "/api/metrics missing sodadns metric prefix"
 echo "Corrupt geoip.dat rejected by render --validate, self-healed by sodadns run, and API/metrics verified."
 
-step "3/19 Running sodadns test --quick (LISTEN_ADDR + DNSPORT + localhost. A)"
+step "3/20 Running sodadns test --quick (LISTEN_ADDR + DNSPORT + localhost. A)"
 quick_out="$("${SODADNS_BIN}" test --quick --cn-domain cn-local-test.example)"
 printf '%s\n' "${quick_out}"
 grep -qF "[PASS] unbound_alive" <<< "${quick_out}" || die "quick test missing [PASS] unbound_alive"
 grep -qF "qname=localhost." <<< "${quick_out}" || die "quick test unbound_alive did not query localhost."
 grep -qF "[PASS] dns_alive" <<< "${quick_out}" || die "quick test missing [PASS] dns_alive"
 
-step "4/19 Verifying USE_HOSTS=yes (local.sodadns.test -> 192.0.2.10)"
+step "4/20 Verifying USE_HOSTS=yes (local.sodadns.test -> 192.0.2.10)"
 hosts_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" local.sodadns.test A)"
 echo "local.sodadns.test A => ${hosts_res}"
 python3 - "${hosts_res}" <<'PY'
@@ -997,7 +997,7 @@ assert res["rcode"] == 0, f"expected NOERROR, got {res}"
 assert "192.0.2.10" in res["ips"], f"expected 192.0.2.10 in {res}"
 PY
 
-step "5/19 Verifying P1-1 forced overseas TXT and A cold/warm cache hit"
+step "5/20 Verifying P1-1 forced overseas TXT and A cold/warm cache hit"
 txt_before="$(mock_stat_qname_qtype "${MOCK_OVERSEAS_STATS}" "overseas-test.example:TXT")"
 ov_txt="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" overseas-test.example TXT)"
 txt_after="$(mock_stat_qname_qtype "${MOCK_OVERSEAS_STATS}" "overseas-test.example:TXT")"
@@ -1025,7 +1025,7 @@ assert cold["latency_ms"] >= 30.0, f"expected cold query to hit 40ms mock upstre
 assert warm["latency_ms"] < 5.0, f"expected warm query <5ms cache hit, got {warm}"
 PY
 
-step "6/19 Verifying P1-2 unclassified split-horizon and local-domain isolation"
+step "6/20 Verifying P1-2 unclassified split-horizon and local-domain isolation"
 tot_before="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 uc_cn="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" unclassified-cn.example A)"
 tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
@@ -1079,7 +1079,7 @@ tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 echo "local queries => lan=${loc_lan} home.arpa=${loc_home} ptr=${loc_ptr} (mock_delta=$((tot_after - tot_before)))"
 [[ $((tot_after - tot_before)) -eq 0 ]] || die "local/private queries leaked to mock overseas"
 
-step "7/19 Running full sodadns test (7 checks PASS)"
+step "7/20 Running full sodadns test (7 checks PASS)"
 selftest_out="$("${SODADNS_BIN}" test \
   --cn-domain cn-local-test.example \
   --overseas-domain overseas-test.example \
@@ -1091,7 +1091,7 @@ for check_name in unbound_alive cn_resolution overseas_resolution negative_cache
     || die "expected [PASS] ${check_name} in self-test output"
 done
 
-step "8/19 Running sodadns bench smoke and clean SIGTERM shutdown"
+step "8/20 Running sodadns bench smoke and clean SIGTERM shutdown"
 warm_bench_json="$("${SODADNS_BIN}" bench \
   --workload warm \
   --concurrency 16 \
@@ -1140,7 +1140,7 @@ PY
 stop_clean_and_verify "${SODADNS_PID}" "${RUN_DIR}" "main sodadns" 1
 echo "Clean SIGTERM shutdown (exit 0) and zero leftover children verified."
 
-step "9/19 Verifying P1-4 ACL (ALLOW_CLIENTS rejects 127.0.0.1 with REFUSED while keeping localhost. A healthcheck alive)"
+step "9/20 Verifying P1-4 ACL (ALLOW_CLIENTS rejects 127.0.0.1 with REFUSED while keeping localhost. A healthcheck alive)"
 read -r ACL_DNS_PORT ACL_UB_PORT ACL_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 ACL_DATA_DIR="${WORK_DIR}/acl-data"
 ACL_RUN_DIR="${WORK_DIR}/acl-run"
@@ -1171,7 +1171,7 @@ grep -qF "[PASS] dns_alive" <<< "${acl_quick}" \
   || die "expected loopback localhost. A healthcheck to pass under LAN-only ALLOW_CLIENTS: ${acl_quick}"
 stop_clean_and_verify "${ACL_PID}" "${ACL_RUN_DIR}" "sodadns ACL instance" 1
 
-step "10/19 Verifying P1-5 fallback on Unbound stall/timeout (fallback_unclassified + CNFALL=yes)"
+step "10/20 Verifying P1-5 fallback on Unbound stall/timeout (fallback_unclassified + CNFALL=yes)"
 read -r FB_DNS_PORT BLACKHOLE_PORT FB_API_PORT < <(alloc_ports tcpudp tcp tcp)
 BLACKHOLE_READY="${WORK_DIR}/blackhole.ready"
 python3 "${WORK_DIR}/blackhole_tcp.py" "${BLACKHOLE_PORT}" "${BLACKHOLE_READY}" >"${WORK_DIR}/blackhole.log" 2>&1 &
@@ -1224,7 +1224,7 @@ PY
 stop_clean_and_verify "${FB_PID}" "${FB_RUN_DIR}" "oxidns fallback instance" 0
 stop_pid "${BLACKHOLE_PID}"
 
-step "11/19 Verifying P3 IPv6 modes (IPV6=cn_only and IPV6=cn_prefer_v4)"
+step "11/20 Verifying P3 IPv6 modes (IPV6=cn_only and IPV6=cn_prefer_v4)"
 read -r V6A_DNS_PORT V6A_UB_PORT V6A_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 V6A_DATA_DIR="${WORK_DIR}/v6-cn-only-data"
 V6A_RUN_DIR="${WORK_DIR}/v6-cn-only-run"
@@ -1286,7 +1286,7 @@ assert v6only["rcode"] == 0 and "2001:db8:6::6" in v6only["ips"], f"expected IPv
 PY
 stop_clean_and_verify "${V6B_PID}" "${V6B_RUN_DIR}" "sodadns IPV6=cn_prefer_v4" 1
 
-step "12/19 Verifying P1-3 DNSSEC=yes (root.key bootstrap + Unbound local smoke)"
+step "12/20 Verifying P1-3 DNSSEC=yes (root.key bootstrap + Unbound local smoke)"
 read -r DS_DNS_PORT DS_UB_PORT DS_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 DS_DATA_DIR="${WORK_DIR}/dnssec-data"
 DS_RUN_DIR="${WORK_DIR}/dnssec-run"
@@ -1325,7 +1325,7 @@ grep -qF "[PASS] dns_alive" <<< "${DS_QUICK_OUT}" || die "DNSSEC quick test miss
 stop_clean_and_verify "${DS_PID}" "${DS_RUN_DIR}" "sodadns DNSSEC=yes" 1
 echo "DNSSEC=yes root.key bootstrap, validator quick test, and clean shutdown verified."
 
-step "13/19 Verifying CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry"
+step "13/20 Verifying CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry"
 read -r CF_DNS_PORT CF_UB_PORT CF_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 CF_DATA_DIR="${WORK_DIR}/cf-data"
 CF_RUN_DIR="${WORK_DIR}/cf-run"
@@ -1456,7 +1456,7 @@ PY
 stop_clean_and_verify "${CFE_PID}" "${CFE_RUN_DIR}" "sodadns CUSTOM_FORWARD non-lazy" 1
 echo "CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry verified."
 
-step "14/19 Verifying MIN_TTL=30 floor lifting, RULES_TTL=7, and force_ttl_rules.txt shorthand forms"
+step "14/20 Verifying MIN_TTL=30 floor lifting, RULES_TTL=7, and force_ttl_rules.txt shorthand forms"
 read -r TTL_DNS_PORT TTL_UB_PORT TTL_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 TTL_DATA_DIR="${WORK_DIR}/ttl-data"
 TTL_RUN_DIR="${WORK_DIR}/ttl-run"
@@ -1550,7 +1550,7 @@ assert "223.5.5.5" in alias["ips"], f"expected 223.5.5.5 in alias response: {ali
 PY
 echo "RULES_TTL=7 and all force_ttl_rules.txt shorthand forms verified."
 
-step "15/19 Verifying WATCH_CUSTOM=yes live hot-reload (API on: provider, TTL rules, runtime-bad hosts/force_cn rejection, Unbound SIGHUP)"
+step "15/20 Verifying WATCH_CUSTOM=yes live hot-reload (API on: provider, TTL rules, runtime-bad hosts/force_cn rejection, Unbound SIGHUP)"
 ORIG_OXI_PID="$(find_pid_by_needle "start -c ${TTL_RUN_DIR}/oxidns.yaml" "oxidns (Step 15)")"
 ORIG_UB_PID="$(find_pid_by_needle "-d -p -c ${TTL_RUN_DIR}/unbound.conf" "unbound (Step 15)")"
 echo "Recorded child PIDs before hot-reload: oxidns=${ORIG_OXI_PID} unbound=${ORIG_UB_PID}"
@@ -1698,7 +1698,7 @@ echo "(d) unbound_custom.conf hot-reloaded via SIGHUP: ${hot_ub} (unbound pid un
 stop_clean_and_verify "${TTL_PID}" "${TTL_RUN_DIR}" "sodadns RULES_TTL + WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes (API on) live hot-reload and clean shutdown verified."
 
-step "16/19 Verifying WATCH_CUSTOM=yes under default API_ENABLE=no (touch noop, bad-edit rejection, clean restart)"
+step "16/20 Verifying WATCH_CUSTOM=yes under default API_ENABLE=no (touch noop, bad-edit rejection, clean restart)"
 read -r NOAPI_DNS_PORT NOAPI_UB_PORT < <(alloc_ports tcpudp tcpudp)
 NOAPI_DATA_DIR="${WORK_DIR}/noapi-data"
 NOAPI_RUN_DIR="${WORK_DIR}/noapi-run"
@@ -1797,7 +1797,7 @@ echo "(c) valid force_ttl_rules.txt restarted oxidns cleanly (${NOAPI_OXI_PID} -
 stop_clean_and_verify "${NOAPI_PID}" "${NOAPI_RUN_DIR}" "sodadns API_ENABLE=no WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes under default API_ENABLE=no verified."
 
-step "17/19 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
+step "17/20 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
 read -r LKG_DNS_PORT LKG_UB_PORT < <(alloc_ports tcpudp tcpudp)
 LKG_DATA_DIR="${WORK_DIR}/lkg-data"
 LKG_RUN_DIR="${WORK_DIR}/lkg-run"
@@ -1956,7 +1956,7 @@ PY
 stop_clean_and_verify "${LKG2_PID}" "${LKG_RUN_DIR}" "sodadns Stage 17 reboot LKG" 1
 echo "(c) reboot with broken /data/custom/hosts.txt booted cleanly from persisted LKG snapshot and served DNS."
 
-step "18/19 Verifying PR-2 GEOIP_URL/GEOSITE_URL mirror update, corrupt rejection, provider reload, and cache flush"
+step "18/20 Verifying PR-2 GEOIP_URL/GEOSITE_URL mirror update, corrupt rejection, provider reload, and cache flush"
 read -r RU_DNS_PORT RU_UB_PORT RU_API_PORT RU_HTTP_PORT < <(alloc_ports tcpudp tcpudp tcp tcp)
 RU_DATA_DIR="${WORK_DIR}/ru-data"
 RU_RUN_DIR="${WORK_DIR}/ru-run"
@@ -2218,7 +2218,7 @@ stop_clean_and_verify "${RU_PID}" "${RU_RUN_DIR}" "sodadns Stage 18 rule updater
 stop_pid "${RU_HTTP_PID}"
 echo "PR-2 mirror download, corrupt rejection, verified promotion, provider reload, and active cache flush verified."
 
-step "19/19 Verifying PR-3 multi-address LISTEN_ADDR binding (127.0.0.1,::1)"
+step "19/20 Verifying PR-3 multi-address LISTEN_ADDR binding (127.0.0.1,::1)"
 read -r ML_SECOND_IP ML_DNS_PORT < <(alloc_dual_loopback_port)
 ML_UB_PORT=""
 ML_API_PORT=""
@@ -2327,6 +2327,225 @@ echo "(e) sodadns test --quick verified explicit targets and LISTEN_ADDR=${ML_LI
 
 stop_clean_and_verify "${ML_PID}" "${ML_RUN_DIR}" "sodadns Stage 19 multi-listen" 1
 echo "PR-3 multi-address LISTEN_ADDR binding (${ML_LISTEN_ADDR}) verified."
+
+step "20/20 Verifying PR-4 status.json, sodadns status --json, and SIGHUP reload under WATCH_CUSTOM=no"
+read -r ST_DNS_PORT ST_UB_PORT ST_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
+ST_DATA_DIR="${WORK_DIR}/st-data"
+ST_RUN_DIR="${WORK_DIR}/st-run"
+mkdir -p "${ST_DATA_DIR}/custom" "${ST_RUN_DIR}"
+cp -a "${SEED_CUSTOM_DIR}/." "${ST_DATA_DIR}/custom/"
+cp "${ST_DATA_DIR}/custom/hosts.txt" "${WORK_DIR}/st-hosts.good"
+
+DATA_DIR="${ST_DATA_DIR}" \
+RUN_DIR="${ST_RUN_DIR}" \
+DNSPORT="${ST_DNS_PORT}" \
+UNBOUND_PORT="${ST_UB_PORT}" \
+API_ENABLE=yes \
+API_LISTEN="127.0.0.1:${ST_API_PORT}" \
+CNAUTO=yes \
+USE_HOSTS=yes \
+WATCH_CUSTOM=no \
+"${SODADNS_BIN}" run >"${WORK_DIR}/st1.log" 2>&1 &
+ST_PID="$!"
+track_pid "${ST_PID}"
+wait_readyz "${ST_PID}" "${ST_API_PORT}" "sodadns Stage 20 status+SIGHUP"
+
+st_file_ready=0
+for _ in $(seq 1 20); do
+  if [[ -f "${ST_RUN_DIR}/status.json" ]]; then
+    st_file_ready=1
+    break
+  fi
+  sleep 0.2
+done
+[[ "${st_file_ready}" -eq 1 ]] || die "Stage 20 did not create ${ST_RUN_DIR}/status.json"
+
+st_ok_json="$("${SODADNS_BIN}" status --json --run-dir "${ST_RUN_DIR}")"
+python3 - "${st_ok_json}" "${ST_PID}" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1])
+expected_pid = int(sys.argv[2])
+assert st["healthy"] is True, f"expected healthy=true: {st}"
+assert st["state"] == "healthy", f"expected state=healthy: {st}"
+assert st["boot_mode"] == "normal", f"expected boot_mode=normal: {st}"
+assert st["lkg_active"] is False, f"expected lkg_active=false: {st}"
+assert st["watch_custom"] is False, f"expected watch_custom=false: {st}"
+assert st["controller_pid"] == expected_pid, f"expected controller_pid={expected_pid}: {st}"
+assert st.get("unbound_pid", 0) > 0 and st.get("oxidns_pid", 0) > 0, f"expected live child PIDs: {st}"
+PY
+st_ok_txt="$("${SODADNS_BIN}" status --run-dir "${ST_RUN_DIR}")"
+grep -qF "state: healthy (healthy=true)" <<< "${st_ok_txt}" \
+  || die "Stage 20 text status missing healthy line: ${st_ok_txt}"
+echo "(a) healthy status.json and sodadns status --json verified under WATCH_CUSTOM=no"
+
+printf 'not-an-ip broken.lan\n' >> "${ST_DATA_DIR}/custom/hosts.txt"
+kill -HUP "${ST_PID}"
+st_bad_ready=0
+for _ in $(seq 1 40); do
+  if grep -qF "[watch] oxidns config validation failed" "${WORK_DIR}/st1.log" && python3 - "${ST_RUN_DIR}/status.json" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+assert st.get("healthy") is False and st.get("custom_files", {}).get("hosts.txt", {}).get("state") == "rejected"
+PY
+  then
+    st_bad_ready=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${st_bad_ready}" -eq 1 ]] || die "Stage 20 SIGHUP did not record rejected hosts.txt in status.json"
+
+set +e
+st_bad_json="$("${SODADNS_BIN}" status --json --run-dir "${ST_RUN_DIR}")"
+st_bad_rc=$?
+set -e
+[[ "${st_bad_rc}" -eq 1 ]] || die "expected sodadns status --json exit 1 on rejected hosts.txt, got ${st_bad_rc}"
+python3 - "${st_bad_json}" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1])
+assert st["healthy"] is False, f"expected healthy=false: {st}"
+assert st["state"] == "degraded", f"expected state=degraded: {st}"
+assert st["custom_files"]["hosts.txt"]["state"] == "rejected", f"expected rejected hosts.txt: {st}"
+assert "custom_file_rejected:hosts.txt" in st.get("degraded_reasons", []), f"missing degraded reason: {st}"
+PY
+st_keep_dns="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${ST_DNS_PORT}" local.sodadns.test A)"
+python3 - "${st_keep_dns}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "192.0.2.10" in res["ips"], f"expected active DNS preserved: {res}"
+PY
+echo "(b) broken hosts.txt rejected on SIGHUP: sodadns status --json exited 1 (degraded) while DNS stayed live"
+
+cp "${WORK_DIR}/st-hosts.good" "${ST_DATA_DIR}/custom/hosts.txt"
+printf '192.0.2.55 sighup-fixed.sodadns.test\n' >> "${ST_DATA_DIR}/custom/hosts.txt"
+kill -HUP "${ST_PID}"
+st_fix_ready=0
+for _ in $(seq 1 40); do
+  if python3 - "${ST_RUN_DIR}/status.json" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+assert st.get("healthy") is True and st.get("last_reload_trigger") == "sighup"
+PY
+  then
+    st_fix_ready=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${st_fix_ready}" -eq 1 ]] || die "Stage 20 SIGHUP did not recover status.json after fixing hosts.txt"
+
+st_fix_json="$("${SODADNS_BIN}" status --json --run-dir "${ST_RUN_DIR}")"
+python3 - "${st_fix_json}" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1])
+assert st["healthy"] is True, f"expected healthy=true: {st}"
+assert st["state"] == "healthy", f"expected state=healthy: {st}"
+assert st["last_reload_trigger"] == "sighup", f"expected last_reload_trigger=sighup: {st}"
+assert st["custom_files"]["hosts.txt"]["state"] == "ok", f"expected hosts.txt ok: {st}"
+PY
+st_fixed_dns="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${ST_DNS_PORT}" sighup-fixed.sodadns.test A)"
+python3 - "${st_fixed_dns}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "192.0.2.55" in res["ips"], f"expected sighup-fixed.sodadns.test -> 192.0.2.55: {res}"
+PY
+echo "(c) fixed hosts.txt reloaded on SIGHUP: sodadns status --json recovered (exit 0) and DNS served 192.0.2.55"
+
+stop_clean_and_verify "${ST_PID}" "${ST_RUN_DIR}" "sodadns Stage 20 boot 1" 1
+set +e
+st_dead_json="$("${SODADNS_BIN}" status --json --run-dir "${ST_RUN_DIR}")"
+st_dead_rc=$?
+set -e
+[[ "${st_dead_rc}" -eq 1 ]] || die "expected sodadns status --json exit 1 after controller stopped, got ${st_dead_rc}"
+python3 - "${st_dead_json}" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1])
+assert st["healthy"] is False and st["state"] == "degraded", f"expected degraded dead-PID status: {st}"
+assert "controller_not_running" in st.get("degraded_reasons", []), f"expected controller_not_running: {st}"
+PY
+
+printf 'not-an-ip reboot-broken.lan\n' >> "${ST_DATA_DIR}/custom/hosts.txt"
+rm -rf "${ST_RUN_DIR}"
+mkdir -p "${ST_RUN_DIR}"
+
+DATA_DIR="${ST_DATA_DIR}" \
+RUN_DIR="${ST_RUN_DIR}" \
+DNSPORT="${ST_DNS_PORT}" \
+UNBOUND_PORT="${ST_UB_PORT}" \
+API_ENABLE=yes \
+API_LISTEN="127.0.0.1:${ST_API_PORT}" \
+CNAUTO=yes \
+USE_HOSTS=yes \
+WATCH_CUSTOM=no \
+"${SODADNS_BIN}" run >"${WORK_DIR}/st2.log" 2>&1 &
+ST2_PID="$!"
+track_pid "${ST2_PID}"
+wait_readyz "${ST2_PID}" "${ST_API_PORT}" "sodadns Stage 20 LKG reboot"
+
+st2_file_ready=0
+for _ in $(seq 1 20); do
+  if [[ -f "${ST_RUN_DIR}/status.json" ]]; then
+    st2_file_ready=1
+    break
+  fi
+  sleep 0.2
+done
+[[ "${st2_file_ready}" -eq 1 ]] || die "Stage 20 LKG reboot did not create ${ST_RUN_DIR}/status.json"
+
+set +e
+st_lkg_json="$("${SODADNS_BIN}" status --json --run-dir "${ST_RUN_DIR}")"
+st_lkg_rc=$?
+set -e
+[[ "${st_lkg_rc}" -eq 1 ]] || die "expected sodadns status --json exit 1 during LKG fallback, got ${st_lkg_rc}"
+python3 - "${st_lkg_json}" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1])
+assert st["healthy"] is False and st["state"] == "degraded", f"expected degraded LKG status: {st}"
+assert st["boot_mode"] == "lkg_fallback", f"expected boot_mode=lkg_fallback: {st}"
+assert st["lkg_active"] is True, f"expected lkg_active=true: {st}"
+assert "lkg_fallback" in st.get("degraded_reasons", []), f"expected lkg_fallback reason: {st}"
+assert st.get("lkg_reason"), f"expected non-empty lkg_reason: {st}"
+assert len(st.get("lkg_files", [])) > 0, f"expected non-empty lkg_files: {st}"
+PY
+
+cp "${WORK_DIR}/st-hosts.good" "${ST_DATA_DIR}/custom/hosts.txt"
+printf '192.0.2.56 lkg-recovered.sodadns.test\n' >> "${ST_DATA_DIR}/custom/hosts.txt"
+kill -HUP "${ST2_PID}"
+st_lkg_fix_ready=0
+for _ in $(seq 1 40); do
+  if python3 - "${ST_RUN_DIR}/status.json" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+assert st.get("healthy") is True and st.get("lkg_active") is False
+PY
+  then
+    st_lkg_fix_ready=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${st_lkg_fix_ready}" -eq 1 ]] || die "Stage 20 LKG fallback did not recover to healthy after fix + SIGHUP"
+
+st_lkg_ok_json="$("${SODADNS_BIN}" status --json --run-dir "${ST_RUN_DIR}")"
+python3 - "${st_lkg_ok_json}" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1])
+assert st["healthy"] is True and st["state"] == "healthy", f"expected recovered healthy status: {st}"
+assert st["boot_mode"] == "lkg_fallback", f"expected boot_mode audit preserved as lkg_fallback: {st}"
+assert st["lkg_active"] is False, f"expected lkg_active=false after recovery: {st}"
+assert st["last_reload_trigger"] == "sighup", f"expected last_reload_trigger=sighup: {st}"
+PY
+st_lkg_dns="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${ST_DNS_PORT}" lkg-recovered.sodadns.test A)"
+python3 - "${st_lkg_dns}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "192.0.2.56" in res["ips"], f"expected lkg-recovered.sodadns.test -> 192.0.2.56: {res}"
+PY
+stop_clean_and_verify "${ST2_PID}" "${ST_RUN_DIR}" "sodadns Stage 20 LKG reboot" 1
+echo "(d) dead-PID detection, LKG fallback degraded status (exit 1), and SIGHUP recovery (exit 0) verified."
 
 E2E_FAILED=0
 printf '\nALL LIVE E2E CHECKS PASSED\n'

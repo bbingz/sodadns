@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"github.com/bbingz/sodadns/internal/probe"
+	"github.com/bbingz/sodadns/internal/supervisor"
 )
 
 func TestHelperProcess(t *testing.T) {
@@ -171,7 +174,7 @@ func TestUsageAndUnknownCommand(t *testing.T) {
 	if code := runCLI(nil, &stdout, &stderr); code != 2 {
 		t.Fatalf("no args: expected exit 2, got %d", code)
 	}
-	for _, cmd := range []string{"version", "render", "run", "test", "bench"} {
+	for _, cmd := range []string{"version", "render", "run", "status", "test", "bench"} {
 		if !strings.Contains(stderr.String(), cmd) {
 			t.Errorf("usage missing command %q:\n%s", cmd, stderr.String())
 		}
@@ -1422,4 +1425,228 @@ func pickFreeUDPPort(t *testing.T) int {
 	}
 	defer pc.Close()
 	return pc.LocalAddr().(*net.UDPAddr).Port
+}
+
+func spawnReapedDeadPID(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start short-lived helper: %v", err)
+	}
+	pid := cmd.Process.Pid
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait short-lived helper: %v", err)
+	}
+	if err := syscall.Kill(pid, 0); !os.IsNotExist(err) && err != syscall.ESRCH {
+		t.Fatalf("expected reaped pid %d to return ESRCH, got %v", pid, err)
+	}
+	return pid
+}
+
+func writeTestStatus(t *testing.T, runDir string, st supervisor.RuntimeStatus) {
+	t.Helper()
+	data, err := st.FormatJSON()
+	if err != nil {
+		t.Fatalf("FormatJSON: %v", err)
+	}
+	if err := os.WriteFile(supervisor.StatusFilePath(runDir), append(data, '\n'), 0o644); err != nil {
+		t.Fatalf("write status.json: %v", err)
+	}
+}
+
+func TestStatusSubcommand(t *testing.T) {
+	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+
+	t.Run("missing_status_text_and_json", func(t *testing.T) {
+		emptyDir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"status", "--run-dir", emptyDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("missing status text: got exit %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "status.json") {
+			t.Fatalf("expected status.json error in stderr, got %q", stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"status", "--json", "--run-dir", emptyDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("missing status json: got exit %d, want 1", code)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("expected valid JSON error payload, got err=%v stdout=%q", err, stdout.String())
+		}
+		if payload["healthy"] != false || payload["state"] != "unavailable" || payload["error"] == "" {
+			t.Fatalf("unexpected unavailable JSON payload: %+v", payload)
+		}
+	})
+
+	t.Run("invalid_json_returns_exit_1", func(t *testing.T) {
+		badDir := t.TempDir()
+		if err := os.WriteFile(supervisor.StatusFilePath(badDir), []byte("{corrupt"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"status", "--json", "--run-dir", badDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("corrupt status.json: got exit %d, want 1", code)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("expected valid JSON payload on corrupt file, got %q", stdout.String())
+		}
+		if payload["healthy"] != false || payload["state"] != "unavailable" {
+			t.Fatalf("unexpected payload: %+v", payload)
+		}
+	})
+
+	t.Run("healthy_status_text_and_json", func(t *testing.T) {
+		runDir := t.TempDir()
+		writeTestStatus(t, runDir, supervisor.RuntimeStatus{
+			Healthy:       true,
+			State:         supervisor.StateHealthy,
+			BootMode:      supervisor.BootModeNormal,
+			StartedAt:     now,
+			UpdatedAt:     now,
+			ControllerPID: os.Getpid(),
+			UnboundPID:    1001,
+			OxiDNSPID:     1002,
+			WatchCustom:   true,
+		})
+
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"status", "--run-dir", runDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("healthy text: got exit %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "state: healthy") {
+			t.Fatalf("unexpected text output:\n%s", stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"status", "--json", "--run-dir", runDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("healthy json: got exit %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		var got supervisor.RuntimeStatus
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal status json: %v", err)
+		}
+		if !got.Healthy || got.State != supervisor.StateHealthy || got.ControllerPID != os.Getpid() {
+			t.Fatalf("unexpected healthy json: %+v", got)
+		}
+	})
+
+	t.Run("degraded_lkg_fallback_returns_exit_1", func(t *testing.T) {
+		runDir := t.TempDir()
+		writeTestStatus(t, runDir, supervisor.RuntimeStatus{
+			Healthy:         false,
+			State:           supervisor.StateDegraded,
+			DegradedReasons: []string{"lkg_fallback"},
+			BootMode:        supervisor.BootModeLKGFallback,
+			LKGActive:       true,
+			LKGReason:       "hosts.txt parse failed",
+			LKGFiles:        []string{"hosts.txt"},
+			StartedAt:       now,
+			UpdatedAt:       now,
+			ControllerPID:   os.Getpid(),
+		})
+
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"status", "--json", "--run-dir", runDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("LKG fallback: got exit %d, want 1", code)
+		}
+		var got supervisor.RuntimeStatus
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Healthy || !got.LKGActive || got.BootMode != supervisor.BootModeLKGFallback {
+			t.Fatalf("unexpected LKG status: %+v", got)
+		}
+	})
+
+	t.Run("degraded_rejected_custom_file_returns_exit_1", func(t *testing.T) {
+		runDir := t.TempDir()
+		writeTestStatus(t, runDir, supervisor.RuntimeStatus{
+			Healthy:         false,
+			State:           supervisor.StateDegraded,
+			DegradedReasons: []string{"custom_file_rejected:hosts.txt"},
+			BootMode:        supervisor.BootModeNormal,
+			StartedAt:       now,
+			UpdatedAt:       now,
+			ControllerPID:   os.Getpid(),
+			CustomFiles: map[string]supervisor.FileReloadStatus{
+				"hosts.txt": {State: supervisor.FileStateRejected, Error: "invalid IP"},
+			},
+		})
+
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"status", "--json", "--run-dir", runDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("rejected custom file: got exit %d, want 1", code)
+		}
+		var got supervisor.RuntimeStatus
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Healthy || got.CustomFiles["hosts.txt"].State != supervisor.FileStateRejected {
+			t.Fatalf("unexpected rejected status: %+v", got)
+		}
+	})
+
+	t.Run("stale_dead_controller_pid_returns_exit_1", func(t *testing.T) {
+		runDir := t.TempDir()
+		deadPID := spawnReapedDeadPID(t)
+		writeTestStatus(t, runDir, supervisor.RuntimeStatus{
+			Healthy:       true,
+			State:         supervisor.StateHealthy,
+			BootMode:      supervisor.BootModeNormal,
+			StartedAt:     now,
+			UpdatedAt:     now,
+			ControllerPID: deadPID,
+		})
+
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"status", "--json", "--run-dir", runDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("dead controller PID: got exit %d, want 1", code)
+		}
+		var got supervisor.RuntimeStatus
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Healthy || got.State != supervisor.StateDegraded || !slices.Contains(got.DegradedReasons, "controller_not_running") {
+			t.Fatalf("expected degraded controller_not_running, got %+v", got)
+		}
+	})
+
+	t.Run("run_dir_env_and_flag_precedence", func(t *testing.T) {
+		envDir := t.TempDir()
+		flagDir := t.TempDir()
+		writeTestStatus(t, envDir, supervisor.RuntimeStatus{
+			Healthy:         false,
+			State:           supervisor.StateDegraded,
+			DegradedReasons: []string{"lkg_fallback"},
+			BootMode:        supervisor.BootModeLKGFallback,
+			LKGActive:       true,
+			StartedAt:       now,
+			UpdatedAt:       now,
+			ControllerPID:   os.Getpid(),
+		})
+		writeTestStatus(t, flagDir, supervisor.RuntimeStatus{
+			Healthy:       true,
+			State:         supervisor.StateHealthy,
+			BootMode:      supervisor.BootModeNormal,
+			StartedAt:     now,
+			UpdatedAt:     now,
+			ControllerPID: os.Getpid(),
+		})
+
+		t.Setenv("RUN_DIR", envDir)
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"status"}, &stdout, &stderr); code != 1 {
+			t.Fatalf("RUN_DIR env degraded: got exit %d, want 1", code)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"status", "--run-dir", flagDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("--run-dir override healthy: got exit %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+	})
 }

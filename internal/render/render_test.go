@@ -4,10 +4,17 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -721,7 +728,7 @@ func TestMaterializeIdempotencyRefreshAndDNSSEC(t *testing.T) {
 		if err != nil {
 			t.Fatalf("second Materialize failed: %v", err)
 		}
-		if paths1 != paths2 {
+		if !reflect.DeepEqual(paths1, paths2) {
 			t.Fatalf("paths changed across runs: %+v vs %+v", paths1, paths2)
 		}
 
@@ -1982,5 +1989,174 @@ exit 0
 		probeYAML := mustRead(t, capturedPath)
 		mustContain(t, probeYAML, "tag: udp_server", "tag: tcp_server", `listen: "127.0.0.1:`)
 		mustNotContain(t, probeYAML, "192.0.2.10", "2001:db8::10", "udp_server_1", "tcp_server_1")
+	})
+}
+
+func TestRenderHelperProcess(t *testing.T) {
+	if os.Getenv("SODADNS_RENDER_HELPER") != "1" {
+		return
+	}
+	var cfgPath string
+	for i := 1; i < len(os.Args)-1; i++ {
+		if os.Args[i] == "-c" {
+			cfgPath = os.Args[i+1]
+			break
+		}
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	listenAddr := extractRenderProbeListen(string(raw))
+	if listenAddr == "" {
+		os.Exit(1)
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "render helper listen: %v\n", err)
+		os.Exit(1)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	<-sigCh
+	_ = ln.Close()
+	os.Exit(0)
+}
+
+func extractRenderProbeListen(raw string) string {
+	inAPI := false
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.HasPrefix(line, "api:") {
+			inAPI = true
+			continue
+		}
+		if inAPI && len(line) > 0 && line[0] != ' ' {
+			inAPI = false
+		}
+		if inAPI {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "listen:") {
+				v := strings.TrimSpace(strings.TrimPrefix(trimmed, "listen:"))
+				if unq, err := strconv.Unquote(v); err == nil {
+					return unq
+				}
+				return strings.Trim(v, "\"'")
+			}
+		}
+	}
+	return ""
+}
+
+func TestPrepareForRunBootModeAndLKGMetadata(t *testing.T) {
+	res := config.SystemResources{CPUs: 2, MemoryMB: 1024, NofileSoft: 65536, NofileHard: 65536, GOOS: "darwin"}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("skip_validate_sets_normal_boot_mode", func(t *testing.T) {
+		cfg := baseTestConfig(t, map[string]string{"CNAUTO": "no"}, res)
+		if err := os.MkdirAll(cfg.Paths.DefaultsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(cfg.Paths.DefaultsDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+
+		paths, err := PrepareForRun(ctx, cfg, true, nil)
+		if err != nil {
+			t.Fatalf("PrepareForRun(skipValidate=true) failed: %v", err)
+		}
+		if paths.BootMode != "normal" {
+			t.Fatalf("BootMode = %q, want %q", paths.BootMode, "normal")
+		}
+		if paths.LKGReason != "" || len(paths.LKGFiles) != 0 {
+			t.Fatalf("expected empty LKG metadata on normal skip-validate boot, got reason=%q files=%v", paths.LKGReason, paths.LKGFiles)
+		}
+	})
+
+	t.Run("validated_normal_and_lkg_fallback_redact_secrets_and_sort_files", func(t *testing.T) {
+		binDir := t.TempDir()
+		ubCheck := filepath.Join(binDir, "ub-check.sh")
+		ubScript := `#!/bin/sh
+conf="$1"
+dir="$(dirname "$conf")"
+if grep -q "BROKEN_UNBOUND" "$dir/custom/unbound_custom.conf" 2>/dev/null; then
+  echo "invalid directive with socks5://bob:S3CR3TPASS@198.51.100.8:1080 and https://alice:WEBSECRET@dns.nextdns.io/tok-998877" >&2
+  exit 1
+fi
+exit 0
+`
+		if err := os.WriteFile(ubCheck, []byte(ubScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		oxiBin := filepath.Join(binDir, "fake-oxidns.sh")
+		oxiScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "start" ]; then
+  shift
+  exec %q -test.run=^TestRenderHelperProcess$ -- "$@"
+fi
+exit 0
+`, os.Args[0])
+		if err := os.WriteFile(oxiBin, []byte(oxiScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SODADNS_RENDER_HELPER", "1")
+
+		cfg := baseTestConfig(t, map[string]string{
+			"CNAUTO":            "no",
+			"USE_HOSTS":         "yes",
+			"UNBOUND_CHECK_BIN": ubCheck,
+			"OXIDNS_BIN":        oxiBin,
+		}, res)
+		if err := os.MkdirAll(cfg.Paths.DefaultsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(cfg.Paths.DefaultsDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+
+		var bootLog bytes.Buffer
+		paths, err := PrepareForRun(ctx, cfg, false, &bootLog)
+		if err != nil {
+			t.Fatalf("initial PrepareForRun failed: %v", err)
+		}
+		if paths.BootMode != "normal" {
+			t.Fatalf("initial BootMode = %q, want %q", paths.BootMode, "normal")
+		}
+		if paths.LKGReason != "" || len(paths.LKGFiles) != 0 {
+			t.Fatalf("initial boot should have empty LKG fields, got reason=%q files=%v", paths.LKGReason, paths.LKGFiles)
+		}
+
+		mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "unbound_custom.conf"), "BROKEN_UNBOUND\n")
+		if err := os.RemoveAll(cfg.Paths.RunDir); err != nil {
+			t.Fatal(err)
+		}
+
+		var rebootLog bytes.Buffer
+		rebootPaths, err := PrepareForRun(ctx, cfg, false, &rebootLog)
+		if err != nil {
+			t.Fatalf("reboot PrepareForRun LKG fallback failed: %v\nlog:\n%s", err, rebootLog.String())
+		}
+		if rebootPaths.BootMode != "lkg_fallback" {
+			t.Fatalf("reboot BootMode = %q, want %q", rebootPaths.BootMode, "lkg_fallback")
+		}
+		if rebootPaths.LKGReason == "" {
+			t.Fatalf("expected non-empty LKGReason on fallback boot")
+		}
+		for _, leaked := range []string{"S3CR3TPASS", "bob:S3CR3TPASS", "WEBSECRET", "alice:WEBSECRET", "tok-998877"} {
+			if strings.Contains(rebootPaths.LKGReason, leaked) {
+				t.Fatalf("LKGReason leaked secret %q: %q", leaked, rebootPaths.LKGReason)
+			}
+		}
+		if len(rebootPaths.LKGFiles) == 0 {
+			t.Fatalf("expected non-empty LKGFiles on fallback boot")
+		}
+		if !slices.IsSorted(rebootPaths.LKGFiles) {
+			t.Fatalf("expected sorted LKGFiles, got %v", rebootPaths.LKGFiles)
+		}
+		for _, wantFile := range []string{"hosts.txt", "unbound_custom.conf", "force_ttl_rules.txt"} {
+			if !slices.Contains(rebootPaths.LKGFiles, wantFile) {
+				t.Fatalf("LKGFiles %v missing %q", rebootPaths.LKGFiles, wantFile)
+			}
+		}
 	})
 }

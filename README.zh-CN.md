@@ -26,7 +26,7 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 - **高吞吐与零负缓存放大**：亚毫秒级正/负缓存（`NXDOMAIN` / `NODATA`）、惰性后台刷新（`LAZY_CACHE_TTL`），并为拦截的 `AAAA`/`HTTPS`/`SVCB` 应答附带合成 RFC 2308 `SOA`，让前端解析器（如 AdGuardHome）也能直接缓存拦截结果。
 - **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、RFC1918/CGNAT/环回/链路本地/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的内网与纯拦截区）、本地 `NXDOMAIN` 与 `NODATA` 均严格留在本地，永不泄露至境外上游；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
 - **默认最小权限安全**：以非 root 用户 `sodadns`（`10001:10001`）运行，仅授予 `NET_BIND_SERVICE`（`cap_drop: [ALL]`）；`ALLOW_CLIENTS` 默认仅放行环回与内网段（其余返回 `REFUSED`）；非环回 `API_LISTEN` 强制要求 Basic Auth；校验报错自动脱敏 SOCKS5 密码与上游 URL 路径令牌。
-- **安全热重载与 LKG 兜底自愈**：永不覆盖 `/data/custom/*`。开启 `WATCH_CUSTOM=yes` 后，所有编辑先在临时目录经 `unbound-checkconf`、`oxidns check` 与独立环回 `oxidns start` 干跑校验再原子生效；校验通过的快照持久化到 `/data/.sodadns-lkg/custom/`，即便磁盘留有错误配置重启也能回退 LKG 正常拉起。
+- **安全热重载、运行态可观测与 LKG 兜底自愈**：永不覆盖 `/data/custom/*`。开启 `WATCH_CUSTOM=yes`（或在 `WATCH_CUSTOM=no` 时发送 `SIGHUP` 手动触发）后，所有编辑先在临时目录经 `unbound-checkconf`、`oxidns check` 与独立环回 `oxidns start` 干跑校验再原子生效；运行态状态原子落盘到 `${RUN_DIR}/status.json`（可通过 `sodadns status [--json]` 巡检与告警），校验通过的快照持久化到 `/data/.sodadns-lkg/custom/`，即便磁盘留有错误配置重启也能回退 LKG 正常拉起。
 - **资源自适应 sizing**：自动读取宿主机/容器 `RLIMIT_NOFILE` 与 Linux cgroup v1/v2 CPU/内存配额，统一计算 Unbound 线程、slab、TCP 并发、`stream-wait-size` 与 OxiDNS 缓存容量。
 
 ---
@@ -185,7 +185,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 | `SOCKS5` | 空 | 境外 DoH/DoT 与规则更新可选 SOCKS5 代理（支持 `host:port`、`user:pass@host:port`、`socks5://...`、`@host:port`）。 |
 | `OVERSEAS_UPSTREAMS` | Cloudflare / Google / AdGuard 固定 IP DoH | 境外上游列表（`addr[@dial_ip]`，`@IP` 用于固定拨号 IP；配置 `SOCKS5` 时须显式指定 TCP/TLS/DoH 协议头）。 |
 | `CUSTOM_FORWARD` / `AUTO_FORWARD` / `CUSTOM_FORWARD_TTL` | 空 / `no` / `0` | 第三转发分支（旁路由 / FakeIP / 企业 DNS），使用独立非惰性、不持久化缓存。 |
-| `RULES_TTL` / `USE_HOSTS` / `WATCH_CUSTOM` | `0` / `no` / `yes` | `force_ttl_rules.txt` 固定 TTL、启用 `hosts.txt`、自动校验并热重载 `/data/custom/*`。 |
+| `RULES_TTL` / `USE_HOSTS` / `WATCH_CUSTOM` | `0` / `no` / `yes` | `force_ttl_rules.txt` 固定 TTL、启用 `hosts.txt`、自动校验并热重载 `/data/custom/*`（向 `sodadns` 发送 `SIGHUP` 如 `docker kill -s HUP sodadns` 可随时立即触发校验重载，即使 `WATCH_CUSTOM=no`）。 |
 | `DNSSEC` / `UPDATE` | `no` / `weekly` | Unbound DNSSEC 校验开关；Go 控制器托管的 GeoIP/GeoSite 校验更新周期（`no`/`daily`/`weekly`/`monthly`，按 `TZ` 04:15 执行，校验 `.sha256sum` 与 `oxidns export-dat` 后原子替换、热重载并清缓存；发送 `SIGUSR1` 可随时按需触发，即使 `UPDATE=no`）。 |
 | `GEOIP_URL` / `GEOSITE_URL` | Loyalsoldier `v2ray-rules-dat` 官方地址 | 可选 `http://` 或 `https://` 规则镜像源地址（经 `SOCKS5` 代理下载，存在同源 `.sha256sum` 时强制比对，报错与日志自动脱敏路径/查询/凭据令牌）。 |
 | `CACHE_SIZE` / `LAZY_CACHE_TTL` / `CACHE_PERSIST` | `0`（自动）/ `86400` / `no` | OxiDNS 缓存条目数、惰性刷新窗口（前置 AdGuardHome 建议调低至 `300`）、缓存持久化。 |
@@ -221,10 +221,11 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 ## CLI 与本地验证
 
 - `sodadns render [--validate]`：将配置渲染到空 `RUN_DIR`；加 `--validate` 在独立系统临时目录做只读全量校验（含临时环回 `oxidns start` 干跑），绝不触碰运行中的 `RUN_DIR`。
-- `sodadns run [--skip-validate]`：完整启动、校验/自愈、LKG 持久化与双进程托管。
+- `sodadns run [--skip-validate]`：完整启动、校验/自愈、LKG 持久化、原子写入 `${RUN_DIR}/status.json`、响应 `SIGHUP`（立即重载自定义规则，含 `WATCH_CUSTOM=no`）与 `SIGUSR1`（规则更新），并托管双进程。
+- `sodadns status [--json] [--run-dir <dir>]`：读取 `${RUN_DIR}/status.json`（默认 `RUN_DIR` 环境变量或 `/run/sodadns`）并检查主控 PID 存活，输出文本或 JSON；处于 LKG 回退、自定义规则校验被拒/重试中、本地域同步挂起或主控已退出等降级状态时返回退出码 `1`。
 - `sodadns test [--quick]`：执行自检（容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
 - `sodadns bench --workload warm|nxdomain|nodata|mixed`：内置多并发 UDP 压测工具。
-- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（19 阶段真实二进制端到端测试）。
+- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（20 阶段真实二进制端到端测试）。
 
 ### 实测性能（Linux ARM64 容器，32 并发 UDP，217 万请求 0 错误）
 

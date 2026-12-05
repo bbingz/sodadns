@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,6 +51,8 @@ func runCLIContext(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return runRender(ctx, args[1:], stdout, stderr)
 	case "run":
 		return runServe(ctx, args[1:], stderr)
+	case "status":
+		return runStatus(args[1:], stdout, stderr)
 	case "test":
 		return runTest(ctx, args[1:], stdout, stderr)
 	case "bench":
@@ -67,6 +71,7 @@ Commands:
   version    Print sodadns version
   render     Materialize unbound.conf and oxidns.yaml from environment config
   run        Render, validate, and supervise Unbound + OxiDNS
+  status     Show runtime health, LKG fallback, and custom-file reload status
   test       Run DNS health and policy self-tests
   bench      Run concurrent UDP DNS latency and QPS benchmarks
 `)
@@ -203,6 +208,97 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func runStatus(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		emitJSON bool
+		runDir   string
+	)
+	fs.BoolVar(&emitJSON, "json", false, "emit JSON status instead of human-readable text")
+	fs.StringVar(&runDir, "run-dir", defaultStatusRunDir(), "runtime directory containing status.json")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "sodadns status: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	runDir = strings.TrimSpace(runDir)
+	if runDir == "" {
+		fmt.Fprintln(stderr, "sodadns status: --run-dir must not be empty")
+		return 2
+	}
+
+	st, err := supervisor.ReadRuntimeStatus(runDir)
+	if err != nil {
+		errMsg := config.RedactSecretsInText(err.Error())
+		if emitJSON {
+			data, mErr := json.MarshalIndent(struct {
+				Healthy bool   `json:"healthy"`
+				State   string `json:"state"`
+				Error   string `json:"error"`
+			}{
+				Healthy: false,
+				State:   "unavailable",
+				Error:   errMsg,
+			}, "", "  ")
+			if mErr != nil {
+				fmt.Fprintf(stderr, "sodadns status: format json: %v\n", mErr)
+				return 1
+			}
+			fmt.Fprintf(stdout, "%s\n", data)
+		} else {
+			fmt.Fprintf(stderr, "sodadns status: %s\n", errMsg)
+		}
+		return 1
+	}
+
+	if st.ControllerPID > 0 && !isProcessAlive(st.ControllerPID) {
+		st.Healthy = false
+		st.State = supervisor.StateDegraded
+		if !slices.Contains(st.DegradedReasons, "controller_not_running") {
+			st.DegradedReasons = append(st.DegradedReasons, "controller_not_running")
+			slices.Sort(st.DegradedReasons)
+		}
+	}
+
+	if emitJSON {
+		data, err := st.FormatJSON()
+		if err != nil {
+			fmt.Fprintf(stderr, "sodadns status: format json: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "%s\n", data)
+	} else {
+		fmt.Fprint(stdout, st.FormatText())
+	}
+
+	if !st.Healthy {
+		return 1
+	}
+	return 0
+}
+
+func defaultStatusRunDir() string {
+	if raw, ok := os.LookupEnv("RUN_DIR"); ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			return trimmed
+		}
+	}
+	return "/run/sodadns"
+}
+
+func isProcessAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return !errors.Is(err, syscall.ESRCH)
 }
 
 func runTest(ctx context.Context, args []string, stdout, stderr io.Writer) int {

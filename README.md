@@ -24,7 +24,7 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 - **High throughput & zero negative-cache amplification**: Sub-millisecond positive and negative (`NXDOMAIN` / `NODATA`) caching, lazy refresh, and synthetic RFC 2308 `SOA` records on blocked `AAAA`/`HTTPS`/`SVCB` replies so upstream resolvers (e.g., AdGuardHome) cache them properly.
 - **Privacy-preserving split-horizon routing**: Local domains (`*.lan`, `*.local`, `home.arpa`, `invalid`, `internal`, RFC1918, CGNAT, loopback, link-local, and ULA reverse zones, plus zones auto-extracted from `unbound_custom.conf`), local `NXDOMAIN`, and local `NODATA` stay strictly local and never leak overseas. `geoip_cn` checks strictly `["cn"]` (never `"private"`) to defeat private-IP poisoning.
 - **Hardened by default**: Runs as non-root `sodadns` (`10001:10001`) with `cap_drop: [ALL]` and `cap_add: [NET_BIND_SERVICE]` only; `ALLOW_CLIENTS` restricts access to private/loopback CIDRs (`REFUSED` otherwise); non-loopback `API_LISTEN` mandates HTTP Basic Auth; validation errors redact SOCKS5 passwords and upstream URL path tokens.
-- **Safe hot-reload & last-known-good (LKG) boot recovery**: `/data/custom/*` is never overwritten. `WATCH_CUSTOM=yes` stages edits into an isolated temp directory, validates via `unbound-checkconf`, `oxidns check`, and an ephemeral loopback `oxidns start` dry-run before promoting, and falls back to persisted `/data/.sodadns-lkg/custom/` on reboot if a broken file is left on disk.
+- **Safe hot-reload & last-known-good (LKG) boot recovery**: `/data/custom/*` is never overwritten. `WATCH_CUSTOM=yes` (or manual `SIGHUP` even when `WATCH_CUSTOM=no`) stages edits into an isolated temp directory, validates via `unbound-checkconf`, `oxidns check`, and an ephemeral loopback `oxidns start` dry-run before promoting, persists operational state to `RunDir/status.json` (`sodadns status [--json]`), and falls back to persisted `/data/.sodadns-lkg/custom/` on reboot if a broken file is left on disk.
 - **Resource-aware auto-sizing**: Inspects real `RLIMIT_NOFILE` and Linux cgroup v1/v2 CPU/memory limits to tune Unbound threads, slabs, TCP concurrency, `stream-wait-size`, and OxiDNS cache capacity automatically.
 
 ---
@@ -248,7 +248,7 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 | `AUTO_FORWARD` | `no` | When `yes` (requires `CNAUTO=yes` and `CUSTOM_FORWARD`), routes `geosite_nocn` and unclassified non-CN fallbacks to `CUSTOM_FORWARD` via non-lazy, non-persisted caches, while `force_nocn.txt` still uses encrypted `OVERSEAS_UPSTREAMS`. |
 | `RULES_TTL` | `0` | Optional fixed TTL (`fix:`, `0..604800` s) applied to `/data/custom/force_ttl_rules.txt` forwards and static IP overrides (bypasses `MIN_TTL`, `MAX_TTL`, and `LAZY_CACHE_TTL`). |
 | `USE_HOSTS` | `no` | Enable `/data/custom/hosts.txt` in standard `IP hostname` format. |
-| `WATCH_CUSTOM` | `yes` | Watch `/data/custom/*` by content hash (ignoring `touch`), stage & validate edits via `unbound-checkconf`, `oxidns check`, and an ephemeral loopback `oxidns start` dry-run, and apply safely (provider reload + cache flush, `/api/reload` with status verification, clean restart + rollback when `API_ENABLE=no`, or Unbound `SIGHUP` + readiness-gated cache sync). Enable loopback `API_ENABLE=yes` for zero-downtime reloads. |
+| `WATCH_CUSTOM` | `yes` | Watch `/data/custom/*` by content hash (ignoring `touch`), stage & validate edits via `unbound-checkconf`, `oxidns check`, and an ephemeral loopback `oxidns start` dry-run, and apply safely (provider reload + cache flush, `/api/reload` with status verification, clean restart + rollback when `API_ENABLE=no`, or Unbound `SIGHUP` + readiness-gated cache sync). Send `SIGHUP` to `sodadns` (`docker kill -s HUP sodadns`) to trigger an immediate staged reload pass even when `WATCH_CUSTOM=no`. Enable loopback `API_ENABLE=yes` for zero-downtime reloads. |
 
 ### Cache & TTL Tuning
 
@@ -294,6 +294,18 @@ When `API_ENABLE=yes` (default `127.0.0.1:9199`), OxiDNS exposes:
 - `GET /api/reload/status`: Live reload version and completion status.
 - `POST /api/reload`, `POST /api/plugins/{tag}/reload`, and `POST /api/plugins/{tag}/flush`: Control endpoints used by `WATCH_CUSTOM=yes` for zero-downtime reloads and cache flushes.
 - Optional WebUI at `/` when `API_WEBUI=yes`.
+
+### Runtime Status File & Signal Controls (`status.json` / `SIGHUP`)
+
+`sodadns run` atomically persists redacted runtime state (mode `0644`, zero secrets) to `${RUN_DIR}/status.json` (default `/run/sodadns/status.json`), tracking boot mode (`normal` vs `lkg_fallback`), active LKG state, controller/Unbound/OxiDNS PIDs, per-file custom reload outcomes (`ok`, `rejected`, `retry_pending`), and the last rule update timestamp/error without steady-state disk churn on idle ticks:
+
+```sh
+docker exec sodadns sodadns status --json
+docker kill -s HUP sodadns    # trigger an immediate staged custom-file reload (works even when WATCH_CUSTOM=no)
+docker kill -s USR1 sodadns   # trigger an immediate verified GeoIP/GeoSite update (works even when UPDATE=no)
+```
+
+`sodadns status [--json] [--run-dir <dir>]` exits `0` when healthy and `1` when degraded (LKG fallback still active, rejected/retrying custom edits, pending OxiDNS local-domain sync, missing/corrupt `status.json`, or a dead controller PID).
 
 ### Pairing with AdGuardHome
 
@@ -373,7 +385,8 @@ sudo systemctl restart systemd-resolved
 ## CLI Reference
 
 - `sodadns render [--validate]`: Materializes `unbound.conf`, `oxidns.yaml`, and staged `custom/*` into an empty `RUN_DIR`, printing computed sizing and any warnings (refuses to overwrite a populated live `RUN_DIR` without `--validate`). With `--validate`, runs completely read-only in an isolated OS temp directory (`unbound-checkconf`, `oxidns check`, `oxidns export-dat`, and an ephemeral loopback `oxidns start` dry-run).
-- `sodadns run [--skip-validate]`: Stages configs into a temp dir, runs targeted `.dat` self-healing and validation, promotes and persists validated snapshots under `/data/.sodadns-lkg/custom/` (or boots from persisted LKG with a warning if `/data/custom` is broken), raises `RLIMIT_NOFILE`, starts Unbound and OxiDNS with readiness gates, and supervises both processes.
+- `sodadns run [--skip-validate]`: Stages configs into a temp dir, runs targeted `.dat` self-healing and validation, promotes and persists validated snapshots under `/data/.sodadns-lkg/custom/` (or boots from persisted LKG with a warning if `/data/custom` is broken), raises `RLIMIT_NOFILE`, starts Unbound and OxiDNS with readiness gates, writes `${RUN_DIR}/status.json`, handles `SIGHUP` (immediate custom-file reload even when `WATCH_CUSTOM=no`) and `SIGUSR1` (on-demand rule update), and supervises both processes.
+- `sodadns status [--json] [--run-dir <dir>]`: Reads `${RUN_DIR}/status.json` (default `RUN_DIR` env or `/run/sodadns`), verifies controller PID liveness, prints human-readable text or JSON, and exits `1` when degraded (active LKG fallback, rejected/retrying custom files, pending local-domain sync, or dead controller PID).
 - `sodadns test [--quick] [--target host:port] [--unbound host:port] [--dnssec-bad-domain ...]`: Runs DNS health and policy self-tests honoring `LISTEN_ADDR`, `DNSPORT`, `UNBOUND_PORT`, `IPV6`, `BLOCK_HTTPS`, and `DNSSEC`. The container `HEALTHCHECK` executes `sodadns test --quick --cn-domain localhost. --timeout 2s` completely offline.
 - `sodadns bench [--workload warm|nxdomain|nodata|mixed] [--concurrency 32] [--duration 2s] [--runs 5] [--query domain:TYPE] [--json] [--fail-on-error]`: Runs multi-trial concurrent UDP benchmarks with per-worker sockets and zero-allocation wire decoding.
 - `sodadns version`: Prints the controller build version.
@@ -388,7 +401,7 @@ Run the full local CI gate (zero Docker required — `gofmt`, native + `linux/am
 ./scripts/ci-check.sh
 ```
 
-Run the 19-stage live end-to-end verification suite against real Unbound and OxiDNS binaries:
+Run the 20-stage live end-to-end verification suite against real Unbound and OxiDNS binaries:
 
 ```sh
 ./scripts/live-e2e.sh
