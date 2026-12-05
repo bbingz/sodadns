@@ -2,6 +2,21 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-05 (Local reverse-zone completeness and pure-blocking local-zone extraction, Closes #1)
+
+- **Special-Use Reverse Zones (`internal/render/oxidns.go`)**:
+  - Replaced the hand-listed `localDomainExps` slice with `buildLocalDomainExps()` emitting 96 deterministic, duplicate-free `local_domains` entries covering RFC1918 (`10.in-addr.arpa`, `16.172.in-addr.arpa` through `31.172.in-addr.arpa`, `168.192.in-addr.arpa`), loopback (`127.in-addr.arpa`), IPv4 link-local (`254.169.in-addr.arpa`), CGNAT `100.64.0.0/10` (`64.100.in-addr.arpa` through `127.100.in-addr.arpa`), full IPv6 ULA `fc00::/7` (`c.f.ip6.arpa`, `d.f.ip6.arpa`), and IPv6 link-local `fe80::/10` (`8.e.f.ip6.arpa` through `b.e.f.ip6.arpa`).
+- **Pure-Blocking Unbound `local-zone` Extraction (`internal/render/unbound.go`)**:
+  - Replaced `isAuthoritativeLocalZoneType` with a typed `localZonePolicy` enum and single `localZonePolicies` classification table (`localZoneNonAuthoritative`, `localZoneDataBacked`, `localZonePureBlocking`).
+  - Emitted `domain:<zone>` unconditionally for pure-blocking `local-zone` types (`deny`, `refuse`, `inform_deny`, `always_deny`, `always_refuse`, `always_nxdomain`, `always_nodata`, `always_null`) with zero `local-data`, while keeping `static`, `redirect`, and `inform_redirect` gated on private-IP `local-data` so public-IP mocks remain excluded and root `"."` remains rejected.
+- **Tests, E2E, & Documentation (`internal/render/render_test.go`, `scripts/live-e2e.sh`, `README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Added regression tests covering all pure-blocking `local-zone` types without `local-data`, later `transparent` overrides, root `"."` rejection, bare and public-IP `static`/`redirect`/`inform_redirect` exclusion, and duplicate-free `local_domains` reverse-zone rendering.
+  - Extended `scripts/live-e2e.sh` Stage 17 to verify `always_nxdomain` stays local ahead of `force_nocn.txt` (`NXDOMAIN`, `0` overseas hits) and CGNAT reverse `1.0.64.100.in-addr.arpa PTR` stays local (`0` overseas hits).
+  - Updated `README.md` and `README.zh-CN.md` `local_domains` descriptions and fixed the `README.md` GHCR release tag format from `vX.Y.Z` to `X.Y.Z` / `latest` matching `.github/workflows/release-docker.yml`.
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); Markdown link/anchor verification PASS.
+  - `CHECKS_NOT_RUN`: Local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; verified by GitHub Actions CI `live-e2e` on PR).
+
 ## 2026-12-05 (Open-source documentation, Issue/PR correspondence, and CI template validation)
 
 - **GitHub Issue Forms & PR Template Correspondence (`.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md`, `CONTRIBUTING.md`, `scripts/ci-check.sh`)**:

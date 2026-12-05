@@ -4,6 +4,7 @@
 
 ### 2026-12-05
 
+- [修复] 完成 Issue #1（PR-1，Closes #1）：在 `local_domains` 补齐特殊用途反向区（RFC1918、CGNAT `100.64.0.0/10`、环回 `127.0.0.0/8`、链路本地 `169.254.0.0/16` 与 `fe80::/10`、完整 ULA `fc00::/7`），并将 `unbound_custom.conf` 的 `local-zone` 分类收敛为 `localZonePolicy` 单表，无需 `local-data` 即自动提取纯拦截区（`deny`/`refuse`/`inform_deny`/`always_*`），同时保持 `static`/`redirect`/`inform_redirect` 仅在搭配私网 `local-data` 时提取；同步补齐单元测试、`live-e2e.sh` Stage 17 与中英文文档（并修正 `README.md` GHCR 标签格式为 `X.Y.Z` / `latest`）。详见 [CHANGELOG.md](./CHANGELOG.md)。
 - [新增] 补齐开源协作与 Issue/PR 对应体系：新增 `.github/ISSUE_TEMPLATE/{config,bug_report,routing_dns,feature_request}.yml`（含安全漏洞私密上报导流至 Security Advisories）与一一对应的 `.github/pull_request_template.md`，同步在 `CONTRIBUTING.md` 建立映射表，并将 `.github/ISSUE_TEMPLATE/*.yml` 纳入 `scripts/ci-check.sh` YAML 校验；补正 `README.md` 中 `SOCKS5` 拒绝无协议头上游及 `/api/reload` 热重载端点说明。详见 [CHANGELOG.md](./CHANGELOG.md)。
 - [新增] 完善开源仓库文档（英文为主、简中为辅）：重构英文主文档 `README.md`（新增中英切换、核心特性、目录、分流匹配优先级、`docker run` 与源码构建说明、6 类 `/data/custom/*` 规则示例、分类环境变量表、可观测性与 AdGuardHome 搭配说明及 Linux ARM64 容器压测表），新增简体中文配套 `README.zh-CN.md` 及简洁版 `CONTRIBUTING.md`、`SECURITY.md`。详见 [CHANGELOG.md](./CHANGELOG.md)。
 - [验证] `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 通过（含 8 份 YAML 校验）+ GitHub Issue Forms 结构与 Issue/PR 映射校验 + 全部文档 GFM 锚点/相对路径链接校验与隐私卫生扫描通过（0 敏感信息泄露）。详见 [CHANGELOG.md](./CHANGELOG.md)。
@@ -12,7 +13,8 @@
 - [修复] 补齐上游兼容性、ACL 与高并发参数：恢复非标端口 `addr:port@dial_ip`、裸主机名与含下划线 `host:port`（如 `adguard_home:53`）兼容，强化全链路凭据脱敏（覆盖含多冒号 SOCKS5 密码、畸形 scheme/port、粘贴 URL 到 `SOCKS5` 等场景且不误遮 IPv6 字面量）、补齐符号链接 `DATA_DIR`/`RUN_DIR` 重叠检查；`localhost. A` 在环回与监听地址豁免于 `ALLOW_CLIENTS`（仅放行健康检查，非 `localhost.` 仍拒 `REFUSED`）；`ttl_min_positive` 对标准解析路径同时承载 `MIN_TTL` 与 `MAX_TTL`（`RULES_TTL` 与 `CUSTOM_FORWARD`/`AUTO_FORWARD` 保留各自 TTL），`empty_nodata` 在 `NEG_CACHE_TTL > 0` 时附带合成 RFC 2308 `SOA`；`8s` 停机超时（`8s+8s < 20s`）。详见 [CHANGELOG.md](./CHANGELOG.md)。
 - [变更] 补齐 GPL v3.0 `LICENSE`、`THIRD_PARTY_NOTICES.md`（含 Go 1.27 stdlib BSD-3-Clause 与 `geoip` CC-BY-SA-4.0 链接/MaxMind 声明）、镜像内 5 份许可证文件（含 `go-LICENSE`）及 OCI 标签；CI/Release 工作流安装 `actionlint@v1.7.7`（CI 缺失即失败）、冒烟增加 `--sysctl net.ipv4.ip_unprivileged_port_start=1024` 与仅 LAN `ALLOW_CLIENTS` 校验；保持单一干净开源提交历史（GitHub noreply 作者）。详见 [CHANGELOG.md](./CHANGELOG.md)。
 - [验证] 本地 `./scripts/ci-check.sh`（含真 `oxidns v1.7.1`、规则文件与全历史卫生检查）7/7 通过 + `GOOS=linux GOARCH=amd64 go build` 通过；supervisor 竞态压测（`SIGKILL` 30/30、`WatchUnbound` 10/10 `-race`）全通过；17 阶段 `./scripts/live-e2e.sh` 17/17 通过；真实 RFC 1928 SOCKS5 代理 + `@dial_ip` 实测打通；授权远端 Linux ARM64 生产预设 Docker 全流程冒烟与 32 并发压测全通过（累计 217 万请求 `0` 错误：`warm A` `96.1k QPS / p50 208µs`、`nxdomain` `83.2k QPS`、`nodata AAAA+SOA` `95.1k QPS`、`nodata HTTPS+SOA` `84.3k QPS`）。详见 [CHANGELOG.md](./CHANGELOG.md)。
-- [未验证] GitHub Actions 远端执行与原生 `linux/amd64` 容器构建待推送后或目标 `amd64` 宿主机执行；多日生产灰度压测与公网 DoT/DoH 证书链路待试点阶段验证。详见 [CHANGELOG.md](./CHANGELOG.md)。
+- [验证] GitHub Actions CI（`47527480661`）、原生 `linux/amd64` Docker 冒烟与多架构 GHCR `v0.1.0` 发布（`47527747721`）均已验证通过。详见 [CHANGELOG.md](./CHANGELOG.md)。
+- [未验证] 多日生产灰度压测与公网 DoT/DoH 证书链路待试点阶段验证。详见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ### 2026-12-04
 

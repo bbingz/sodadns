@@ -22,7 +22,7 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 
 - **Two-process architecture**: Rust hot path (`oxidns`) + local recursive engine (`unbound`) supervised by a single stdlib-only Go binary (`sodadns`), shipping as a ~70 MB multi-arch (`linux/amd64`, `linux/arm64`) Alpine 3.22 image.
 - **High throughput & zero negative-cache amplification**: Sub-millisecond positive and negative (`NXDOMAIN` / `NODATA`) caching, lazy refresh, and synthetic RFC 2308 `SOA` records on blocked `AAAA`/`HTTPS`/`SVCB` replies so upstream resolvers (e.g., AdGuardHome) cache them properly.
-- **Privacy-preserving split-horizon routing**: Local domains (`*.lan`, `*.local`, `home.arpa`, `invalid`, `internal`, RFC1918/ULA reverse zones, and zones auto-extracted from `unbound_custom.conf`), local `NXDOMAIN`, and local `NODATA` stay strictly local and never leak overseas. `geoip_cn` checks strictly `["cn"]` (never `"private"`) to defeat private-IP poisoning.
+- **Privacy-preserving split-horizon routing**: Local domains (`*.lan`, `*.local`, `home.arpa`, `invalid`, `internal`, RFC1918, CGNAT, loopback, link-local, and ULA reverse zones, plus zones auto-extracted from `unbound_custom.conf`), local `NXDOMAIN`, and local `NODATA` stay strictly local and never leak overseas. `geoip_cn` checks strictly `["cn"]` (never `"private"`) to defeat private-IP poisoning.
 - **Hardened by default**: Runs as non-root `sodadns` (`10001:10001`) with `cap_drop: [ALL]` and `cap_add: [NET_BIND_SERVICE]` only; `ALLOW_CLIENTS` restricts access to private/loopback CIDRs (`REFUSED` otherwise); non-loopback `API_LISTEN` mandates HTTP Basic Auth; validation errors redact SOCKS5 passwords and upstream URL path tokens.
 - **Safe hot-reload & last-known-good (LKG) boot recovery**: `/data/custom/*` is never overwritten. `WATCH_CUSTOM=yes` stages edits into an isolated temp directory, validates via `unbound-checkconf`, `oxidns check`, and an ephemeral loopback `oxidns start` dry-run before promoting, and falls back to persisted `/data/.sodadns-lkg/custom/` on reboot if a broken file is left on disk.
 - **Resource-aware auto-sizing**: Inspects real `RLIMIT_NOFILE` and Linux cgroup v1/v2 CPU/memory limits to tune Unbound threads, slabs, TCP concurrency, `stream-wait-size`, and OxiDNS cache capacity automatically.
@@ -67,7 +67,7 @@ Client (UDP/TCP :53)
 2. **Static overrides & rules**: `hosts.txt` (`USE_HOSTS=yes`), `force_ttl_rules.txt` static IP / CNAME redirect / per-domain forward rules.
 3. **Query-type filters**: `SVCB` (64) / `HTTPS` (65) when `BLOCK_HTTPS=yes`, and `AAAA` when `IPV6=no` -> `NOERROR` with synthetic RFC 2308 `SOA`.
 4. **Hot-path cache (`cache_main`)**: Serves cached positive & negative replies immediately (positioned per-branch when `CUSTOM_FORWARD` / `AUTO_FORWARD` are enabled so FakeIP entries stay isolated in dedicated non-lazy, non-persisted caches).
-5. **Local domains (`local_domains`)**: `*.lan`, `*.local`, `*.home.arpa`, `*.invalid`, `*.internal`, `localhost`, RFC1918/ULA reverse zones, plus `forward-zone`/`stub-zone`/`auth-zone`/private-IP `local-data` domains auto-extracted from `unbound_custom.conf` -> Unbound only.
+5. **Local domains (`local_domains`)**: `*.lan`, `*.local`, `*.home.arpa`, `*.invalid`, `*.internal`, `localhost`, RFC1918, CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`, `fe80::/10`), and ULA (`fc00::/7`) reverse zones, plus `forward-zone`, `stub-zone`, `auth-zone`, pure-blocking `local-zone` (`deny`, `refuse`, `inform_deny`, `always_*`), and private-IP `local-data` domains auto-extracted from `unbound_custom.conf` -> Unbound only.
 6. **Domain policy**: `force_forward.txt` -> `force_cn.txt` -> `force_nocn.txt` -> `geosite:cn` -> `geosite:geolocation-!cn`.
 7. **Non-`A`/`AAAA` queries** (`TXT`, `MX`, `SRV`, `PTR`, etc.): Unbound primary wrapped in `fallback_non_a_aaaa` (falls over to overseas/custom only on timeout or non-DNSSEC `SERVFAIL`).
 8. **Unclassified `A`/`AAAA` queries**: Unbound primary wrapped in `fallback_unclassified` — accepts local `NXDOMAIN`, local `NOERROR` NODATA, or answers matching `geoip:cn`; drops non-CN IPs (including private-IP poisoning) and resolves via encrypted `OVERSEAS_UPSTREAMS` (or `CUSTOM_FORWARD` when `AUTO_FORWARD=yes`).
@@ -133,7 +133,7 @@ docker run -d --name sodadns \
 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/bbingz/sodadns` via [`.github/workflows/release-docker.yml`](.github/workflows/release-docker.yml):
 
-- `vX.Y.Z` / `latest`: Tagged semantic releases (verified by `./scripts/ci-check.sh`, with SBOM & provenance attestations).
+- `X.Y.Z` / `latest`: Semantic release images built from `vX.Y.Z` git tags (verified by `./scripts/ci-check.sh`, with SBOM & provenance attestations).
 - `weekly-YYYYMMDD`: Scheduled weekly rebuilds with fresh baked `root.hints`, `geoip.dat`, and `geosite.dat`.
 
 To build the image locally from source:
@@ -204,7 +204,7 @@ Templates are seeded automatically from [`defaults/`](defaults/). All files supp
     name: "corp.example"
     forward-addr: 192.168.1.53
   ```
-  > Declared `forward-zone`, `stub-zone`, `auth-zone`, authoritative `local-zone`, and private-IP `local-data` domains in `unbound_custom.conf` are automatically extracted into OxiDNS `local_domains` ahead of `force_forward`/`force_cn`/`force_nocn` so intranet domains never leak overseas.
+  > Declared `forward-zone`, `stub-zone`, `auth-zone`, pure-blocking `local-zone` (`deny`, `refuse`, `inform_deny`, `always_*`), and private-IP `local-data` domains (promoted to `domain:<zone>` under `static`, `redirect`, or `inform_redirect`) in `unbound_custom.conf` are automatically extracted into OxiDNS `local_domains` ahead of `force_forward`/`force_cn`/`force_nocn` so intranet and locally blocked domains never leak overseas.
 
 ---
 
@@ -318,7 +318,7 @@ Legacy `kkkgo/PaoPaoDNS` stored user files directly under `/data/`. SodaDNS keep
 | `/data/force_forward_list.txt` | `/data/custom/force_forward.txt` (with `CUSTOM_FORWARD`) |
 | `/data/force_ttl_rules.txt` | `/data/custom/force_ttl_rules.txt` (supports `@server`, `@@IP`/`@@@IP`, `@@target`/`@@@target`, glob wildcards, and `RULES_TTL`) |
 | `/data/hosts.txt` (or custom hosts file) | `/data/custom/hosts.txt` (with `USE_HOSTS=yes`) |
-| `/data/unbound.conf` custom overrides | `/data/custom/unbound_custom.conf` (top-level `server:` / `forward-zone:` / `stub-zone:` / `auth-zone:` blocks; declared zones and private-IP `local-data` domains are auto-added to `local_domains`; note `transparent`/`inform` `local-zone` only adds exact private `local-data` owners — list other undeclared internal zones in `force_cn.txt`) |
+| `/data/unbound.conf` custom overrides | `/data/custom/unbound_custom.conf` (top-level `server:` / `forward-zone:` / `stub-zone:` / `auth-zone:` blocks; declared zones, pure-blocking `local-zone` declarations, and private-IP `local-data` domains are auto-added to `local_domains`; `transparent`/`inform` `local-zone` only adds exact private `local-data` owners, so list other undeclared internal zones in `force_cn.txt`) |
 | `/data/mosdns.yaml` custom rules | Split into `force_cn.txt`, `force_nocn.txt`, `force_forward.txt`, `force_ttl_rules.txt`, and `unbound_custom.conf` |
 
 ### Environment Variable Mapping

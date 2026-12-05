@@ -24,7 +24,7 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 
 - **双进程极简架构**：Rust 热路径（`oxidns`）+ 本地根递归（`unbound`），由纯标准库 Go 控制器（`sodadns`）统一托管；多架构 Alpine 3.22 镜像（`linux/amd64`、`linux/arm64`）约 70 MB。
 - **高吞吐与零负缓存放大**：亚毫秒级正/负缓存（`NXDOMAIN` / `NODATA`）、惰性后台刷新（`LAZY_CACHE_TTL`），并为拦截的 `AAAA`/`HTTPS`/`SVCB` 应答附带合成 RFC 2308 `SOA`，让前端解析器（如 AdGuardHome）也能直接缓存拦截结果。
-- **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、RFC1918/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的内网区）、本地 `NXDOMAIN` 与 `NODATA` 均严格留在本地，永不泄露至境外上游；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
+- **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、RFC1918/CGNAT/环回/链路本地/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的内网与纯拦截区）、本地 `NXDOMAIN` 与 `NODATA` 均严格留在本地，永不泄露至境外上游；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
 - **默认最小权限安全**：以非 root 用户 `sodadns`（`10001:10001`）运行，仅授予 `NET_BIND_SERVICE`（`cap_drop: [ALL]`）；`ALLOW_CLIENTS` 默认仅放行环回与内网段（其余返回 `REFUSED`）；非环回 `API_LISTEN` 强制要求 Basic Auth；校验报错自动脱敏 SOCKS5 密码与上游 URL 路径令牌。
 - **安全热重载与 LKG 兜底自愈**：永不覆盖 `/data/custom/*`。开启 `WATCH_CUSTOM=yes` 后，所有编辑先在临时目录经 `unbound-checkconf`、`oxidns check` 与独立环回 `oxidns start` 干跑校验再原子生效；校验通过的快照持久化到 `/data/.sodadns-lkg/custom/`，即便磁盘留有错误配置重启也能回退 LKG 正常拉起。
 - **资源自适应 sizing**：自动读取宿主机/容器 `RLIMIT_NOFILE` 与 Linux cgroup v1/v2 CPU/内存配额，统一计算 Unbound 线程、slab、TCP 并发、`stream-wait-size` 与 OxiDNS 缓存容量。
@@ -51,7 +51,7 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 2. **静态与专项规则**：`hosts.txt`（`USE_HOSTS=yes`）、`force_ttl_rules.txt`（静态 IP / CNAME 重定向 / 单域指定上游转发）。
 3. **查询类型过滤**：`BLOCK_HTTPS=yes` 时拦截 `SVCB`(64)/`HTTPS`(65)，`IPV6=no` 时拦截 `AAAA`（返回带 RFC 2308 `SOA` 的空 `NOERROR`）。
 4. **热路径缓存（`cache_main`）**：直接命中正/负缓存（启用 `CUSTOM_FORWARD` / `AUTO_FORWARD` 时按分支隔离缓存，避免 FakeIP 污染主缓存）。
-5. **本地域短路（`local_domains`）**：内置 `.lan`/`.local`/`home.arpa`/`invalid`/`internal`/`localhost`/RFC1918 反向区，以及从 `unbound_custom.conf` 自动提取的内网区域 -> 仅走本地 Unbound。
+5. **本地域短路（`local_domains`）**：内置 `.lan`/`.local`/`home.arpa`/`invalid`/`internal`/`localhost` 及 RFC1918、CGNAT（`100.64.0.0/10`）、环回（`127.0.0.0/8`）、链路本地（`169.254.0.0/16`、`fe80::/10`）、ULA（`fc00::/7`）反向区，以及从 `unbound_custom.conf` 自动提取的 `forward-zone`/`stub-zone`/`auth-zone`、纯拦截 `local-zone`（`deny`/`refuse`/`inform_deny`/`always_*`）与私网 `local-data` 区域 -> 仅走本地 Unbound。
 6. **域名策略**：`force_forward.txt` -> `force_cn.txt` -> `force_nocn.txt` -> `geosite:cn` -> `geosite:geolocation-!cn`。
 7. **非 `A`/`AAAA` 查询**（`TXT`、`MX`、`SRV`、`PTR` 等）：走 `fallback_non_a_aaaa`（Unbound 主路径，仅超时或非 DNSSEC `SERVFAIL` 时切备用）。
 8. **未分类 `A`/`AAAA` 查询**：走 `fallback_unclassified`——保留本地 `NXDOMAIN`、本地 `NOERROR` NODATA 与命中 `geoip:cn` 的国内 IP；丢弃非 CN IP（含私网 IP 污染）并转交境外加密上游（或 `AUTO_FORWARD=yes` 时的 `CUSTOM_FORWARD`）。
@@ -157,7 +157,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
   # CNAME 重定向
   alias.example@@target.example
   ```
-- **`unbound_custom.conf`**（经 Unbound `include-toplevel:` 引入，每个块需自带节头；其中的内网 `forward-zone`/`stub-zone`/`auth-zone`/权威 `local-zone` 及私网 `local-data` 会自动提取进 OxiDNS `local_domains`，避免外泄）：
+- **`unbound_custom.conf`**（经 Unbound `include-toplevel:` 引入，每个块需自带节头；其中的 `forward-zone`/`stub-zone`/`auth-zone`、纯拦截 `local-zone`（`deny`/`refuse`/`inform_deny`/`always_*`）及私网 `local-data` 区域会自动提取进 OxiDNS `local_domains`，避免外泄）：
   ```conf
   server:
     private-domain: "corp.internal"

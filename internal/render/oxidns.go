@@ -16,32 +16,37 @@ const (
 	v2rayGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 )
 
-var localDomainExps = []string{
-	"domain:lan",
-	"domain:local",
-	"domain:home.arpa",
-	"domain:invalid",
-	"domain:internal",
-	"domain:localhost",
-	"domain:10.in-addr.arpa",
-	"domain:168.192.in-addr.arpa",
-	"domain:16.172.in-addr.arpa",
-	"domain:17.172.in-addr.arpa",
-	"domain:18.172.in-addr.arpa",
-	"domain:19.172.in-addr.arpa",
-	"domain:20.172.in-addr.arpa",
-	"domain:21.172.in-addr.arpa",
-	"domain:22.172.in-addr.arpa",
-	"domain:23.172.in-addr.arpa",
-	"domain:24.172.in-addr.arpa",
-	"domain:25.172.in-addr.arpa",
-	"domain:26.172.in-addr.arpa",
-	"domain:27.172.in-addr.arpa",
-	"domain:28.172.in-addr.arpa",
-	"domain:29.172.in-addr.arpa",
-	"domain:30.172.in-addr.arpa",
-	"domain:31.172.in-addr.arpa",
-	"domain:d.f.ip6.arpa",
+var localDomainExps = buildLocalDomainExps()
+
+func buildLocalDomainExps() []string {
+	exps := make([]string, 0, 96)
+	exps = append(exps,
+		"domain:lan",
+		"domain:local",
+		"domain:home.arpa",
+		"domain:invalid",
+		"domain:internal",
+		"domain:localhost",
+		"domain:10.in-addr.arpa",
+		"domain:127.in-addr.arpa",
+		"domain:254.169.in-addr.arpa",
+		"domain:168.192.in-addr.arpa",
+	)
+	for i := 16; i <= 31; i++ {
+		exps = append(exps, fmt.Sprintf("domain:%d.172.in-addr.arpa", i))
+	}
+	for i := 64; i <= 127; i++ {
+		exps = append(exps, fmt.Sprintf("domain:%d.100.in-addr.arpa", i))
+	}
+	exps = append(exps,
+		"domain:c.f.ip6.arpa",
+		"domain:d.f.ip6.arpa",
+		"domain:8.e.f.ip6.arpa",
+		"domain:9.e.f.ip6.arpa",
+		"domain:a.e.f.ip6.arpa",
+		"domain:b.e.f.ip6.arpa",
+	)
+	return exps
 }
 
 func OxiDNSCustomDir(cfg config.Config) string {
