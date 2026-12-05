@@ -519,6 +519,9 @@ def build_response(req: bytes, qname: str, qtype: int, question: bytes) -> bytes
             return ok_answer(rr_aaaa("2001:db8:6::6"))
         return nodata(with_soa=True)
 
+    if qname == "rule-update-e2e.example" and qtype == 1:
+        return ok_answer(rr_a("198.51.100.42"))
+
     if qname == "unclassified-overseas.example" and qtype == 1:
         return ok_answer(rr_a("198.51.100.99"))
 
@@ -829,7 +832,7 @@ unset SOCKS5 API_USER API_PASS API_WEBUI CACHE_PERSIST DNSSEC CACHE_SIZE \
       CN_FALLBACK_UPSTREAMS SERVE_EXPIRED_TTL SERVE_EXPIRED_REPLY_TTL \
       ALLOW_CLIENTS UNBOUND_IPV6 CUSTOM_FORWARD CUSTOM_FORWARD_TTL SERVER_IP \
       AUTO_FORWARD EXPIRED_FLUSH USE_MARK_DATA CN_TRACKER RULES_TTL SHUFFLE \
-      WATCH_CUSTOM
+      WATCH_CUSTOM GEOIP_URL GEOSITE_URL
 
 export DATA_DIR RUN_DIR DEFAULTS_DIR UNBOUND_BIN UNBOUND_CHECK_BIN UNBOUND_ANCHOR_BIN OXIDNS_BIN
 export CNAUTO=yes
@@ -845,7 +848,7 @@ export DNSPORT="${DNS_PORT}"
 export UNBOUND_PORT="${UB_PORT}"
 export OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}"
 
-step "1/17 Verifying sodadns render --validate, custom file preservation, and legacy warning"
+step "1/18 Verifying sodadns render --validate, custom file preservation, and legacy warning"
 "${SODADNS_BIN}" render --validate
 for f in hosts.txt force_nocn.txt force_cn.txt unbound_custom.conf; do
   cmp -s "${SEED_CUSTOM_DIR}/${f}" "${DATA_DIR}/custom/${f}" \
@@ -858,7 +861,7 @@ grep -qF "SERVER_IP" <<< "${legacy_err}" \
   || die "expected SERVER_IP in legacy warning, got: ${legacy_err}"
 echo "Render validation, custom file preservation, and legacy env warning passed."
 
-step "2/17 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
+step "2/18 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
 printf 'corrupt-geoip-dat-payload-for-e2e\n' > "${DATA_DIR}/rules/geoip.dat"
 python3 - "${DATA_DIR}/rules/geoip.dat" <<'PY'
 import os, sys, time
@@ -894,14 +897,14 @@ grep -qF "sodadns" <<< "${metrics_body}" \
   || die "/api/metrics missing sodadns metric prefix"
 echo "Corrupt geoip.dat rejected by render --validate, self-healed by sodadns run, and API/metrics verified."
 
-step "3/17 Running sodadns test --quick (LISTEN_ADDR + DNSPORT + localhost. A)"
+step "3/18 Running sodadns test --quick (LISTEN_ADDR + DNSPORT + localhost. A)"
 quick_out="$("${SODADNS_BIN}" test --quick --cn-domain cn-local-test.example)"
 printf '%s\n' "${quick_out}"
 grep -qF "[PASS] unbound_alive" <<< "${quick_out}" || die "quick test missing [PASS] unbound_alive"
 grep -qF "qname=localhost." <<< "${quick_out}" || die "quick test unbound_alive did not query localhost."
 grep -qF "[PASS] dns_alive" <<< "${quick_out}" || die "quick test missing [PASS] dns_alive"
 
-step "4/17 Verifying USE_HOSTS=yes (local.sodadns.test -> 192.0.2.10)"
+step "4/18 Verifying USE_HOSTS=yes (local.sodadns.test -> 192.0.2.10)"
 hosts_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" local.sodadns.test A)"
 echo "local.sodadns.test A => ${hosts_res}"
 python3 - "${hosts_res}" <<'PY'
@@ -911,7 +914,7 @@ assert res["rcode"] == 0, f"expected NOERROR, got {res}"
 assert "192.0.2.10" in res["ips"], f"expected 192.0.2.10 in {res}"
 PY
 
-step "5/17 Verifying P1-1 forced overseas TXT and A cold/warm cache hit"
+step "5/18 Verifying P1-1 forced overseas TXT and A cold/warm cache hit"
 txt_before="$(mock_stat_qname_qtype "${MOCK_OVERSEAS_STATS}" "overseas-test.example:TXT")"
 ov_txt="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" overseas-test.example TXT)"
 txt_after="$(mock_stat_qname_qtype "${MOCK_OVERSEAS_STATS}" "overseas-test.example:TXT")"
@@ -939,7 +942,7 @@ assert cold["latency_ms"] >= 30.0, f"expected cold query to hit 40ms mock upstre
 assert warm["latency_ms"] < 5.0, f"expected warm query <5ms cache hit, got {warm}"
 PY
 
-step "6/17 Verifying P1-2 unclassified split-horizon and local-domain isolation"
+step "6/18 Verifying P1-2 unclassified split-horizon and local-domain isolation"
 tot_before="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 uc_cn="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" unclassified-cn.example A)"
 tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
@@ -993,7 +996,7 @@ tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 echo "local queries => lan=${loc_lan} home.arpa=${loc_home} ptr=${loc_ptr} (mock_delta=$((tot_after - tot_before)))"
 [[ $((tot_after - tot_before)) -eq 0 ]] || die "local/private queries leaked to mock overseas"
 
-step "7/17 Running full sodadns test (7 checks PASS)"
+step "7/18 Running full sodadns test (7 checks PASS)"
 selftest_out="$("${SODADNS_BIN}" test \
   --cn-domain cn-local-test.example \
   --overseas-domain overseas-test.example \
@@ -1005,7 +1008,7 @@ for check_name in unbound_alive cn_resolution overseas_resolution negative_cache
     || die "expected [PASS] ${check_name} in self-test output"
 done
 
-step "8/17 Running sodadns bench smoke and clean SIGTERM shutdown"
+step "8/18 Running sodadns bench smoke and clean SIGTERM shutdown"
 warm_bench_json="$("${SODADNS_BIN}" bench \
   --workload warm \
   --concurrency 16 \
@@ -1054,7 +1057,7 @@ PY
 stop_clean_and_verify "${SODADNS_PID}" "${RUN_DIR}" "main sodadns" 1
 echo "Clean SIGTERM shutdown (exit 0) and zero leftover children verified."
 
-step "9/17 Verifying P1-4 ACL (ALLOW_CLIENTS rejects 127.0.0.1 with REFUSED while keeping localhost. A healthcheck alive)"
+step "9/18 Verifying P1-4 ACL (ALLOW_CLIENTS rejects 127.0.0.1 with REFUSED while keeping localhost. A healthcheck alive)"
 read -r ACL_DNS_PORT ACL_UB_PORT ACL_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 ACL_DATA_DIR="${WORK_DIR}/acl-data"
 ACL_RUN_DIR="${WORK_DIR}/acl-run"
@@ -1085,7 +1088,7 @@ grep -qF "[PASS] dns_alive" <<< "${acl_quick}" \
   || die "expected loopback localhost. A healthcheck to pass under LAN-only ALLOW_CLIENTS: ${acl_quick}"
 stop_clean_and_verify "${ACL_PID}" "${ACL_RUN_DIR}" "sodadns ACL instance" 1
 
-step "10/17 Verifying P1-5 fallback on Unbound stall/timeout (fallback_unclassified + CNFALL=yes)"
+step "10/18 Verifying P1-5 fallback on Unbound stall/timeout (fallback_unclassified + CNFALL=yes)"
 read -r FB_DNS_PORT BLACKHOLE_PORT FB_API_PORT < <(alloc_ports tcpudp tcp tcp)
 BLACKHOLE_READY="${WORK_DIR}/blackhole.ready"
 python3 "${WORK_DIR}/blackhole_tcp.py" "${BLACKHOLE_PORT}" "${BLACKHOLE_READY}" >"${WORK_DIR}/blackhole.log" 2>&1 &
@@ -1138,7 +1141,7 @@ PY
 stop_clean_and_verify "${FB_PID}" "${FB_RUN_DIR}" "oxidns fallback instance" 0
 stop_pid "${BLACKHOLE_PID}"
 
-step "11/17 Verifying P3 IPv6 modes (IPV6=cn_only and IPV6=cn_prefer_v4)"
+step "11/18 Verifying P3 IPv6 modes (IPV6=cn_only and IPV6=cn_prefer_v4)"
 read -r V6A_DNS_PORT V6A_UB_PORT V6A_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 V6A_DATA_DIR="${WORK_DIR}/v6-cn-only-data"
 V6A_RUN_DIR="${WORK_DIR}/v6-cn-only-run"
@@ -1200,7 +1203,7 @@ assert v6only["rcode"] == 0 and "2001:db8:6::6" in v6only["ips"], f"expected IPv
 PY
 stop_clean_and_verify "${V6B_PID}" "${V6B_RUN_DIR}" "sodadns IPV6=cn_prefer_v4" 1
 
-step "12/17 Verifying P1-3 DNSSEC=yes (root.key bootstrap + Unbound local smoke)"
+step "12/18 Verifying P1-3 DNSSEC=yes (root.key bootstrap + Unbound local smoke)"
 read -r DS_DNS_PORT DS_UB_PORT DS_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 DS_DATA_DIR="${WORK_DIR}/dnssec-data"
 DS_RUN_DIR="${WORK_DIR}/dnssec-run"
@@ -1239,7 +1242,7 @@ grep -qF "[PASS] dns_alive" <<< "${DS_QUICK_OUT}" || die "DNSSEC quick test miss
 stop_clean_and_verify "${DS_PID}" "${DS_RUN_DIR}" "sodadns DNSSEC=yes" 1
 echo "DNSSEC=yes root.key bootstrap, validator quick test, and clean shutdown verified."
 
-step "13/17 Verifying CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry"
+step "13/18 Verifying CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry"
 read -r CF_DNS_PORT CF_UB_PORT CF_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 CF_DATA_DIR="${WORK_DIR}/cf-data"
 CF_RUN_DIR="${WORK_DIR}/cf-run"
@@ -1370,7 +1373,7 @@ PY
 stop_clean_and_verify "${CFE_PID}" "${CFE_RUN_DIR}" "sodadns CUSTOM_FORWARD non-lazy" 1
 echo "CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry verified."
 
-step "14/17 Verifying MIN_TTL=30 floor lifting, RULES_TTL=7, and force_ttl_rules.txt shorthand forms"
+step "14/18 Verifying MIN_TTL=30 floor lifting, RULES_TTL=7, and force_ttl_rules.txt shorthand forms"
 read -r TTL_DNS_PORT TTL_UB_PORT TTL_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 TTL_DATA_DIR="${WORK_DIR}/ttl-data"
 TTL_RUN_DIR="${WORK_DIR}/ttl-run"
@@ -1464,7 +1467,7 @@ assert "223.5.5.5" in alias["ips"], f"expected 223.5.5.5 in alias response: {ali
 PY
 echo "RULES_TTL=7 and all force_ttl_rules.txt shorthand forms verified."
 
-step "15/17 Verifying WATCH_CUSTOM=yes live hot-reload (API on: provider, TTL rules, runtime-bad hosts/force_cn rejection, Unbound SIGHUP)"
+step "15/18 Verifying WATCH_CUSTOM=yes live hot-reload (API on: provider, TTL rules, runtime-bad hosts/force_cn rejection, Unbound SIGHUP)"
 ORIG_OXI_PID="$(find_pid_by_needle "start -c ${TTL_RUN_DIR}/oxidns.yaml" "oxidns (Step 15)")"
 ORIG_UB_PID="$(find_pid_by_needle "-d -p -c ${TTL_RUN_DIR}/unbound.conf" "unbound (Step 15)")"
 echo "Recorded child PIDs before hot-reload: oxidns=${ORIG_OXI_PID} unbound=${ORIG_UB_PID}"
@@ -1612,7 +1615,7 @@ echo "(d) unbound_custom.conf hot-reloaded via SIGHUP: ${hot_ub} (unbound pid un
 stop_clean_and_verify "${TTL_PID}" "${TTL_RUN_DIR}" "sodadns RULES_TTL + WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes (API on) live hot-reload and clean shutdown verified."
 
-step "16/17 Verifying WATCH_CUSTOM=yes under default API_ENABLE=no (touch noop, bad-edit rejection, clean restart)"
+step "16/18 Verifying WATCH_CUSTOM=yes under default API_ENABLE=no (touch noop, bad-edit rejection, clean restart)"
 read -r NOAPI_DNS_PORT NOAPI_UB_PORT < <(alloc_ports tcpudp tcpudp)
 NOAPI_DATA_DIR="${WORK_DIR}/noapi-data"
 NOAPI_RUN_DIR="${WORK_DIR}/noapi-run"
@@ -1711,7 +1714,7 @@ echo "(c) valid force_ttl_rules.txt restarted oxidns cleanly (${NOAPI_OXI_PID} -
 stop_clean_and_verify "${NOAPI_PID}" "${NOAPI_RUN_DIR}" "sodadns API_ENABLE=no WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes under default API_ENABLE=no verified."
 
-step "17/17 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
+step "17/18 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
 read -r LKG_DNS_PORT LKG_UB_PORT < <(alloc_ports tcpudp tcpudp)
 LKG_DATA_DIR="${WORK_DIR}/lkg-data"
 LKG_RUN_DIR="${WORK_DIR}/lkg-run"
@@ -1869,6 +1872,268 @@ assert res["rcode"] == 0 and "192.168.1.50" in res["ips"], f"expected LKG privat
 PY
 stop_clean_and_verify "${LKG2_PID}" "${LKG_RUN_DIR}" "sodadns Stage 17 reboot LKG" 1
 echo "(c) reboot with broken /data/custom/hosts.txt booted cleanly from persisted LKG snapshot and served DNS."
+
+step "18/18 Verifying PR-2 GEOIP_URL/GEOSITE_URL mirror update, corrupt rejection, provider reload, and cache flush"
+read -r RU_DNS_PORT RU_UB_PORT RU_API_PORT RU_HTTP_PORT < <(alloc_ports tcpudp tcpudp tcp tcp)
+RU_DATA_DIR="${WORK_DIR}/ru-data"
+RU_RUN_DIR="${WORK_DIR}/ru-run"
+RU_MIRROR_DIR="${WORK_DIR}/ru-mirror"
+mkdir -p "${RU_DATA_DIR}/custom" "${RU_RUN_DIR}" "${RU_MIRROR_DIR}"
+cp -a "${SEED_CUSTOM_DIR}/." "${RU_DATA_DIR}/custom/"
+cat >> "${RU_DATA_DIR}/custom/unbound_custom.conf" <<'EOF'
+  local-zone: "rule-update-e2e.example." static
+  local-data: "rule-update-e2e.example. 120 IN A 93.184.216.34"
+EOF
+
+cat > "${WORK_DIR}/rule_mirror_http.py" <<'PY'
+import functools
+import http.server
+import signal
+import sys
+
+PORT = int(sys.argv[1])
+ROOT_DIR = sys.argv[2]
+READY_FILE = sys.argv[3]
+running = True
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+def _stop(_sig, _frame):
+    global running
+    running = False
+
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+
+handler = functools.partial(QuietHandler, directory=ROOT_DIR)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), handler)
+srv.timeout = 0.2
+with open(READY_FILE, "w", encoding="utf-8") as fh:
+    fh.write("ready\n")
+
+while running:
+    srv.handle_request()
+srv.server_close()
+PY
+
+RU_HTTP_READY="${WORK_DIR}/ru-http.ready"
+python3 "${WORK_DIR}/rule_mirror_http.py" "${RU_HTTP_PORT}" "${RU_MIRROR_DIR}" "${RU_HTTP_READY}" >"${WORK_DIR}/ru-http.log" 2>&1 &
+RU_HTTP_PID="$!"
+track_pid "${RU_HTTP_PID}"
+wait_file "${RU_HTTP_PID}" "${RU_HTTP_READY}" "mock rule mirror HTTP server"
+
+DATA_DIR="${RU_DATA_DIR}" \
+RUN_DIR="${RU_RUN_DIR}" \
+DNSPORT="${RU_DNS_PORT}" \
+UNBOUND_PORT="${RU_UB_PORT}" \
+API_LISTEN="127.0.0.1:${RU_API_PORT}" \
+CNAUTO=yes \
+API_ENABLE=yes \
+UPDATE=weekly \
+GEOIP_URL="http://127.0.0.1:${RU_HTTP_PORT}/geoip.dat" \
+GEOSITE_URL="http://127.0.0.1:${RU_HTTP_PORT}/geosite.dat" \
+"${SODADNS_BIN}" run >"${WORK_DIR}/ru.log" 2>&1 &
+RU_PID="$!"
+track_pid "${RU_PID}"
+wait_readyz "${RU_PID}" "${RU_API_PORT}" "sodadns Stage 18 rule updater"
+
+RU_OXI_PID="$(find_pid_by_needle "start -c ${RU_RUN_DIR}/oxidns.yaml" "oxidns (Stage 18)")"
+RU_GEOIP_ORIG_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${RU_DATA_DIR}/rules/geoip.dat")"
+RU_GEOSITE_ORIG_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${RU_DATA_DIR}/rules/geosite.dat")"
+
+ov_before_ru="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "rule-update-e2e.example")"
+ru_pre="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${RU_DNS_PORT}" rule-update-e2e.example A)"
+ov_after_ru="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "rule-update-e2e.example")"
+echo "(a) pre-update rule-update-e2e.example A => ${ru_pre} (mock_ov_delta=$((ov_after_ru - ov_before_ru)))"
+python3 - "${ru_pre}" "${ov_before_ru}" "${ov_after_ru}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected overseas 198.51.100.42 before update: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) >= 1, "expected overseas upstream hit before update"
+PY
+
+cp "${RULES_SOURCE}/geoip.dat" "${RU_MIRROR_DIR}/geoip.dat"
+printf '%s  geoip.dat\n' "$(python3 -c 'print("0" * 64)')" > "${RU_MIRROR_DIR}/geoip.dat.sha256sum"
+printf 'not-a-valid-protobuf-geosite-payload\n' > "${RU_MIRROR_DIR}/geosite.dat"
+rm -f "${RU_MIRROR_DIR}/geosite.dat.sha256sum"
+
+kill -USR1 "${RU_PID}"
+ru_bad_logged=0
+for _ in $(seq 1 40); do
+  kill -0 "${RU_PID}" 2>/dev/null || die "sodadns (Stage 18) exited after corrupt mirror update"
+  if grep -qF "sha256 mismatch" "${WORK_DIR}/ru.log" && grep -qF "export-dat geosite.dat" "${WORK_DIR}/ru.log"; then
+    ru_bad_logged=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${ru_bad_logged}" -eq 1 ]] || die "expected [rules] sha256 mismatch and export-dat rejection logs in ru.log"
+verify_sha256 "${RU_DATA_DIR}/rules/geoip.dat" "${RU_GEOIP_ORIG_SHA}"
+verify_sha256 "${RU_DATA_DIR}/rules/geosite.dat" "${RU_GEOSITE_ORIG_SHA}"
+ru_still="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${RU_DNS_PORT}" rule-update-e2e.example A)"
+python3 - "${ru_still}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected cached overseas answer after rejected update: {res}"
+PY
+CUR_RU_OXI_PID="$(find_pid_by_needle "start -c ${RU_RUN_DIR}/oxidns.yaml" "oxidns after bad rule update")"
+[[ "${CUR_RU_OXI_PID}" == "${RU_OXI_PID}" ]] || die "oxidns PID changed on rejected rule update: ${RU_OXI_PID} -> ${CUR_RU_OXI_PID}"
+echo "(b) corrupt geosite.dat and mismatched geoip.dat.sha256sum rejected with existing rules intact (oxidns pid=${CUR_RU_OXI_PID})"
+
+python3 - "${RULES_SOURCE}/geoip.dat" "${RULES_SOURCE}/geosite.dat" "${RU_MIRROR_DIR}" <<'PY'
+import hashlib
+import os
+import sys
+
+geoip_src, geosite_src, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def encode_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def decode_varint(buf: bytes, pos: int):
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+
+
+def skip_field(buf: bytes, pos: int, wire_type: int) -> int:
+    if wire_type == 0:
+        _, pos = decode_varint(buf, pos)
+        return pos
+    if wire_type == 1:
+        return pos + 8
+    if wire_type == 2:
+        length, pos = decode_varint(buf, pos)
+        return pos + length
+    if wire_type == 5:
+        return pos + 4
+    raise ValueError(f"unsupported wire type {wire_type}")
+
+
+def read_country_code(entry: bytes) -> str:
+    pos = 0
+    end = len(entry)
+    while pos < end:
+        tag, pos = decode_varint(entry, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 2:
+            length, pos = decode_varint(entry, pos)
+            val = entry[pos : pos + length]
+            pos += length
+            if field_num == 1:
+                return val.decode("utf-8", errors="ignore")
+        else:
+            pos = skip_field(entry, pos, wire_type)
+    return ""
+
+
+def patch_cn_entry(src_path: str, dst_path: str, extra_field: bytes) -> str:
+    raw = open(src_path, "rb").read()
+    pos = 0
+    end = len(raw)
+    chunks = []
+    patched = False
+    while pos < end:
+        start = pos
+        tag, pos = decode_varint(raw, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 1 and wire_type == 2:
+            length, pos = decode_varint(raw, pos)
+            entry = raw[pos : pos + length]
+            pos += length
+            if read_country_code(entry).lower() == "cn":
+                new_entry = entry + extra_field
+                chunks.append(b"\x0a" + encode_varint(len(new_entry)) + new_entry)
+                patched = True
+            else:
+                chunks.append(raw[start:pos])
+        else:
+            pos = skip_field(raw, pos, wire_type)
+            chunks.append(raw[start:pos])
+    if not patched:
+        raise RuntimeError(f"CN entry not found in {src_path}")
+    data = b"".join(chunks)
+    tmp = dst_path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, dst_path)
+    digest = hashlib.sha256(data).hexdigest()
+    sum_path = dst_path + ".sha256sum"
+    sum_tmp = sum_path + ".tmp"
+    with open(sum_tmp, "w", encoding="utf-8") as fh:
+        fh.write(f"{digest}  {os.path.basename(dst_path)}\n")
+    os.replace(sum_tmp, sum_path)
+    return digest
+
+
+cidr_msg = b"\x0a\x04" + bytes([203, 0, 113, 250]) + b"\x10" + encode_varint(32)
+geoip_extra = b"\x12" + encode_varint(len(cidr_msg)) + cidr_msg
+patch_cn_entry(geoip_src, os.path.join(out_dir, "geoip.dat"), geoip_extra)
+
+dom = b"rule-update-e2e.example"
+domain_msg = b"\x08\x03\x12" + encode_varint(len(dom)) + dom
+geosite_extra = b"\x12" + encode_varint(len(domain_msg)) + domain_msg
+patch_cn_entry(geosite_src, os.path.join(out_dir, "geosite.dat"), geosite_extra)
+PY
+
+RU_GEOIP_NEW_SHA="$(awk '{print $1}' "${RU_MIRROR_DIR}/geoip.dat.sha256sum")"
+RU_GEOSITE_NEW_SHA="$(awk '{print $1}' "${RU_MIRROR_DIR}/geosite.dat.sha256sum")"
+
+kill -USR1 "${RU_PID}"
+ru_reloaded=0
+for _ in $(seq 1 60); do
+  kill -0 "${RU_PID}" 2>/dev/null || die "sodadns (Stage 18) exited during valid mirror update"
+  if grep -qF "[rules] reloaded providers (geoip_cn, geosite_cn, geosite_nocn) and flushed caches (cache_main)" "${WORK_DIR}/ru.log"; then
+    ru_reloaded=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${ru_reloaded}" -eq 1 ]] || die "expected [rules] provider reload + cache flush log within 15s"
+
+verify_sha256 "${RU_DATA_DIR}/rules/geoip.dat" "${RU_GEOIP_NEW_SHA}"
+verify_sha256 "${RU_DATA_DIR}/rules/geosite.dat" "${RU_GEOSITE_NEW_SHA}"
+CUR_RU_OXI_PID="$(find_pid_by_needle "start -c ${RU_RUN_DIR}/oxidns.yaml" "oxidns after valid rule update")"
+[[ "${CUR_RU_OXI_PID}" == "${RU_OXI_PID}" ]] || die "oxidns PID changed on API-enabled rule update: ${RU_OXI_PID} -> ${CUR_RU_OXI_PID}"
+
+ov_before_post="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+ru_post="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${RU_DNS_PORT}" rule-update-e2e.example A)"
+ov_after_post="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+echo "(c) post-update rule-update-e2e.example A => ${ru_post} (mock_ov_delta=$((ov_after_post - ov_before_post)), oxidns pid=${CUR_RU_OXI_PID})"
+python3 - "${ru_post}" "${ov_before_post}" "${ov_after_post}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "93.184.216.34" in res["ips"], f"expected CN Unbound answer 93.184.216.34 after geosite reload + cache flush: {res}"
+assert "198.51.100.42" not in res["ips"], f"stale cached overseas IP survived cache flush: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "post-update geosite:cn domain leaked to mock overseas"
+PY
+
+stop_clean_and_verify "${RU_PID}" "${RU_RUN_DIR}" "sodadns Stage 18 rule updater" 1
+stop_pid "${RU_HTTP_PID}"
+echo "PR-2 mirror download, corrupt rejection, verified promotion, provider reload, and active cache flush verified."
 
 E2E_FAILED=0
 printf '\nALL LIVE E2E CHECKS PASSED\n'

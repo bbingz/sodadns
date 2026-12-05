@@ -11,11 +11,6 @@ import (
 	"github.com/bbingz/sodadns/internal/config"
 )
 
-const (
-	v2rayGeoIPURL   = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-	v2rayGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
-)
-
 var localDomainExps = buildLocalDomainExps()
 
 func buildLocalDomainExps() []string {
@@ -452,41 +447,6 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 				fmt.Fprintf(&b, "          timeout: %s\n", yamlQuote(timeout))
 			}
 			b.WriteByte('\n')
-		}
-
-		if cronExpr, ok := cfg.Update.CronExpr(); ok {
-			b.WriteString("  - tag: download_rules\n")
-			b.WriteString("    type: download\n")
-			b.WriteString("    args:\n")
-			b.WriteString("      timeout: \"60s\"\n")
-			if cfg.SOCKS5 != "" {
-				b.WriteString("      outbound: overseas_proxy\n")
-			}
-			b.WriteString("      downloads:\n")
-			fmt.Fprintf(&b, "        - url: %s\n", yamlQuote(v2rayGeoIPURL))
-			fmt.Fprintf(&b, "          dir: %s\n", yamlQuote(cfg.Paths.RulesDir))
-			b.WriteString("          filename: \"geoip.dat\"\n")
-			fmt.Fprintf(&b, "        - url: %s\n", yamlQuote(v2rayGeoSiteURL))
-			fmt.Fprintf(&b, "          dir: %s\n", yamlQuote(cfg.Paths.RulesDir))
-			b.WriteString("          filename: \"geosite.dat\"\n\n")
-
-			b.WriteString("  - tag: reload_rules\n")
-			b.WriteString("    type: reload_provider\n")
-			b.WriteString("    args:\n")
-			b.WriteString("      - \"$geoip_cn\"\n")
-			b.WriteString("      - \"$geosite_cn\"\n")
-			b.WriteString("      - \"$geosite_nocn\"\n\n")
-
-			b.WriteString("  - tag: rules_cron\n")
-			b.WriteString("    type: cron\n")
-			b.WriteString("    args:\n")
-			fmt.Fprintf(&b, "      timezone: %s\n", yamlQuote(cfg.TZ))
-			b.WriteString("      jobs:\n")
-			b.WriteString("        - name: update_v2ray_rules\n")
-			fmt.Fprintf(&b, "          schedule: %s\n", yamlQuote(cronExpr))
-			b.WriteString("          executors:\n")
-			b.WriteString("            - \"$download_rules\"\n")
-			b.WriteString("            - \"$reload_rules\"\n\n")
 		}
 
 		thresholdMs := fallbackThresholdMs(cfg.QueryTimeout)

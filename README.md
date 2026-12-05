@@ -52,7 +52,7 @@ Client (UDP/TCP :53)
   -> OxiDNS v1.7.1 (client ACL, hosts, force_ttl_rules static/redirect/forward,
                     hot-path positive + negative cache, lazy refresh,
                     local-domain short-circuit, force/GeoSite routing,
-                    fallback, SOCKS5 DoH/DoT, cron + custom-file hot-reload, /api/metrics)
+                    fallback, SOCKS5 DoH/DoT, custom-file & rule hot-reload, /api/metrics)
        |-> Local / CN / unclassified primary
        |     -> Unbound 1.26.2 (tcp+pipeline://127.0.0.1:5301, multi-core root recursion, optional DNSSEC)
        |-> Custom forward branch (optional)
@@ -151,7 +151,7 @@ docker build -f docker/Dockerfile -t sodadns:local .
 | Path | Ownership | Behavior on restart or image upgrade |
 | --- | --- | --- |
 | `/data/custom/` | User | Seeded once if missing (`force_cn.txt`, `force_nocn.txt`, `force_forward.txt`, `force_ttl_rules.txt`, `hosts.txt`, `unbound_custom.conf`). Never modified or deleted by `sodadns`; watched automatically for safe hot-reload when `WATCH_CUSTOM=yes`. Validated snapshots are persisted under `/data/.sodadns-lkg/custom/` so a reboot with an invalid `/data/custom` edit falls back to the last-known-good snapshot with a loud warning instead of crash-looping. |
-| `/data/rules/` | Managed | Seeded from `/usr/share/sodadns/defaults` (`root.hints`, `geoip.dat`, `geosite.dat`, plus `root.key` when `DNSSEC=yes`), refreshed when the image ships newer rule files, updated in place by OxiDNS `cron`, and auto-healed individually if a `.dat` file is corrupted. |
+| `/data/rules/` | Managed | Seeded from `/usr/share/sodadns/defaults` (`root.hints`, `geoip.dat`, `geosite.dat`, plus `root.key` when `DNSSEC=yes`), refreshed when the image ships newer rule files, updated atomically by the Go supervisor after companion `.sha256sum` and `oxidns export-dat` verification (scheduled by `UPDATE` or triggered on demand via `SIGUSR1`), and auto-healed individually on boot if a `.dat` file is corrupted. |
 | `/data/cache/` | Managed | Stores `oxidns_cache.bin` only when `CACHE_PERSIST=yes`. |
 | `/run/sodadns/` | Ephemeral | Holds atomically written `unbound.conf` (`0644`), `oxidns.yaml` (`0600`), and staged copies of `/data/custom/*` under `/run/sodadns/custom/`, regenerated on each start. |
 
@@ -216,7 +216,7 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `TZ` | `Asia/Shanghai` | Timezone for logs and `cron` rule updates. |
+| `TZ` | `Asia/Shanghai` | Timezone for logs and scheduled rule updates (`04:15` local time). |
 | `DNSPORT` | `53` | Frontend UDP and TCP listen port. |
 | `LISTEN_ADDR` | empty (`:53`) | Optional IP literal to bind (e.g. `127.0.0.1` or a LAN IP). Automatically honored by `sodadns test` and `sodadns bench`. |
 | `UNBOUND_PORT` | `5301` | Internal loopback UDP/TCP port for Unbound (must differ from `DNSPORT`). |
@@ -235,7 +235,9 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 | `SOCKS5` | empty | Optional SOCKS5 proxy for overseas DoH/DoT and rule downloads. Accepts `host:port`, `user:pass@host:port`, `socks5://...`, or legacy `@host:port`. |
 | `OVERSEAS_UPSTREAMS` | `https://cloudflare-dns.com/dns-query@1.1.1.1`, `https://dns.google/dns-query@8.8.8.8`, `https://unfiltered.adguard-dns.com/dns-query@94.140.14.140` | Comma-separated `addr[@dial_ip]` list (`scheme://host[:port]@IP` pins `dial_addr` to `IP`; DNS upstreams do not support URL userinfo auth). When `SOCKS5` is set, UDP/QUIC (`udp://`, `quic://`, `doq://`, `h3://`) and schemeless upstreams are rejected so traffic uses explicit TCP-based schemes (`https://`, `doh://`, `tls://`, `tcp://`, `tcp+pipeline://`). |
 | `DNSSEC` | `no` | Enable Unbound DNSSEC validation (`validator iterator` + `auto-trust-anchor-file` seeded from baked `root.key` or bootstrapped via `unbound-anchor`). Fails closed on Unbound `SERVFAIL` across CN, non-A/AAAA, and unclassified paths instead of downgrading to non-validating fallbacks. |
-| `UPDATE` | `weekly` | Live GeoIP/GeoSite update schedule: `no`, `daily`, `weekly`, or `monthly`. |
+| `UPDATE` | `weekly` | Go-supervised verified GeoIP/GeoSite update schedule at `04:15` in `TZ`: `no`, `daily`, `weekly` (Wednesday), or `monthly` (1st of month). Downloads into a temp dir (through `SOCKS5` when set), checks companion `.sha256sum` when available (failing closed on mismatch), validates via `oxidns export-dat`, promotes atomically, reloads affected OxiDNS providers, and flushes active caches (or restarts OxiDNS cleanly when `API_ENABLE=no`). Send `SIGUSR1` to `sodadns` (`docker kill -s USR1 sodadns`) to trigger a verified update on demand even when `UPDATE=no`. |
+| `GEOIP_URL` | `https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat` | Custom `http://` or `https://` mirror URL for `geoip.dat` (companion `<url>.sha256sum` is verified when served; secret path/query/userinfo tokens are redacted in errors and logs). |
+| `GEOSITE_URL` | `https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat` | Custom `http://` or `https://` mirror URL for `geosite.dat` (companion `<url>.sha256sum` is verified when served; secret path/query/userinfo tokens are redacted in errors and logs). |
 
 ### Custom Forwarding & Rule Files
 
@@ -386,7 +388,7 @@ Run the full local CI gate (zero Docker required — `gofmt`, native + `linux/am
 ./scripts/ci-check.sh
 ```
 
-Run the 17-stage live end-to-end verification suite against real Unbound and OxiDNS binaries:
+Run the 18-stage live end-to-end verification suite against real Unbound and OxiDNS binaries:
 
 ```sh
 ./scripts/live-e2e.sh

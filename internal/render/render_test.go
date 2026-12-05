@@ -208,10 +208,6 @@ func TestRenderOxiDNSConfigMatrix(t *testing.T) {
 			"tag: forward_overseas",
 			"concurrent: 2",
 			"response_selection: balanced",
-			"tag: download_rules",
-			"tag: reload_rules",
-			"tag: rules_cron",
-			`schedule: "15 4 * * 3"`,
 			"tag: resolve_local",
 			"tag: resolve_overseas",
 			"tag: resolve_cn",
@@ -245,6 +241,9 @@ func TestRenderOxiDNSConfigMatrix(t *testing.T) {
 			"tag: metrics_main",
 			"tag: forward_cn_fallback",
 			"tag: fallback_cn",
+			"tag: download_rules",
+			"tag: reload_rules",
+			"tag: rules_cron",
 			"dump_file:",
 			"outbound: overseas_proxy",
 			"prefer_ipv4",
@@ -368,10 +367,14 @@ func TestRenderOxiDNSConfigMatrix(t *testing.T) {
 			"dump_interval: 600",
 			`timeout: "1500ms"`,
 			"outbound: overseas_proxy",
-			`schedule: "15 4 * * *"`,
 			`listen: "[::1]:5353"`,
 		)
-		mustNotContain(t, got, "name: paopaodns")
+		mustNotContain(t, got,
+			"name: paopaodns",
+			"tag: download_rules",
+			"tag: reload_rules",
+			"tag: rules_cron",
+		)
 
 		mainSection := got[strings.Index(got, "tag: main_sequence"):]
 		assertOrdered(t, mainSection,
@@ -407,6 +410,7 @@ func TestRenderOxiDNSConfigMatrix(t *testing.T) {
 			"exec: prefer_ipv4",
 			"tag: empty_nodata",
 			"tag: download_rules",
+			"tag: reload_rules",
 			"tag: rules_cron",
 		)
 	})
@@ -433,6 +437,7 @@ func TestRenderOxiDNSConfigMatrix(t *testing.T) {
 			"exec: prefer_ipv4\n",
 			"tag: empty_nodata",
 			"tag: download_rules",
+			"tag: reload_rules",
 			"tag: rules_cron",
 		)
 	})
@@ -1775,4 +1780,115 @@ func TestRound3PlainRenderGuardSweepAndPerFileLKG(t *testing.T) {
 	if _, err := os.Stat(activeTmp); err != nil {
 		t.Fatalf("RenderAndValidateReadOnly swept active watcher temp dir: %v", err)
 	}
+}
+
+func TestValidateAndPromoteDatRule(t *testing.T) {
+	res := config.SystemResources{CPUs: 2, MemoryMB: 1024, NofileSoft: 65536, NofileHard: 65536, GOOS: "darwin"}
+	ctx := context.Background()
+
+	t.Run("unknown_rule_rejected", func(t *testing.T) {
+		cfg := baseTestConfig(t, nil, res)
+		staged := filepath.Join(t.TempDir(), "unknown.dat")
+		mustWrite(t, staged, "payload")
+		promoted, err := ValidateAndPromoteDatRule(ctx, cfg, "unknown.dat", staged)
+		if err == nil || promoted {
+			t.Fatalf("ValidateAndPromoteDatRule(unknown) = (%v, %v), want (false, error)", promoted, err)
+		}
+	})
+
+	t.Run("unchanged_file_skips_validator_and_preserves_mtime", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "validator-called")
+		failIfCalled := filepath.Join(t.TempDir(), "fail-oxidns.sh")
+		script := fmt.Sprintf("#!/bin/sh\necho called > %q\nexit 1\n", marker)
+		if err := os.WriteFile(failIfCalled, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := baseTestConfig(t, map[string]string{"OXIDNS_BIN": failIfCalled}, res)
+		if err := os.MkdirAll(cfg.Paths.RulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origTime := time.Date(2025, 5, 1, 12, 0, 0, 0, time.UTC)
+		target := filepath.Join(cfg.Paths.RulesDir, "geoip.dat")
+		mustWriteWithTime(t, target, "identical-geoip-bytes", origTime)
+
+		staged := filepath.Join(t.TempDir(), "geoip.dat")
+		mustWrite(t, staged, "identical-geoip-bytes")
+
+		promoted, err := ValidateAndPromoteDatRule(ctx, cfg, "geoip.dat", staged)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if promoted {
+			t.Fatalf("promoted = true, want false for identical payload")
+		}
+		if _, statErr := os.Stat(marker); statErr == nil {
+			t.Fatalf("export-dat validator should not be invoked for unchanged file")
+		}
+		st, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.ModTime().Equal(origTime) {
+			t.Fatalf("target mtime changed from %v to %v", origTime, st.ModTime())
+		}
+	})
+
+	t.Run("failing_validator_rejects_and_preserves_existing_target", func(t *testing.T) {
+		badBin := filepath.Join(t.TempDir(), "bad-oxidns.sh")
+		if err := os.WriteFile(badBin, []byte("#!/bin/sh\necho 'invalid protobuf' >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := baseTestConfig(t, map[string]string{"OXIDNS_BIN": badBin}, res)
+		if err := os.MkdirAll(cfg.Paths.RulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(cfg.Paths.RulesDir, "geosite.dat")
+		mustWrite(t, target, "existing-good-geosite")
+
+		staged := filepath.Join(t.TempDir(), "geosite.dat")
+		mustWrite(t, staged, "corrupt-geosite-payload")
+
+		promoted, err := ValidateAndPromoteDatRule(ctx, cfg, "geosite.dat", staged)
+		if err == nil || promoted {
+			t.Fatalf("ValidateAndPromoteDatRule(corrupt) = (%v, %v), want (false, error)", promoted, err)
+		}
+		if got := mustRead(t, target); got != "existing-good-geosite" {
+			t.Fatalf("existing target modified on failed validation: got %q", got)
+		}
+	})
+
+	t.Run("passing_validator_promotes_atomically", func(t *testing.T) {
+		argsLog := filepath.Join(t.TempDir(), "args.txt")
+		okBin := filepath.Join(t.TempDir(), "ok-oxidns.sh")
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", argsLog)
+		if err := os.WriteFile(okBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := baseTestConfig(t, map[string]string{"OXIDNS_BIN": okBin}, res)
+		staged := filepath.Join(t.TempDir(), "geosite.dat")
+		mustWrite(t, staged, "new-verified-geosite-payload")
+
+		promoted, err := ValidateAndPromoteDatRule(ctx, cfg, "geosite.dat", staged)
+		if err != nil {
+			t.Fatalf("ValidateAndPromoteDatRule failed: %v", err)
+		}
+		if !promoted {
+			t.Fatalf("promoted = false, want true")
+		}
+		target := filepath.Join(cfg.Paths.RulesDir, "geosite.dat")
+		if got := mustRead(t, target); got != "new-verified-geosite-payload" {
+			t.Fatalf("promoted target = %q, want new-verified-geosite-payload", got)
+		}
+		args := mustRead(t, argsLog)
+		mustContain(t, args,
+			"export-dat",
+			"--file\n"+staged,
+			"--kind\ngeosite",
+			"--selector\ncn",
+			"--selector\ngeolocation-!cn",
+		)
+	})
 }

@@ -120,6 +120,12 @@ func TestLoadFromEnvDefaults(t *testing.T) {
 	if cfg.Update != config.UpdateWeekly {
 		t.Errorf("Update = %q, want %q", cfg.Update, config.UpdateWeekly)
 	}
+	if cfg.GeoIPURL != config.DefaultGeoIPURL {
+		t.Errorf("GeoIPURL = %q, want %q", cfg.GeoIPURL, config.DefaultGeoIPURL)
+	}
+	if cfg.GeoSiteURL != config.DefaultGeoSiteURL {
+		t.Errorf("GeoSiteURL = %q, want %q", cfg.GeoSiteURL, config.DefaultGeoSiteURL)
+	}
 	if cfg.CacheSize != 0 || cfg.LazyCacheTTL != 86400 || cfg.MinTTL != 30 || cfg.NegCacheTTL != 300 {
 		t.Errorf("unexpected cache TTL defaults: CacheSize=%d Lazy=%d Min=%d Neg=%d",
 			cfg.CacheSize, cfg.LazyCacheTTL, cfg.MinTTL, cfg.NegCacheTTL)
@@ -1733,4 +1739,258 @@ func TestRedactionAndHardeningRegressions(t *testing.T) {
 			t.Fatalf("DetectConfigWarnings missing dial-IP pin guidance: %q", joinedWarns)
 		}
 	})
+}
+
+func TestRuleDownloadURLValidationAndRedaction(t *testing.T) {
+	t.Run("defaults_and_empty_fallback", func(t *testing.T) {
+		cfg, err := config.LoadFromEnv(envMap(map[string]string{
+			"GEOIP_URL":   "   ",
+			"GEOSITE_URL": "",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("unexpected error on empty rule URLs: %v", err)
+		}
+		if cfg.GeoIPURL != config.DefaultGeoIPURL {
+			t.Errorf("GeoIPURL = %q, want %q", cfg.GeoIPURL, config.DefaultGeoIPURL)
+		}
+		if cfg.GeoSiteURL != config.DefaultGeoSiteURL {
+			t.Errorf("GeoSiteURL = %q, want %q", cfg.GeoSiteURL, config.DefaultGeoSiteURL)
+		}
+	})
+
+	t.Run("valid_http_and_https_mirrors", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			geoip   string
+			geosite string
+		}{
+			{
+				name:    "https_mirror_with_path_and_query",
+				geoip:   "https://mirror.example.com/v2ray/geoip.dat?v=1",
+				geosite: "https://cdn.example.org:8443/rules/geosite.dat",
+			},
+			{
+				name:    "http_loopback_and_ipv6_literal",
+				geoip:   "http://127.0.0.1:8080/geoip.dat",
+				geosite: "http://[::1]:9090/geosite.dat",
+			},
+			{
+				name:    "uppercase_scheme_and_localhost",
+				geoip:   "HTTPS://localhost/geoip.dat",
+				geosite: "HTTP://mirror_1.lan:8000/geosite.dat",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, err := config.LoadFromEnv(envMap(map[string]string{
+					"GEOIP_URL":   tc.geoip,
+					"GEOSITE_URL": tc.geosite,
+				}), defaultLinuxRes)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if cfg.GeoIPURL != tc.geoip {
+					t.Errorf("GeoIPURL = %q, want %q", cfg.GeoIPURL, tc.geoip)
+				}
+				if cfg.GeoSiteURL != tc.geosite {
+					t.Errorf("GeoSiteURL = %q, want %q", cfg.GeoSiteURL, tc.geosite)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid_urls_rejected_and_secrets_redacted", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			field   string
+			raw     string
+			secrets []string
+		}{
+			{
+				name:    "file_scheme",
+				field:   "GEOIP_URL",
+				raw:     "file:///etc/passwd",
+				secrets: []string{"/etc/passwd"},
+			},
+			{
+				name:    "ftp_scheme_with_userinfo_and_token",
+				field:   "GEOIP_URL",
+				raw:     "ftp://alice:SUPERSECRET@mirror.example/tok123/geoip.dat?key=QSECRET",
+				secrets: []string{"alice", "SUPERSECRET", "tok123", "QSECRET"},
+			},
+			{
+				name:    "socks5_scheme",
+				field:   "GEOSITE_URL",
+				raw:     "socks5://user:PASS99@127.0.0.1:1080/geosite.dat",
+				secrets: []string{"user", "PASS99"},
+			},
+			{
+				name:    "missing_host",
+				field:   "GEOIP_URL",
+				raw:     "https:///secret-path/geoip.dat",
+				secrets: []string{"secret-path"},
+			},
+			{
+				name:    "empty_port_colon",
+				field:   "GEOSITE_URL",
+				raw:     "https://mirror.example:/secret-token/geosite.dat",
+				secrets: []string{"secret-token"},
+			},
+			{
+				name:    "port_out_of_range",
+				field:   "GEOIP_URL",
+				raw:     "https://mirror.example:70000/secret-token/geoip.dat",
+				secrets: []string{"secret-token"},
+			},
+			{
+				name:    "internal_whitespace",
+				field:   "GEOSITE_URL",
+				raw:     "https://mirror.example/secret-token/geosite.dat extra",
+				secrets: []string{"secret-token", "extra"},
+			},
+			{
+				name:    "control_character",
+				field:   "GEOIP_URL",
+				raw:     "https://bob:PW123@mirror.example/secret\x00path/geoip.dat",
+				secrets: []string{"bob", "PW123", "secret"},
+			},
+			{
+				name:    "invalid_hostname_numeric_only",
+				field:   "GEOIP_URL",
+				raw:     "https://12345/secret-token/geoip.dat",
+				secrets: []string{"secret-token"},
+			},
+			{
+				name:    "zoned_ipv6_host",
+				field:   "GEOSITE_URL",
+				raw:     "http://[fe80::1%25eth0]:8080/secret-token/geosite.dat",
+				secrets: []string{"secret-token"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := config.LoadFromEnv(envMap(map[string]string{
+					tc.field: tc.raw,
+				}), defaultLinuxRes)
+				assertValidationField(t, err, tc.field)
+				msg := err.Error()
+				for _, secret := range tc.secrets {
+					if strings.Contains(msg, secret) {
+						t.Errorf("%s error leaked %q: %s", tc.field, secret, msg)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestUpdateScheduleNextRun(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	t.Run("update_no_returns_false", func(t *testing.T) {
+		now := time.Date(2026, 6, 3, 4, 0, 0, 0, shanghai)
+		got, ok := config.UpdateNo.NextRun(now)
+		if ok || !got.IsZero() {
+			t.Fatalf("UpdateNo.NextRun() = (%v, %v), want (zero, false)", got, ok)
+		}
+	})
+
+	cases := []struct {
+		name  string
+		sched config.UpdateSchedule
+		now   time.Time
+		want  time.Time
+	}{
+		{
+			name:  "daily_before_0415",
+			sched: config.UpdateDaily,
+			now:   time.Date(2026, 6, 3, 4, 14, 59, 0, shanghai),
+			want:  time.Date(2026, 6, 3, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "daily_exact_0415_advances_to_next_day",
+			sched: config.UpdateDaily,
+			now:   time.Date(2026, 6, 3, 4, 15, 0, 0, shanghai),
+			want:  time.Date(2026, 6, 4, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "daily_after_0415_year_rollover",
+			sched: config.UpdateDaily,
+			now:   time.Date(2026, 12, 31, 23, 30, 0, 0, shanghai),
+			want:  time.Date(2027, 1, 1, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "weekly_tuesday_hits_next_day_wednesday",
+			sched: config.UpdateWeekly,
+			now:   time.Date(2026, 6, 2, 23, 59, 0, 0, shanghai),
+			want:  time.Date(2026, 6, 3, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "weekly_wednesday_before_0415",
+			sched: config.UpdateWeekly,
+			now:   time.Date(2026, 6, 3, 4, 14, 59, 0, shanghai),
+			want:  time.Date(2026, 6, 3, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "weekly_wednesday_exact_0415_advances_7_days",
+			sched: config.UpdateWeekly,
+			now:   time.Date(2026, 6, 3, 4, 15, 0, 0, shanghai),
+			want:  time.Date(2026, 6, 10, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "weekly_thursday_advances_6_days",
+			sched: config.UpdateWeekly,
+			now:   time.Date(2026, 6, 4, 0, 0, 0, 0, shanghai),
+			want:  time.Date(2026, 6, 10, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "weekly_year_rollover",
+			sched: config.UpdateWeekly,
+			now:   time.Date(2026, 12, 30, 4, 15, 0, 0, shanghai),
+			want:  time.Date(2027, 1, 6, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "monthly_first_before_0415",
+			sched: config.UpdateMonthly,
+			now:   time.Date(2026, 6, 1, 4, 14, 59, 0, shanghai),
+			want:  time.Date(2026, 6, 1, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "monthly_first_exact_0415_advances_month",
+			sched: config.UpdateMonthly,
+			now:   time.Date(2026, 6, 1, 4, 15, 0, 0, shanghai),
+			want:  time.Date(2026, 7, 1, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "monthly_mid_month_advances_month",
+			sched: config.UpdateMonthly,
+			now:   time.Date(2026, 6, 15, 10, 0, 0, 0, shanghai),
+			want:  time.Date(2026, 7, 1, 4, 15, 0, 0, shanghai),
+		},
+		{
+			name:  "monthly_december_year_rollover",
+			sched: config.UpdateMonthly,
+			now:   time.Date(2026, 12, 1, 4, 15, 0, 0, shanghai),
+			want:  time.Date(2027, 1, 1, 4, 15, 0, 0, shanghai),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := tc.sched.NextRun(tc.now)
+			if !ok {
+				t.Fatalf("%s.NextRun(%v) returned ok=false", tc.sched, tc.now)
+			}
+			if !got.Equal(tc.want) || got.Location() != tc.want.Location() {
+				t.Errorf("%s.NextRun(%v) = %v (%s), want %v (%s)",
+					tc.sched, tc.now, got, got.Location(), tc.want, tc.want.Location())
+			}
+			if !got.After(tc.now) {
+				t.Errorf("NextRun %v must be strictly after %v", got, tc.now)
+			}
+		})
+	}
 }

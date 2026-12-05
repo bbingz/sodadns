@@ -120,7 +120,7 @@ docker build -f docker/Dockerfile -t sodadns:local .
 | 目录 | 归属 | 重启或升级镜像时的行为 |
 | --- | --- | --- |
 | `/data/custom/` | 用户 | 仅首次缺失时从模板初始化，永不修改或删除。`WATCH_CUSTOM=yes` 时自动监测变更、先校验再热生效，并在 `/data/.sodadns-lkg/custom/` 保留可用快照用于故障重启兜底。 |
-| `/data/rules/` | 托管 | 存放 `root.hints`、`geoip.dat`、`geosite.dat`（`DNSSEC=yes` 时含 `root.key`）；镜像内带更新版本时自动刷新，并支持 OxiDNS `cron` 定时更新与单文件损坏自愈。 |
+| `/data/rules/` | 托管 | 存放 `root.hints`、`geoip.dat`、`geosite.dat`（`DNSSEC=yes` 时含 `root.key`）；镜像内带更新版本时自动刷新，并由 Go 控制器按 `UPDATE` 周期或 `SIGUSR1` 按需校验（`.sha256sum` + `oxidns export-dat`）后原子更新、重载并刷新缓存，启动时支持单文件损坏自愈。 |
 | `/data/cache/` | 托管 | 仅在 `CACHE_PERSIST=yes` 时保存 `oxidns_cache.bin`。 |
 | `/run/sodadns/` | 临时 | 每次启动重新生成 `unbound.conf`、`oxidns.yaml` 及 `/run/sodadns/custom/*` 暂存副本。 |
 
@@ -186,7 +186,8 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 | `OVERSEAS_UPSTREAMS` | Cloudflare / Google / AdGuard 固定 IP DoH | 境外上游列表（`addr[@dial_ip]`，`@IP` 用于固定拨号 IP；配置 `SOCKS5` 时须显式指定 TCP/TLS/DoH 协议头）。 |
 | `CUSTOM_FORWARD` / `AUTO_FORWARD` / `CUSTOM_FORWARD_TTL` | 空 / `no` / `0` | 第三转发分支（旁路由 / FakeIP / 企业 DNS），使用独立非惰性、不持久化缓存。 |
 | `RULES_TTL` / `USE_HOSTS` / `WATCH_CUSTOM` | `0` / `no` / `yes` | `force_ttl_rules.txt` 固定 TTL、启用 `hosts.txt`、自动校验并热重载 `/data/custom/*`。 |
-| `DNSSEC` / `UPDATE` | `no` / `weekly` | Unbound DNSSEC 校验开关；GeoIP/GeoSite 自动更新周期（`no`/`daily`/`weekly`/`monthly`）。 |
+| `DNSSEC` / `UPDATE` | `no` / `weekly` | Unbound DNSSEC 校验开关；Go 控制器托管的 GeoIP/GeoSite 校验更新周期（`no`/`daily`/`weekly`/`monthly`，按 `TZ` 04:15 执行，校验 `.sha256sum` 与 `oxidns export-dat` 后原子替换、热重载并清缓存；发送 `SIGUSR1` 可随时按需触发，即使 `UPDATE=no`）。 |
+| `GEOIP_URL` / `GEOSITE_URL` | Loyalsoldier `v2ray-rules-dat` 官方地址 | 可选 `http://` 或 `https://` 规则镜像源地址（经 `SOCKS5` 代理下载，存在同源 `.sha256sum` 时强制比对，报错与日志自动脱敏路径/查询/凭据令牌）。 |
 | `CACHE_SIZE` / `LAZY_CACHE_TTL` / `CACHE_PERSIST` | `0`（自动）/ `86400` / `no` | OxiDNS 缓存条目数、惰性刷新窗口（前置 AdGuardHome 建议调低至 `300`）、缓存持久化。 |
 | `MIN_TTL` / `MAX_TTL` / `NEG_CACHE_TTL` | `30` / `3600` / `300` | 标准路径正缓存 TTL 下限/上限（高并发预设为 `600`）与负缓存上限。 |
 | `QUERY_TIMEOUT` / `SERVE_EXPIRED_TTL` / `SERVE_EXPIRED_REPLY_TTL` | `3s` / `259200` / `30` | 上游超时与 Unbound 3 天过期缓存参数。 |
@@ -223,7 +224,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 - `sodadns run [--skip-validate]`：完整启动、校验/自愈、LKG 持久化与双进程托管。
 - `sodadns test [--quick]`：执行自检（容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
 - `sodadns bench --workload warm|nxdomain|nodata|mixed`：内置多并发 UDP 压测工具。
-- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（17 阶段真实二进制端到端测试）。
+- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（18 阶段真实二进制端到端测试）。
 
 ### 实测性能（Linux ARM64 容器，32 并发 UDP，217 万请求 0 错误）
 

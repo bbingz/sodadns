@@ -2,6 +2,23 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-05 (Go-supervised verified rule updater, configurable mirrors, and SIGUSR1 trigger, Closes #2)
+
+- **Configurable Rule Mirror URLs & Schedule (`internal/config/config.go`, `internal/config/config_test.go`)**:
+  - Exported `DefaultGeoIPURL` and `DefaultGeoSiteURL`, added `GEOIP_URL` and `GEOSITE_URL` (`http`/`https` validation with host/port/control-char checks and secret URL redaction via `RedactUpstreamValue`), and added `UpdateSchedule.NextRun(now)` computing the next `04:15` local run strictly after `now` for `daily`, `weekly` (Wednesday), and `monthly` (1st of month).
+- **Verified `.dat` Promotion & Removal of Unverified OxiDNS Cron (`internal/render/oxidns.go`, `internal/render/files.go`, `internal/render/render_test.go`)**:
+  - Removed OxiDNS `download_rules`, `reload_rules`, and `rules_cron` plugins from rendered `oxidns.yaml` so OxiDNS never overwrites `/data/rules/*.dat` without verification.
+  - Exported `ValidateAndPromoteDatRule` (SHA-256 no-op short-circuit, `oxidns export-dat` verification on staged path, atomic `0644` promotion into `RulesDir`).
+- **Go-Supervised Rule Updater & Shared OxiDNS API Client (`internal/supervisor/rules_updater.go`, `internal/supervisor/oxidns_api.go`, `internal/supervisor/watch.go`, `internal/supervisor/supervisor.go`, `internal/supervisor/rules_updater_test.go`)**:
+  - Extracted shared OxiDNS HTTP API helpers (`newOxiDNSAPIClient`, `oxiDNSAPIBaseURL`, `doOxiDNSAPIRequest`, `reloadOxiDNSProvider`, `flushActiveOxiDNSCaches`, `sendControlReq`) and serialized live OxiDNS API/restart operations across `customWatcher` and `ruleUpdater` via a shared `apiMu`.
+  - Added `ruleUpdater` with pure-stdlib RFC 1928/1929 SOCKS5 `DialContext` (`SOCKS5` no-auth and username/password), 64 MiB `.dat` / 64 KiB `.sha256sum` size caps, best-effort companion `.sha256sum` check (fail-closed on mismatch), mandatory `oxidns export-dat` verification, per-target error isolation with redacted `[rules]` logs, post-update provider reload (`geoip_cn`, `geosite_cn`, `geosite_nocn`) + active cache flush (`ActiveCacheTags`) or clean restart (`rollback: false`) when `API_ENABLE=no`, and `SIGUSR1` (+ test `RuleUpdateTrigger`) on-demand execution even when `UPDATE=no` or `WATCH_CUSTOM=no`.
+- **E2E & Documentation (`scripts/live-e2e.sh`, `README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Added Stage 18 (`18/18`) to `scripts/live-e2e.sh` verifying local mirror downloads, corrupt `geosite.dat` + mismatched `geoip.dat.sha256sum` rejection, `SIGUSR1` verified promotion, zero-downtime provider reload, and active cache flush.
+  - Updated `README.md` and `README.zh-CN.md` to document `GEOIP_URL`, `GEOSITE_URL`, Go-supervised `UPDATE`, `SIGUSR1` on-demand updates, and the 18-stage E2E suite.
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); Markdown link/anchor verification PASS.
+  - `CHECKS_NOT_RUN`: Local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; verified by GitHub Actions CI `live-e2e` on PR).
+
 ## 2026-12-05 (Local reverse-zone completeness and pure-blocking local-zone extraction, Closes #1)
 
 - **Special-Use Reverse Zones (`internal/render/oxidns.go`)**:

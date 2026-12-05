@@ -957,19 +957,19 @@ func TestAPIBaseURL(t *testing.T) {
 		{in: "not-a-hostport", wantErr: true},
 	}
 	for _, tc := range cases {
-		got, err := apiBaseURL(tc.in)
+		got, err := oxiDNSAPIBaseURL(tc.in)
 		if tc.wantErr {
 			if err == nil {
-				t.Errorf("apiBaseURL(%q) = %q, want error", tc.in, got)
+				t.Errorf("oxiDNSAPIBaseURL(%q) = %q, want error", tc.in, got)
 			}
 			continue
 		}
 		if err != nil {
-			t.Errorf("apiBaseURL(%q) unexpected error: %v", tc.in, err)
+			t.Errorf("oxiDNSAPIBaseURL(%q) unexpected error: %v", tc.in, err)
 			continue
 		}
 		if got != tc.want {
-			t.Errorf("apiBaseURL(%q) = %q, want %q", tc.in, got, tc.want)
+			t.Errorf("oxiDNSAPIBaseURL(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
