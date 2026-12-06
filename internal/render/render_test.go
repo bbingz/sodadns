@@ -147,6 +147,49 @@ func TestRenderUnboundConfigMatrix(t *testing.T) {
 		mustNotContain(t, got, "serve-expired-reply-ttl: 0")
 	})
 
+	t.Run("serve_expired_client_timeout_auto_zero_and_explicit", func(t *testing.T) {
+		cfgDefault := baseTestConfig(t, nil, darwinRes)
+		cfgAuto := baseTestConfig(t, map[string]string{
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "auto",
+		}, darwinRes)
+		cfgAuto.Paths = cfgDefault.Paths
+		gotDefault := RenderUnboundConfig(cfgDefault)
+		gotAuto := RenderUnboundConfig(cfgAuto)
+		if gotDefault != gotAuto {
+			t.Fatalf("auto SERVE_EXPIRED_CLIENT_TIMEOUT differed from unset:\ndefault:\n%s\nauto:\n%s", gotDefault, gotAuto)
+		}
+		mustContain(t, gotDefault, "serve-expired-client-timeout: 1200")
+
+		cfgZero := baseTestConfig(t, map[string]string{
+			"SERVE_EXPIRED_TTL":            "86400",
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "0",
+		}, darwinRes)
+		gotZero := RenderUnboundConfig(cfgZero)
+		mustContain(t, gotZero,
+			"serve-expired: yes",
+			"serve-expired-ttl: 86400",
+			"serve-expired-client-timeout: 0",
+		)
+
+		cfgCustom := baseTestConfig(t, map[string]string{
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "450",
+		}, darwinRes)
+		mustContain(t, RenderUnboundConfig(cfgCustom), "serve-expired-client-timeout: 450")
+
+		cfgDisabled := baseTestConfig(t, map[string]string{
+			"SERVE_EXPIRED_TTL":            "0",
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "0",
+		}, darwinRes)
+		gotDisabled := RenderUnboundConfig(cfgDisabled)
+		mustContain(t, gotDisabled, "serve-expired: no")
+		mustNotContain(t, gotDisabled, "serve-expired-client-timeout:")
+
+		neg := -5
+		cfgNeg := baseTestConfig(t, nil, darwinRes)
+		cfgNeg.ServeExpiredClientTimeout = &neg
+		mustContain(t, RenderUnboundConfig(cfgNeg), "serve-expired-client-timeout: 1200")
+	})
+
 	t.Run("unbound_ipv6_is_decoupled_from_client_ipv6_modes", func(t *testing.T) {
 		for _, mode := range []string{"no", "yes", "cn_only", "cn_prefer_v4", "prefer_v4"} {
 			cfg := baseTestConfig(t, map[string]string{"IPV6": mode}, darwinRes)
@@ -2497,5 +2540,441 @@ fi
 	}
 	if got := mustRead(t, filepath.Join(runDir, "oxidns.yaml")); got != "live-untouched: true\n" {
 		t.Fatalf("live RunDir/oxidns.yaml was overwritten: %q", got)
+	}
+}
+
+type treeEntrySnap struct {
+	isDir bool
+	mode  os.FileMode
+	size  int64
+	mod   int64
+	body  string
+}
+
+func snapshotTree(t *testing.T, root string) map[string]treeEntrySnap {
+	t.Helper()
+	out := make(map[string]treeEntrySnap)
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		snap := treeEntrySnap{
+			isDir: info.IsDir(),
+			mode:  info.Mode(),
+			size:  info.Size(),
+			mod:   info.ModTime().UnixNano(),
+		}
+		if info.Mode().IsRegular() {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			snap.body = string(raw)
+		}
+		out[rel] = snap
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshotTree(%q): %v", root, err)
+	}
+	return out
+}
+
+func writeReadOnlyProbeValidators(t *testing.T, dir, checkLog string) (string, string) {
+	t.Helper()
+	fakeUnboundCheck := filepath.Join(dir, "fake-ub-check-ro.sh")
+	mustWrite(t, fakeUnboundCheck, fmt.Sprintf(`#!/bin/sh
+set -eu
+conf="$1"
+dir_line="$(grep -E '^[[:space:]]*directory:' "$conf" | sed -E 's/.*directory:[[:space:]]*"([^"]+)".*/\1/')"
+test -d "$dir_line"
+hints_line="$(grep -E '^[[:space:]]*root-hints:' "$conf" | sed -E 's/.*root-hints:[[:space:]]*"([^"]+)".*/\1/')"
+test -s "$hints_line"
+printf 'hints=%%s\n' "$(cat "$hints_line")" >> %q
+anchor_line="$(grep -E '^[[:space:]]*auto-trust-anchor-file:' "$conf" | sed -E 's/.*auto-trust-anchor-file:[[:space:]]*"([^"]+)".*/\1/' || true)"
+if [ -n "$anchor_line" ]; then
+  grep -q "DNSKEY" "$anchor_line"
+  printf 'anchor=ok\n' >> %q
+fi
+exit 0
+`, checkLog, checkLog))
+	if err := os.Chmod(fakeUnboundCheck, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeOxi := filepath.Join(dir, "fake-oxi-ro.sh")
+	mustWrite(t, fakeOxi, fmt.Sprintf(`#!/bin/sh
+set -eu
+cmd="$1"
+shift
+case "$cmd" in
+  export-dat)
+    file=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--file" ]; then
+        file="$2"
+        shift 2
+        continue
+      fi
+      shift
+    done
+    test -s "$file"
+    if grep -q "CORRUPT" "$file" 2>/dev/null; then
+      echo "corrupt dat: $file" >&2
+      exit 1
+    fi
+    printf 'export-dat=%%s\n' "$(cat "$file")" >> %q
+    exit 0
+    ;;
+  check)
+    cfg=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-c" ]; then
+        cfg="$2"
+        shift 2
+        continue
+      fi
+      shift
+    done
+    dump_line="$(grep -E '^[[:space:]]*dump_file:' "$cfg" | sed -E 's/.*dump_file:[[:space:]]*"([^"]+)".*/\1/' || true)"
+    if [ -n "$dump_line" ]; then
+      test -d "$(dirname "$dump_line")"
+      printf 'dump_dir=ok\n' >> %q
+    fi
+    exit 0
+    ;;
+  start)
+    cfg=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-c" ]; then
+        cfg="$2"
+        shift 2
+        continue
+      fi
+      shift
+    done
+    addr="$(grep -E 'listen:' "$cfg" | head -n 1 | sed -E 's/.*listen:[[:space:]]*"?([^"]+)"?.*/\1/')"
+    python3 -c '
+import http.server, sys
+host, port = sys.argv[1].rsplit(":", 1)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *a): pass
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+' "$addr"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+`, checkLog, checkLog))
+	if err := os.Chmod(fakeOxi, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return fakeUnboundCheck, fakeOxi
+}
+
+func TestRenderAndValidateReadOnlyZeroWritesOnWritableVolumeAndMissingRunDir(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	rulesDir := filepath.Join(dataDir, "rules")
+	customDir := filepath.Join(dataDir, "custom")
+	cacheDir := filepath.Join(dataDir, "cache")
+	runDir := filepath.Join(tmp, "missing-run")
+	defaultsDir := filepath.Join(tmp, "defaults")
+	for _, dir := range []string{rulesDir, defaultsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	past := time.Now().Add(-2 * time.Hour)
+	future := time.Now().Add(-5 * time.Minute)
+	mustWrite(t, filepath.Join(rulesDir, "root.hints"), "OLD_ROOT_HINTS\n")
+	mustWrite(t, filepath.Join(rulesDir, "geoip.dat"), "OLD_GEOIP")
+	mustWrite(t, filepath.Join(rulesDir, "geosite.dat"), "OLD_GEOSITE")
+	for _, name := range []string{"root.hints", "geoip.dat", "geosite.dat"} {
+		if err := os.Chtimes(filepath.Join(rulesDir, name), past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(t, filepath.Join(defaultsDir, "root.hints"), "NEW_ROOT_HINTS\n")
+	mustWrite(t, filepath.Join(defaultsDir, "geoip.dat"), "NEW_GEOIP")
+	mustWrite(t, filepath.Join(defaultsDir, "geosite.dat"), "NEW_GEOSITE")
+	mustWrite(t, filepath.Join(defaultsDir, "root.key"), testDNSSECRootKey)
+	for _, name := range []string{"root.hints", "geoip.dat", "geosite.dat", "root.key"} {
+		if err := os.Chtimes(filepath.Join(defaultsDir, name), future, future); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkLog := filepath.Join(tmp, "check.log")
+	fakeUB, fakeOxi := writeReadOnlyProbeValidators(t, tmp, checkLog)
+
+	before := snapshotTree(t, dataDir)
+	cfg := config.Config{
+		ListenAddr:        "127.0.0.1",
+		ListenAddrs:       []string{"127.0.0.1"},
+		DNSPort:           5353,
+		UnboundPort:       5301,
+		CNAuto:            true,
+		DNSSEC:            true,
+		CachePersist:      true,
+		OverseasUpstreams: []config.UpstreamEndpoint{{Addr: "https://1.1.1.1/dns-query"}},
+		AllowClients:      []string{"127.0.0.0/8"},
+		Paths: config.Paths{
+			DataDir:         dataDir,
+			CustomDir:       customDir,
+			RulesDir:        rulesDir,
+			CacheDir:        cacheDir,
+			RunDir:          runDir,
+			DefaultsDir:     defaultsDir,
+			UnboundCheckBin: fakeUB,
+			OxiDNSBin:       fakeOxi,
+		},
+	}
+
+	if _, err := RenderAndValidateReadOnly(context.Background(), cfg); err != nil {
+		t.Fatalf("RenderAndValidateReadOnly failed: %v", err)
+	}
+
+	after := snapshotTree(t, dataDir)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("RenderAndValidateReadOnly mutated writable DataDir:\nbefore=%+v\nafter=%+v", before, after)
+	}
+	if _, err := os.Stat(runDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RenderAndValidateReadOnly must not create missing RunDir, stat err=%v", err)
+	}
+	logText := mustRead(t, checkLog)
+	for _, want := range []string{"hints=NEW_ROOT_HINTS", "anchor=ok", "export-dat=NEW_GEOIP", "export-dat=NEW_GEOSITE", "dump_dir=ok"} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("expected validator log to contain %q, got:\n%s", want, logText)
+		}
+	}
+}
+
+func TestRenderAndValidateReadOnlyOnReadOnlyDataDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod a-w does not restrict root")
+	}
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	rulesDir := filepath.Join(dataDir, "rules")
+	customDir := filepath.Join(dataDir, "custom")
+	defaultsDir := filepath.Join(tmp, "defaults")
+	runDir := filepath.Join(tmp, "run")
+	for _, dir := range []string{rulesDir, customDir, defaultsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	past := time.Now().Add(-2 * time.Hour)
+	future := time.Now().Add(-5 * time.Minute)
+	mustWrite(t, filepath.Join(rulesDir, "root.hints"), "OLD_ROOT_HINTS\n")
+	mustWrite(t, filepath.Join(rulesDir, "geoip.dat"), "OLD_GEOIP")
+	mustWrite(t, filepath.Join(rulesDir, "geosite.dat"), "OLD_GEOSITE")
+	for _, name := range []string{"root.hints", "geoip.dat", "geosite.dat"} {
+		if err := os.Chtimes(filepath.Join(rulesDir, name), past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(t, filepath.Join(defaultsDir, "root.hints"), "NEW_ROOT_HINTS\n")
+	mustWrite(t, filepath.Join(defaultsDir, "geoip.dat"), "NEW_GEOIP")
+	mustWrite(t, filepath.Join(defaultsDir, "geosite.dat"), "NEW_GEOSITE")
+	mustWrite(t, filepath.Join(defaultsDir, "root.key"), testDNSSECRootKey)
+	for _, name := range []string{"root.hints", "geoip.dat", "geosite.dat", "root.key"} {
+		if err := os.Chtimes(filepath.Join(defaultsDir, name), future, future); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Cleanup(func() {
+		_ = os.Chmod(dataDir, 0o755)
+		_ = os.Chmod(rulesDir, 0o755)
+		_ = os.Chmod(customDir, 0o755)
+	})
+	for _, dir := range []string{rulesDir, customDir, dataDir} {
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkLog := filepath.Join(tmp, "check-ro.log")
+	fakeUB, fakeOxi := writeReadOnlyProbeValidators(t, tmp, checkLog)
+
+	cfg := config.Config{
+		ListenAddr:        "127.0.0.1",
+		ListenAddrs:       []string{"127.0.0.1"},
+		DNSPort:           5353,
+		UnboundPort:       5301,
+		CNAuto:            true,
+		DNSSEC:            true,
+		CachePersist:      true,
+		OverseasUpstreams: []config.UpstreamEndpoint{{Addr: "https://1.1.1.1/dns-query"}},
+		AllowClients:      []string{"127.0.0.0/8"},
+		Paths: config.Paths{
+			DataDir:         dataDir,
+			CustomDir:       customDir,
+			RulesDir:        rulesDir,
+			CacheDir:        filepath.Join(dataDir, "cache"),
+			RunDir:          runDir,
+			DefaultsDir:     defaultsDir,
+			UnboundCheckBin: fakeUB,
+			OxiDNSBin:       fakeOxi,
+		},
+	}
+
+	if _, err := RenderAndValidateReadOnly(context.Background(), cfg); err != nil {
+		t.Fatalf("RenderAndValidateReadOnly failed on read-only DataDir: %v", err)
+	}
+}
+
+func TestRenderAndValidateReadOnlyRejectsNewerCorruptLiveDatAndBootstrapsRootKeyInTemp(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	rulesDir := filepath.Join(dataDir, "rules")
+	defaultsDir := filepath.Join(tmp, "defaults")
+	runDir := filepath.Join(tmp, "run")
+	for _, dir := range []string{rulesDir, defaultsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	past := time.Now().Add(-2 * time.Hour)
+	future := time.Now().Add(time.Minute)
+	mustWrite(t, filepath.Join(defaultsDir, "root.hints"), "DEF_HINTS\n")
+	mustWrite(t, filepath.Join(defaultsDir, "geoip.dat"), "GOOD_GEOIP")
+	mustWrite(t, filepath.Join(defaultsDir, "geosite.dat"), "GOOD_GEOSITE")
+	for _, name := range []string{"root.hints", "geoip.dat", "geosite.dat"} {
+		if err := os.Chtimes(filepath.Join(defaultsDir, name), past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	corruptPath := filepath.Join(rulesDir, "geoip.dat")
+	mustWrite(t, corruptPath, "CORRUPT_GEOIP")
+	if err := os.Chtimes(corruptPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeAnchor := filepath.Join(tmp, "fake-anchor.sh")
+	mustWrite(t, fakeAnchor, fmt.Sprintf(`#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-a" ]; then
+    out="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '%%s' %q > "$out"
+exit 0
+`, testDNSSECRootKey))
+	if err := os.Chmod(fakeAnchor, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	checkLog := filepath.Join(tmp, "check-corrupt.log")
+	fakeUB, fakeOxi := writeReadOnlyProbeValidators(t, tmp, checkLog)
+
+	cfg := config.Config{
+		ListenAddr:        "127.0.0.1",
+		ListenAddrs:       []string{"127.0.0.1"},
+		DNSPort:           5353,
+		UnboundPort:       5301,
+		CNAuto:            true,
+		DNSSEC:            true,
+		OverseasUpstreams: []config.UpstreamEndpoint{{Addr: "https://1.1.1.1/dns-query"}},
+		AllowClients:      []string{"127.0.0.0/8"},
+		Paths: config.Paths{
+			DataDir:          dataDir,
+			CustomDir:        filepath.Join(dataDir, "custom"),
+			RulesDir:         rulesDir,
+			CacheDir:         filepath.Join(dataDir, "cache"),
+			RunDir:           runDir,
+			DefaultsDir:      defaultsDir,
+			UnboundCheckBin:  fakeUB,
+			UnboundAnchorBin: fakeAnchor,
+			OxiDNSBin:        fakeOxi,
+		},
+	}
+
+	if _, err := RenderAndValidateReadOnly(context.Background(), cfg); err == nil {
+		t.Fatalf("expected RenderAndValidateReadOnly to reject newer corrupt live geoip.dat")
+	}
+	if got := mustRead(t, corruptPath); got != "CORRUPT_GEOIP" {
+		t.Fatalf("corrupt live geoip.dat was mutated: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(rulesDir, "root.key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RenderAndValidateReadOnly must not write root.key into DataDir/rules, stat err=%v", err)
+	}
+	if !strings.Contains(mustRead(t, checkLog), "anchor=ok") {
+		t.Fatalf("expected unbound-anchor temp bootstrap to succeed before export-dat")
+	}
+}
+
+func TestRenderAndValidateReadOnlyRejectsNonDirRunDirAndCacheDir(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	rulesDir := filepath.Join(dataDir, "rules")
+	defaultsDir := filepath.Join(tmp, "defaults")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(defaultsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(rulesDir, "root.hints"), "HINTS\n")
+
+	checkLog := filepath.Join(tmp, "check-nondir.log")
+	fakeUB, fakeOxi := writeReadOnlyProbeValidators(t, tmp, checkLog)
+
+	runFile := filepath.Join(tmp, "run-is-file")
+	mustWrite(t, runFile, "not a dir")
+	cacheFile := filepath.Join(tmp, "cache-is-file")
+	mustWrite(t, cacheFile, "not a dir")
+
+	base := config.Config{
+		ListenAddr:   "127.0.0.1",
+		ListenAddrs:  []string{"127.0.0.1"},
+		DNSPort:      5353,
+		UnboundPort:  5301,
+		CNAuto:       false,
+		CachePersist: true,
+		AllowClients: []string{"127.0.0.0/8"},
+		Paths: config.Paths{
+			DataDir:         dataDir,
+			CustomDir:       filepath.Join(dataDir, "custom"),
+			RulesDir:        rulesDir,
+			CacheDir:        filepath.Join(dataDir, "cache"),
+			RunDir:          filepath.Join(tmp, "missing-run"),
+			DefaultsDir:     defaultsDir,
+			UnboundCheckBin: fakeUB,
+			OxiDNSBin:       fakeOxi,
+		},
+	}
+
+	badRun := base
+	badRun.Paths.RunDir = runFile
+	if _, err := RenderAndValidateReadOnly(context.Background(), badRun); err == nil || !strings.Contains(err.Error(), "found file") {
+		t.Fatalf("expected non-dir RunDir error, got %v", err)
+	}
+
+	badCache := base
+	badCache.Paths.CacheDir = cacheFile
+	if _, err := RenderAndValidateReadOnly(context.Background(), badCache); err == nil || !strings.Contains(err.Error(), "found file") {
+		t.Fatalf("expected non-dir CacheDir error, got %v", err)
 	}
 }

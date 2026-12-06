@@ -2,6 +2,26 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-06 (v0.2.2 operational hardening: strictly read-only render --validate, SERVE_EXPIRED_CLIENT_TIMEOUT, cgroup v2 swap prevention, and boot-time status.json custom_files)
+
+- **Strictly Read-Only `sodadns render --validate` (`internal/render/files.go`, `internal/render/render_test.go`, `cmd/sodadns/main.go`, `cmd/sodadns/main_test.go`, `AGENTS.md`)**:
+  - Removed `prepareDataAndRules` and `promoteStagedRun` from `RenderAndValidateReadOnly` so `sodadns render --validate` never creates directories, seeds templates, refreshes `/data/rules/*`, bootstraps `/data/rules/root.key`, or writes `RUN_DIR`.
+  - Extracted shared `effectiveRuleSource` and `resolveRootKeySource`/`bootstrapRootKeyTo` helpers so `render --validate` validates the exact rule source `sodadns run` will use (preferring newer/non-empty defaults over older/empty live rules, preserving rejection of newer corrupt live `.dat` files, and bootstrapping missing `root.key` into the OS temp dir only) while rejecting non-directory or inaccessible `RunDir`/`CacheDir` paths and isolating `CachePersist` dump paths into `tmpDir/cache`.
+  - Labeled `sodadns render --validate` stdout paths as `(planned, not written)` and added regression tests for writable-volume zero-mutation snapshots, `chmod a-w` read-only `/data` preflight, corrupt live `.dat` rejection, temp `root.key` bootstrap, and non-directory `RunDir`/`CacheDir` errors.
+- **Native `SERVE_EXPIRED_CLIENT_TIMEOUT` & Campus Preset Tuning (`internal/config/config.go`, `internal/config/config_test.go`, `internal/render/unbound.go`, `internal/render/oxidns.go`, `internal/render/render_test.go`, `deploy/docker-compose.campus.yaml`)**:
+  - Exported `FallbackThresholdMs` and `MaxServeExpiredClientTimeout` (`60000` ms) and added `Config.ServeExpiredClientTimeout *int` (`auto`/unset keeps the existing `max(200, fallbackThreshold - 300)` formula byte-identical; explicit `0..60000` ms overrides Unbound `serve-expired-client-timeout` when `SERVE_EXPIRED_TTL > 0`).
+  - Extended `DetectConfigWarnings` to warn when `SERVE_EXPIRED_CLIENT_TIMEOUT` is set while `SERVE_EXPIRED_TTL=0`, when it is `>=` OxiDNS fallback threshold under `CNAUTO=yes`, or when it is `>= QUERY_TIMEOUT`.
+  - Updated `deploy/docker-compose.campus.yaml` with `SERVE_EXPIRED_TTL: "86400"` and `SERVE_EXPIRED_CLIENT_TIMEOUT: "0"` (matching NLnet Labs' primal serve-expired recipe with `prefetch: yes` so expired entries serve immediately and refresh asynchronously without holding 3-day stale entries unconditionally; existing campus preset users upgrading should note the 3d -> 1d stale cap change) and `memswap_limit: 8g` equal to `mem_limit: 8g` (disabling swap on Linux cgroup v2 where `mem_swappiness` is ignored).
+- **Boot-Time `status.json` `custom_files` (`internal/supervisor/status.go`, `internal/supervisor/watch.go`, `internal/supervisor/supervisor.go`, `internal/supervisor/status_test.go`)**:
+  - Added `InitAndWriteWithFiles` and `customWatcher.initialFileStates` so `${RUN_DIR}/status.json` populates active `custom_files` at `t=0` (all `ok` on clean boot with zero steady-state idle disk writes; mismatched disk files immediately flagged `rejected` on `lkg_fallback` boot even under `WATCH_CUSTOM=no`, recovering to `ok` on revert/`SIGHUP`).
+- **CI, Live E2E, & Documentation (`scripts/live-e2e.sh`, `.github/workflows/ci.yml`, `README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Updated `scripts/live-e2e.sh` Stages 1, 2, 8, 12, and 20 to verify zero-write and `chmod a-w` read-only `render --validate`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`, explicit `render` materialization where needed, and `t=0` `custom_files` assertions (normal and LKG boot); hardened `cleanup()` with `chmod -R u+w` before `rm -rf`.
+  - Extended `.github/workflows/ci.yml` Docker smoke tests with `--read-only --tmpfs /tmp --mount type=tmpfs,destination=/data,readonly` and a populated `-v "${ro_data}:/data:ro"` pre-upgrade validation check (overriding `VOLUME ["/data"]`).
+  - Updated `README.md` and `README.zh-CN.md` with `SERVE_EXPIRED_CLIENT_TIMEOUT`, campus preset defaults, cgroup v2 `memswap_limit` tradeoff, HA rolling-upgrade `SIGTERM` drain guidance, boot-time `custom_files`, and strictly read-only `render --validate`.
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML syntax, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on all `85/85` embedded `<<'PY'` blocks in `scripts/live-e2e.sh`; Markdown links/anchors and GitHub templates schema check PASS.
+  - `CHECKS_NOT_RUN`: Full local real-binary `./scripts/live-e2e.sh` and Docker `--read-only` smoke checks (no local `oxidns` binary and Docker is prohibited on this workstation; verified by GitHub Actions CI on PR).
+
 ## 2026-12-06 (v0.2.1 HA hardening: rule rollback, jittered retries, fail-closed checksums, lock seam, and early signal safety, Closes #11)
 
 - **Deterministic Update Jitter, Strict Checksum Toggle, & DNSSEC/CNFALL Warning (`internal/config/config.go`, `internal/config/config_test.go`)**:

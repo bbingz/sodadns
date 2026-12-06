@@ -193,10 +193,26 @@ func newCustomWatcher(
 			if !w.appliedOK[t.name] {
 				w.applied[t.name] = snap
 				w.appliedOK[t.name] = true
+			} else if s.paths.BootMode == BootModeLKGFallback && snap != w.applied[t.name] {
+				w.fileState[t.name] = FileStateRejected
+				w.fileErrors[t.name] = "boot validation failed; serving last-known-good"
 			}
 		}
 	}
 	return w
+}
+
+func (w *customWatcher) initialFileStates(now time.Time) map[string]FileReloadStatus {
+	if w == nil || len(w.targets) == 0 {
+		return nil
+	}
+	ts := formatStatusTime(now)
+	for _, t := range w.targets {
+		if w.fileUpdatedAt[t.name] == "" {
+			w.fileUpdatedAt[t.name] = ts
+		}
+	}
+	return w.snapshotFileStates()
 }
 
 func activeWatchTargets(cfg config.Config) []watchTarget {

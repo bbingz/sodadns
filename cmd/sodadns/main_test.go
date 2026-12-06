@@ -385,6 +385,9 @@ func TestRenderSubcommand(t *testing.T) {
 		if !strings.Contains(outBuf.String(), "validated: ok") {
 			t.Fatalf("expected validated: ok in stdout, got %q", outBuf.String())
 		}
+		if !strings.Contains(outBuf.String(), "(planned, not written)") {
+			t.Fatalf("expected (planned, not written) in render --validate stdout, got %q", outBuf.String())
+		}
 	})
 
 	t.Run("validate_fails", func(t *testing.T) {

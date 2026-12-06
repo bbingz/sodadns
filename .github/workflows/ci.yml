@@ -121,6 +121,30 @@ jobs:
           set -euo pipefail
           docker run --rm sodadns:ci render --validate
           docker run --rm -e DNSSEC=yes sodadns:ci render --validate
+          docker run --rm --read-only --tmpfs /tmp \
+            --mount type=tmpfs,destination=/data,readonly \
+            sodadns:ci render --validate
+          docker run --rm --read-only --tmpfs /tmp \
+            --mount type=tmpfs,destination=/data,readonly \
+            -e DNSSEC=yes \
+            -e CACHE_PERSIST=yes \
+            -e SERVE_EXPIRED_TTL=86400 \
+            -e SERVE_EXPIRED_CLIENT_TIMEOUT=0 \
+            sodadns:ci render --validate
+          ro_data="$(mktemp -d)"
+          trap 'rm -rf "${ro_data}"' EXIT
+          mkdir -p "${ro_data}/rules" "${ro_data}/custom"
+          printf '. 3600000 NS A.ROOT-SERVERS.NET.\n' > "${ro_data}/rules/root.hints"
+          touch -d '2020-01-01 00:00:00 UTC' "${ro_data}/rules/root.hints"
+          chmod 0755 "${ro_data}" "${ro_data}/rules" "${ro_data}/custom"
+          chmod 0644 "${ro_data}/rules/root.hints"
+          docker run --rm --read-only --tmpfs /tmp \
+            -v "${ro_data}:/data:ro" \
+            -e DNSSEC=yes \
+            -e CACHE_PERSIST=yes \
+            -e SERVE_EXPIRED_TTL=86400 \
+            -e SERVE_EXPIRED_CLIENT_TIMEOUT=0 \
+            sodadns:ci render --validate
           docker run --rm --entrypoint /bin/sh sodadns:ci -c '
             set -eu
             for f in LICENSE THIRD_PARTY_NOTICES.md oxidns-LICENSE unbound-LICENSE go-LICENSE; do

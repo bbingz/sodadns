@@ -252,6 +252,7 @@ cleanup() {
       [[ -n "${spid}" ]] && kill -KILL "${spid}" 2>/dev/null || true
     done <<< "${stray}"
   fi
+  chmod -R u+w "${WORK_DIR}" 2>/dev/null || true
   rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
@@ -1246,7 +1247,7 @@ cp -a "${SEED_CUSTOM_DIR}/." "${DATA_DIR}/custom/"
 unset SOCKS5 API_USER API_PASS API_WEBUI CACHE_PERSIST DNSSEC CACHE_SIZE \
       NEG_CACHE_TTL MIN_TTL MAX_TTL LAZY_CACHE_TTL QUERY_TIMEOUT LOG_LEVEL \
       UNBOUND_THREADS UNBOUND_OUTGOING_RANGE UNBOUND_NUM_QUERIES \
-      CN_FALLBACK_UPSTREAMS SERVE_EXPIRED_TTL SERVE_EXPIRED_REPLY_TTL \
+      CN_FALLBACK_UPSTREAMS SERVE_EXPIRED_TTL SERVE_EXPIRED_REPLY_TTL SERVE_EXPIRED_CLIENT_TIMEOUT \
       ALLOW_CLIENTS UNBOUND_IPV6 CUSTOM_FORWARD CUSTOM_FORWARD_TTL SERVER_IP \
       AUTO_FORWARD EXPIRED_FLUSH USE_MARK_DATA CN_TRACKER RULES_TTL SHUFFLE \
       WATCH_CUSTOM GEOIP_URL GEOSITE_URL UPDATE_JITTER RULES_REQUIRE_CHECKSUM
@@ -1265,8 +1266,20 @@ export DNSPORT="${DNS_PORT}"
 export UNBOUND_PORT="${UB_PORT}"
 export OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}"
 
-step "1/24 Verifying sodadns render --validate, custom file preservation, and legacy warning"
+step "1/24 Verifying read-only sodadns render --validate, custom file preservation, and legacy warning"
 "${SODADNS_BIN}" render --validate
+[[ ! -e "${DATA_DIR}/rules" ]] || die "render --validate created ${DATA_DIR}/rules"
+[[ ! -e "${RUN_DIR}/oxidns.yaml" ]] || die "render --validate wrote ${RUN_DIR}/oxidns.yaml"
+SERVE_EXPIRED_TTL=86400 SERVE_EXPIRED_CLIENT_TIMEOUT=0 CACHE_PERSIST=yes "${SODADNS_BIN}" render --validate
+[[ ! -e "${DATA_DIR}/rules" && ! -e "${DATA_DIR}/cache" && ! -e "${RUN_DIR}/oxidns.yaml" ]] \
+  || die "render --validate mutated DATA_DIR or RUN_DIR under SERVE_EXPIRED_CLIENT_TIMEOUT=0 / CACHE_PERSIST=yes"
+if [[ "$(id -u)" -ne 0 ]]; then
+  chmod a-w "${DATA_DIR}/custom" "${DATA_DIR}" "${RUN_DIR}"
+  ro_rc=0
+  SERVE_EXPIRED_TTL=86400 SERVE_EXPIRED_CLIENT_TIMEOUT=0 CACHE_PERSIST=yes "${SODADNS_BIN}" render --validate >/dev/null || ro_rc=$?
+  chmod u+w "${DATA_DIR}" "${DATA_DIR}/custom" "${RUN_DIR}"
+  [[ "${ro_rc}" -eq 0 ]] || die "render --validate failed on read-only DATA_DIR/RUN_DIR (rc=${ro_rc})"
+fi
 for f in hosts.txt force_nocn.txt force_cn.txt unbound_custom.conf; do
   cmp -s "${SEED_CUSTOM_DIR}/${f}" "${DATA_DIR}/custom/${f}" \
     || die "custom/${f} was modified by render"
@@ -1276,9 +1289,10 @@ grep -qF "sodadns: warning:" <<< "${legacy_err}" \
   || die "expected sodadns: warning: on legacy SERVER_IP, got: ${legacy_err}"
 grep -qF "SERVER_IP" <<< "${legacy_err}" \
   || die "expected SERVER_IP in legacy warning, got: ${legacy_err}"
-echo "Render validation, custom file preservation, and legacy env warning passed."
+echo "Read-only render validation, SERVE_EXPIRED_CLIENT_TIMEOUT=0 check, custom file preservation, and legacy env warning passed."
 
 step "2/24 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
+mkdir -p "${DATA_DIR}/rules"
 printf 'corrupt-geoip-dat-payload-for-e2e\n' > "${DATA_DIR}/rules/geoip.dat"
 python3 - "${DATA_DIR}/rules/geoip.dat" <<'PY'
 import os, sys, time
@@ -1528,6 +1542,17 @@ CN_FALLBACK_UPSTREAMS="udp://127.0.0.1:${MOCK_CN_PORT}" \
 QUERY_TIMEOUT="1s" \
 "${SODADNS_BIN}" render --validate
 
+DATA_DIR="${FB_DATA_DIR}" \
+RUN_DIR="${FB_RUN_DIR}" \
+DNSPORT="${FB_DNS_PORT}" \
+UNBOUND_PORT="${BLACKHOLE_PORT}" \
+API_LISTEN="127.0.0.1:${FB_API_PORT}" \
+CNAUTO=yes \
+CNFALL=yes \
+CN_FALLBACK_UPSTREAMS="udp://127.0.0.1:${MOCK_CN_PORT}" \
+QUERY_TIMEOUT="1s" \
+"${SODADNS_BIN}" render
+
 "${OXIDNS_BIN}" start -c "${FB_RUN_DIR}/oxidns.yaml" -d "${FB_RUN_DIR}" >"${WORK_DIR}/fb-oxidns.log" 2>&1 &
 FB_PID="$!"
 track_pid "${FB_PID}"
@@ -1664,8 +1689,7 @@ OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}" \
 WATCH_CUSTOM=no \
 "${SODADNS_BIN}" render --validate
 
-[[ -s "${DS_DATA_DIR}/rules/root.key" ]] || die "DNSSEC=yes did not materialize non-empty root.key"
-grep -qF "DNSKEY" "${DS_DATA_DIR}/rules/root.key" || die "root.key does not contain DNSKEY"
+[[ ! -e "${DS_DATA_DIR}/rules/root.key" ]] || die "DNSSEC=yes render --validate must not write root.key into DATA_DIR"
 
 DATA_DIR="${DS_DATA_DIR}" \
 RUN_DIR="${DS_RUN_DIR}" \
@@ -1682,6 +1706,9 @@ WATCH_CUSTOM=no \
 DS_PID="$!"
 track_pid "${DS_PID}"
 wait_readyz "${DS_PID}" "${DS_API_PORT}" "sodadns DNSSEC=yes"
+
+[[ -s "${DS_DATA_DIR}/rules/root.key" ]] || die "DNSSEC=yes run did not materialize non-empty root.key"
+grep -qF "DNSKEY" "${DS_DATA_DIR}/rules/root.key" || die "root.key does not contain DNSKEY"
 
 DS_QUICK_OUT="$(DNSPORT="${DS_DNS_PORT}" UNBOUND_PORT="${DS_UB_PORT}" DNSSEC=yes \
   "${SODADNS_BIN}" test --quick --cn-domain cn-local-test.example)"
@@ -2828,6 +2855,9 @@ assert st["lkg_active"] is False, f"expected lkg_active=false: {st}"
 assert st["watch_custom"] is False, f"expected watch_custom=false: {st}"
 assert st["controller_pid"] == expected_pid, f"expected controller_pid={expected_pid}: {st}"
 assert st.get("unbound_pid", 0) > 0 and st.get("oxidns_pid", 0) > 0, f"expected live child PIDs: {st}"
+cf = st.get("custom_files", {})
+for req_file in ("hosts.txt", "unbound_custom.conf", "force_ttl_rules.txt", "force_cn.txt", "force_nocn.txt"):
+    assert cf.get(req_file, {}).get("state") == "ok", f"expected t=0 custom_files[{req_file}]=ok: {st}"
 PY
 st_ok_txt="$("${SODADNS_BIN}" status --run-dir "${ST_RUN_DIR}")"
 grep -qF "state: healthy (healthy=true)" <<< "${st_ok_txt}" \
@@ -2962,6 +2992,9 @@ assert st["healthy"] is False and st["state"] == "degraded", f"expected degraded
 assert st["boot_mode"] == "lkg_fallback", f"expected boot_mode=lkg_fallback: {st}"
 assert st["lkg_active"] is True, f"expected lkg_active=true: {st}"
 assert "lkg_fallback" in st.get("degraded_reasons", []), f"expected lkg_fallback reason: {st}"
+assert "custom_file_rejected:hosts.txt" in st.get("degraded_reasons", []), f"expected t=0 rejected hosts.txt reason under LKG: {st}"
+assert st.get("custom_files", {}).get("hosts.txt", {}).get("state") == "rejected", f"expected t=0 hosts.txt rejected under LKG: {st}"
+assert st.get("custom_files", {}).get("unbound_custom.conf", {}).get("state") == "ok", f"expected t=0 matching custom file ok under LKG: {st}"
 assert st.get("lkg_reason"), f"expected non-empty lkg_reason: {st}"
 assert len(st.get("lkg_files", [])) > 0, f"expected non-empty lkg_files: {st}"
 PY

@@ -216,49 +216,50 @@ type UpstreamEndpoint struct {
 }
 
 type Config struct {
-	TZ                     string
-	DNSPort                int
-	ListenAddr             string
-	ListenAddrs            []string
-	AllowClients           []string
-	UnboundPort            int
-	UnboundIPv6            bool
-	CNAuto                 bool
-	CNFall                 bool
-	CNFallbackUpstreams    []string
-	IPv6                   IPv6Mode
-	BlockHTTPS             bool
-	SOCKS5                 string
-	OverseasUpstreams      []UpstreamEndpoint
-	CustomForwardUpstreams []UpstreamEndpoint
-	CustomForwardTTL       int
-	AutoForward            bool
-	RulesTTL               int
-	WatchCustom            bool
-	UseHosts               bool
-	DNSSEC                 bool
-	Update                 UpdateSchedule
-	UpdateJitter           time.Duration
-	RulesRequireChecksum   bool
-	GeoIPURL               string
-	GeoSiteURL             string
-	CacheSize              int
-	LazyCacheTTL           int
-	MinTTL                 int
-	MaxTTL                 int
-	NegCacheTTL            int
-	CachePersist           bool
-	QueryTimeout           time.Duration
-	ServeExpiredTTL        int
-	ServeExpiredReplyTTL   int
-	APIEnable              bool
-	APIListen              string
-	APIWebUI               bool
-	APIUser                string
-	APIPass                string
-	LogLevel               LogLevel
-	Paths                  Paths
-	Sizing                 Sizing
+	TZ                        string
+	DNSPort                   int
+	ListenAddr                string
+	ListenAddrs               []string
+	AllowClients              []string
+	UnboundPort               int
+	UnboundIPv6               bool
+	CNAuto                    bool
+	CNFall                    bool
+	CNFallbackUpstreams       []string
+	IPv6                      IPv6Mode
+	BlockHTTPS                bool
+	SOCKS5                    string
+	OverseasUpstreams         []UpstreamEndpoint
+	CustomForwardUpstreams    []UpstreamEndpoint
+	CustomForwardTTL          int
+	AutoForward               bool
+	RulesTTL                  int
+	WatchCustom               bool
+	UseHosts                  bool
+	DNSSEC                    bool
+	Update                    UpdateSchedule
+	UpdateJitter              time.Duration
+	RulesRequireChecksum      bool
+	GeoIPURL                  string
+	GeoSiteURL                string
+	CacheSize                 int
+	LazyCacheTTL              int
+	MinTTL                    int
+	MaxTTL                    int
+	NegCacheTTL               int
+	CachePersist              bool
+	QueryTimeout              time.Duration
+	ServeExpiredTTL           int
+	ServeExpiredReplyTTL      int
+	ServeExpiredClientTimeout *int
+	APIEnable                 bool
+	APIListen                 string
+	APIWebUI                  bool
+	APIUser                   string
+	APIPass                   string
+	LogLevel                  LogLevel
+	Paths                     Paths
+	Sizing                    Sizing
 }
 
 func (c Config) EffectiveListenIPs() []string {
@@ -542,6 +543,19 @@ func LoadFromEnv(lookup func(string) (string, bool), res SystemResources) (Confi
 			Message: "must be >= 1 when SERVE_EXPIRED_TTL > 0",
 		}
 	}
+	if raw, ok := env.get("SERVE_EXPIRED_CLIENT_TIMEOUT"); ok {
+		if !strings.EqualFold(raw, "auto") {
+			v, parseErr := strconv.Atoi(raw)
+			if parseErr != nil || v < 0 || v > MaxServeExpiredClientTimeout {
+				return Config{}, &ValidationError{
+					Field:   "SERVE_EXPIRED_CLIENT_TIMEOUT",
+					Value:   raw,
+					Message: fmt.Sprintf("must be \"auto\" or an integer in 0..%d (milliseconds)", MaxServeExpiredClientTimeout),
+				}
+			}
+			cfg.ServeExpiredClientTimeout = &v
+		}
+	}
 
 	if cfg.APIEnable, err = env.boolOr("API_ENABLE", cfg.APIEnable); err != nil {
 		return Config{}, err
@@ -761,7 +775,24 @@ func (e envReader) portOr(key string, def int) (int, error) {
 	return p, nil
 }
 
-const maxRuleTTL = 604800
+const (
+	maxRuleTTL                   = 604800
+	MaxServeExpiredClientTimeout = 60000
+)
+
+func FallbackThresholdMs(d time.Duration) int {
+	if d <= 0 {
+		d = 3 * time.Second
+	}
+	ms := int(d.Milliseconds() / 2)
+	if ms < 500 {
+		return 500
+	}
+	if ms > 2000 {
+		return 2000
+	}
+	return ms
+}
 
 func (e envReader) nonNegIntOr(key string, def int) (int, error) {
 	raw, ok := e.get(key)
@@ -1670,6 +1701,46 @@ func DetectConfigWarnings(cfg Config) []string {
 		warnings = append(warnings,
 			"DNSSEC=yes validates the Unbound path only; with CNFALL=yes, slow cold validations may race CN_FALLBACK_UPSTREAMS (set CNFALL=no when strict DNSSEC is required)",
 		)
+	}
+	if cfg.ServeExpiredClientTimeout != nil {
+		ms := *cfg.ServeExpiredClientTimeout
+		if cfg.ServeExpiredTTL == 0 {
+			warnings = append(warnings, fmt.Sprintf(
+				"SERVE_EXPIRED_CLIENT_TIMEOUT=%dms has no effect when SERVE_EXPIRED_TTL=0",
+				ms,
+			))
+		} else {
+			qt := cfg.QueryTimeout
+			if qt <= 0 {
+				qt = 3 * time.Second
+			}
+			qtMs := int(qt.Milliseconds())
+			if cfg.CNAuto {
+				threshold := FallbackThresholdMs(qt)
+				if ms >= min(threshold, qtMs) {
+					if ms >= qtMs && qtMs < threshold {
+						warnings = append(warnings, fmt.Sprintf(
+							"SERVE_EXPIRED_CLIENT_TIMEOUT=%dms is >= QUERY_TIMEOUT (%s); forward_unbound may time out before Unbound serves an expired reply",
+							ms,
+							qt,
+						))
+					} else {
+						warnings = append(warnings, fmt.Sprintf(
+							"SERVE_EXPIRED_CLIENT_TIMEOUT=%dms is >= OxiDNS fallback threshold (%dms from QUERY_TIMEOUT=%s); expired replies may lose the race to fallback upstreams",
+							ms,
+							threshold,
+							qt,
+						))
+					}
+				}
+			} else if ms >= qtMs {
+				warnings = append(warnings, fmt.Sprintf(
+					"SERVE_EXPIRED_CLIENT_TIMEOUT=%dms is >= QUERY_TIMEOUT (%s); forward_unbound may time out before Unbound serves an expired reply",
+					ms,
+					qt,
+				))
+			}
+		}
 	}
 	return warnings
 }

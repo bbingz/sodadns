@@ -107,7 +107,7 @@ docker exec sodadns sodadns test
 
 ### Option 2: Docker Compose (high-concurrency campus / enterprise / AdGuardHome upstream)
 
-Use [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) for deployments behind AdGuardHome or serving thousands of concurrent clients. It configures `nofile=65536`, `mem_limit: 8g`, `stop_grace_period: 20s`, `CNFALL=no`, `MIN_TTL=30`, `MAX_TTL=600`, `NEG_CACHE_TTL=300`, `LAZY_CACHE_TTL=300`, optional `LISTEN_ADDR`, loopback Prometheus metrics at `http://127.0.0.1:9199/api/metrics` (with optional `API_USER`/`API_PASS`), and optional `SOCKS5` upstream proxying:
+Use [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) for deployments behind AdGuardHome or serving thousands of concurrent clients. It configures `nofile=65536`, `mem_limit: 8g`, `memswap_limit: 8g`, `stop_grace_period: 20s`, `CNFALL=no`, `MIN_TTL=30`, `MAX_TTL=600`, `NEG_CACHE_TTL=300`, `LAZY_CACHE_TTL=300`, `SERVE_EXPIRED_TTL=86400`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`, optional `LISTEN_ADDR`, loopback Prometheus metrics at `http://127.0.0.1:9199/api/metrics` (with optional `API_USER`/`API_PASS`), and optional `SOCKS5` upstream proxying:
 
 ```sh
 LISTEN_ADDR=192.168.1.2 API_USER=admin API_PASS=change-me \
@@ -262,9 +262,10 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 | `MAX_TTL` | `3600` | Maximum positive cache TTL in seconds (`60..86400`), enforced on Unbound `cache-max-ttl` and standard OxiDNS paths (`RULES_TTL` and `CUSTOM_FORWARD`/`AUTO_FORWARD` keep their own TTLs). The campus preset lowers this to `600`. |
 | `NEG_CACHE_TTL` | `300` | Maximum `NXDOMAIN` and `NODATA` cache TTL in seconds (`0` disables negative caching). |
 | `CACHE_PERSIST` | `no` | Persist `cache_main` snapshots to `/data/cache/oxidns_cache.bin` (never persists `CUSTOM_FORWARD` or `AUTO_FORWARD` FakeIP entries). |
-| `QUERY_TIMEOUT` | `3s` | Upstream query timeout (Go duration). Also derives OxiDNS `fallback` threshold (`clamp(QUERY_TIMEOUT/2, 500ms, 2000ms)`) and Unbound `serve-expired-client-timeout` (`max(200ms, threshold - 300ms)`). |
-| `SERVE_EXPIRED_TTL` | `259200` | Unbound serve-expired maximum age in seconds (3 days; `0` disables serve-expired). |
+| `QUERY_TIMEOUT` | `3s` | Upstream query timeout (Go duration). Also derives OxiDNS `fallback` threshold (`clamp(QUERY_TIMEOUT/2, 500ms, 2000ms)`) and default Unbound `serve-expired-client-timeout` (`max(200ms, threshold - 300ms)` when `SERVE_EXPIRED_CLIENT_TIMEOUT` is `auto`/unset). |
+| `SERVE_EXPIRED_TTL` | `259200` | Unbound serve-expired maximum age in seconds (3 days; `0` disables serve-expired). The campus preset lowers this to `86400` when paired with `SERVE_EXPIRED_CLIENT_TIMEOUT=0`. |
 | `SERVE_EXPIRED_REPLY_TTL` | `30` | Unbound TTL returned on expired replies (must be `>= 1` when `SERVE_EXPIRED_TTL > 0`). |
+| `SERVE_EXPIRED_CLIENT_TIMEOUT` | `auto` | Optional Unbound `serve-expired-client-timeout` in milliseconds (`auto` or `0..60000`). Unset/`auto` keeps `max(200, fallbackThreshold - 300)` (`1200ms` at default `QUERY_TIMEOUT=3s`). Setting `0` serves expired records immediately and refreshes asynchronously (recommended behind caching frontends such as AdGuardHome; used by the campus preset). Emits a startup warning if set with `SERVE_EXPIRED_TTL=0` or `>=` OxiDNS fallback threshold. |
 
 ### Management API & Logging
 
@@ -299,7 +300,7 @@ When `API_ENABLE=yes` (default `127.0.0.1:9199`), OxiDNS exposes:
 
 ### Runtime Status File & Signal Controls (`status.json` / `SIGHUP`)
 
-`sodadns run` registers `SIGHUP` and `SIGUSR1` before boot validation (preventing boot-window signal termination) and atomically persists redacted runtime state (mode `0644`, zero secrets) to `${RUN_DIR}/status.json` (default `/run/sodadns/status.json`), tracking boot mode (`normal` vs `lkg_fallback`), active LKG state, controller/Unbound/OxiDNS PIDs, per-file custom reload outcomes (`ok`, `rejected`, `retry_pending`), and rule freshness (`last_rule_update_at`, `last_rule_success_at`, `consecutive_rule_failures`, `last_rule_error`) without steady-state disk churn on idle ticks:
+`sodadns run` registers `SIGHUP` and `SIGUSR1` before boot validation (preventing boot-window signal termination) and atomically persists redacted runtime state (mode `0644`, zero secrets) to `${RUN_DIR}/status.json` (default `/run/sodadns/status.json`), tracking boot mode (`normal` vs `lkg_fallback`), active LKG state, controller/Unbound/OxiDNS PIDs, initial and live per-file custom reload outcomes (`ok`, `rejected`, `retry_pending`, seeded at boot so `t=0` checks see active files immediately), and rule freshness (`last_rule_update_at`, `last_rule_success_at`, `consecutive_rule_failures`, `last_rule_error`) without steady-state disk churn on idle ticks:
 
 ```sh
 docker exec sodadns sodadns status --json
@@ -316,12 +317,14 @@ When running multiple SodaDNS nodes behind Keepalived, ECMP, or a load balancer:
 - Enable loopback `API_ENABLE=yes` (`API_LISTEN=127.0.0.1:9199`) together with `API_USER` and `API_PASS` on `network_mode: host` so scheduled rule updates and custom-file edits execute zero-downtime provider reloads without exposing an unauthenticated host-loopback API.
 - Keep `UPDATE_JITTER` enabled (default `30m`) so nodes with distinct hostnames stagger scheduled `04:15` rule updates and avoid synchronized reloads.
 - Probe each node's DNS data plane per bound listen IP using a real cacheable domain (for example `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` or an internal zone domain; note that `--cn-domain localhost.` only exercises the container liveness short-circuit) for Keepalived/LB VIP health checks, and reserve `sodadns status --json` (including `last_rule_success_at` and `consecutive_rule_failures`) for operational monitoring and alerting so a rejected custom file or rule-mirror outage alerts operators without pulling a healthy DNS server out of rotation.
+- **Rolling upgrades (`SIGTERM` in-flight UDP)**: Recreating a container stops OxiDNS on `SIGTERM`, which can leave a small burst of in-flight UDP queries timing out on an upstream frontend during a single-node upgrade. In multi-node HA setups, drain VIP/load-balancer traffic from a node before recreating its container for zero-drop upgrades, and preflight the new image read-only with `docker run --rm -v sodadns_data:/data:ro ... sodadns:<tag> render --validate`.
+- **Shared Linux cgroup v2 hosts (`memswap_limit`)**: On cgroup v2, setting `mem_limit` alone still permits container swap and `mem_swappiness` is ignored. Keep `memswap_limit` equal to `mem_limit` (as in [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)) to set `memory.swap.max=0` and keep DNS caches out of swap. Tradeoff: hitting `mem_limit` triggers an OOM-kill (recovered by `restart: unless-stopped`) rather than swapping.
 
 ### Pairing with AdGuardHome
 
 When running AdGuardHome (or another caching DNS frontend) in front of SodaDNS:
 
-- Use [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) (`MIN_TTL=30`, `MAX_TTL=600`, `NEG_CACHE_TTL=300`, `LAZY_CACHE_TTL=300`) to avoid stale CDN pinning across double-layered caches.
+- Use [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) (`MIN_TTL=30`, `MAX_TTL=600`, `NEG_CACHE_TTL=300`, `LAZY_CACHE_TTL=300`, `SERVE_EXPIRED_TTL=86400`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`) to avoid stale CDN pinning across double-layered caches while keeping expired repeat queries near 1ms.
 - Leave `BLOCK_HTTPS=yes` and `NEG_CACHE_TTL=300` enabled: SodaDNS attaches a synthetic RFC 2308 `SOA` record to blocked `AAAA` and `HTTPS`/`SVCB` `NODATA` responses so AdGuardHome caches them directly instead of forwarding every query.
 - Set `API_ENABLE=yes` with `API_USER` and `API_PASS` on loopback (`127.0.0.1:9199`) when running `network_mode: host` on shared servers.
 
@@ -394,7 +397,7 @@ sudo systemctl restart systemd-resolved
 
 ## CLI Reference
 
-- `sodadns render [--validate]`: Materializes `unbound.conf`, `oxidns.yaml`, and staged `custom/*` into an empty `RUN_DIR`, printing computed sizing and any warnings (refuses to overwrite a populated live `RUN_DIR` without `--validate`). With `--validate`, runs completely read-only in an isolated OS temp directory (`unbound-checkconf`, `oxidns check`, `oxidns export-dat`, and an ephemeral loopback `oxidns start` dry-run).
+- `sodadns render [--validate]`: Materializes `unbound.conf`, `oxidns.yaml`, and staged `custom/*` into an empty `RUN_DIR`, printing computed sizing and any warnings (refuses to overwrite a populated live `RUN_DIR` without `--validate`). With `--validate`, runs strictly read-only on both `DATA_DIR` and `RUN_DIR` inside an isolated OS temp directory (`unbound-checkconf`, `oxidns check`, `oxidns export-dat`, and an ephemeral loopback `oxidns start` dry-run), making it safe for `/data:ro` pre-upgrade checks and live volumes.
 - `sodadns run [--skip-validate]`: Stages configs into a temp dir, runs targeted `.dat` self-healing and validation, promotes and persists validated snapshots under `/data/.sodadns-lkg/custom/` (or boots from persisted LKG with a warning if `/data/custom` is broken), raises `RLIMIT_NOFILE`, starts Unbound and OxiDNS with readiness gates, writes `${RUN_DIR}/status.json`, handles `SIGHUP` (immediate custom-file reload even when `WATCH_CUSTOM=no`) and `SIGUSR1` (on-demand rule update), and supervises both processes.
 - `sodadns status [--json] [--run-dir <dir>]`: Reads `${RUN_DIR}/status.json` (default `RUN_DIR` env or `/run/sodadns`), verifies controller PID liveness, prints human-readable text or JSON, and exits `1` when degraded (active LKG fallback, rejected/retrying custom files, pending local-domain sync, or dead controller PID).
 - `sodadns test [--quick] [--json] [--target host:port] [--unbound host:port] [--overseas-domain ...] [--dnssec-bad-domain ...]`: Runs DNS health and policy self-tests honoring `LISTEN_ADDR`, `DNSPORT`, `UNBOUND_PORT`, `CNAUTO`, `IPV6`, `BLOCK_HTTPS`, and `DNSSEC`. Automatically skips `overseas_resolution` when `CNAUTO=no` (unless `--overseas-domain` is explicitly specified); when `DNSSEC=yes` (or `--dnssec-bad-domain` is non-empty), validates both end-to-end `dnssec_validation` against `--target` (OxiDNS -> Unbound `SERVFAIL` fail-closed) and direct `unbound_dnssec` against `--unbound` when distinct. Pass `--json` for machine-readable output (`passed`, `passed_count`, `total_count`, `checks` with `latency_ns`; exits `0` on pass or `1` on fail). The container `HEALTHCHECK` executes `sodadns test --quick --cn-domain localhost. --timeout 2s` completely offline.

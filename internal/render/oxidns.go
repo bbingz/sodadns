@@ -809,17 +809,7 @@ func writeFallbackPlugin(b *strings.Builder, tag, primary, secondary string, thr
 }
 
 func fallbackThresholdMs(d time.Duration) int {
-	if d <= 0 {
-		d = 3 * time.Second
-	}
-	ms := int(d.Milliseconds() / 2)
-	if ms < 500 {
-		return 500
-	}
-	if ms > 2000 {
-		return 2000
-	}
-	return ms
+	return config.FallbackThresholdMs(d)
 }
 
 func yamlQuote(s string) string {

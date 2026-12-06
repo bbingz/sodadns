@@ -193,7 +193,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		return fmt.Errorf("supervisor: start oxidns: %w", err)
 	}
 	logf("started oxidns (pid=%d)", oxidns.pid())
-	_ = status.InitAndWrite(time.Now().UTC(), unbound.pid(), oxidns.pid())
+	bootNow := time.Now().UTC()
+	var initCustomFiles map[string]FileReloadStatus
+	if watcher != nil {
+		initCustomFiles = watcher.initialFileStates(bootNow)
+	}
+	_ = status.InitAndWriteWithFiles(bootNow, unbound.pid(), oxidns.pid(), initCustomFiles)
 
 	if watcher != nil || updater != nil {
 		var bgCtx context.Context
