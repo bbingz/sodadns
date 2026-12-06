@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +59,9 @@ type RenderedPaths struct {
 	UnboundConf string
 	OxiDNSYAML  string
 	StagedDir   string
+	BootMode    string
+	LKGReason   string
+	LKGFiles    []string
 }
 
 var customSeedFiles = []string{
@@ -185,9 +189,15 @@ func RenderAndValidateReadOnly(ctx context.Context, cfg config.Config) (Rendered
 func PrepareForRun(ctx context.Context, cfg config.Config, skipValidate bool, log io.Writer) (RenderedPaths, error) {
 	if cfg.Paths.RunDir != "" {
 		sweepTempStagingDirs(cfg.Paths.RunDir)
+		_ = os.Remove(filepath.Join(cfg.Paths.RunDir, "status.json"))
 	}
 	if skipValidate {
-		return Materialize(cfg)
+		paths, err := Materialize(cfg)
+		if err != nil {
+			return RenderedPaths{}, err
+		}
+		paths.BootMode = "normal"
+		return paths, nil
 	}
 	if err := prepareDataAndRules(cfg); err != nil {
 		return RenderedPaths{}, err
@@ -221,6 +231,7 @@ func PrepareForRun(ctx context.Context, cfg config.Config, skipValidate bool, lo
 		if err != nil {
 			return RenderedPaths{}, err
 		}
+		paths.BootMode = "normal"
 		if err := SaveLastKnownGoodAll(cfg, paths.StagedDir); err != nil && log != nil {
 			fmt.Fprintf(log, "[render] warning: failed to save last-known-good snapshot: %v\n", err)
 		}
@@ -229,8 +240,9 @@ func PrepareForRun(ctx context.Context, cfg config.Config, skipValidate bool, lo
 
 	if ctx.Err() == nil && hasLastKnownGood(cfg) {
 		lkgDir := LastKnownGoodDir(cfg)
+		redactedReason := config.RedactSecretsInText(valErr.Error())
 		if log != nil {
-			fmt.Fprintf(log, "[render] WARNING: custom config validation failed (%v); falling back to persisted last-known-good snapshot in %s (fix files in %s to apply new edits)\n", valErr, lkgDir, cfg.Paths.CustomDir)
+			fmt.Fprintf(log, "[render] WARNING: custom config validation failed (%s); falling back to persisted last-known-good snapshot in %s (fix files in %s to apply new edits)\n", redactedReason, lkgDir, cfg.Paths.CustomDir)
 		}
 		lkgCtx, lkgCancel := context.WithTimeout(ctx, bootValidateTimeout)
 		defer lkgCancel()
@@ -242,7 +254,14 @@ func PrepareForRun(ctx context.Context, cfg config.Config, skipValidate bool, lo
 			lkgPaths, lkgTTL, lkgLocal, lkgRenderErr := renderIntoDir(cfg, lkgDir, lkgTmp, lkgCustom)
 			if lkgRenderErr == nil {
 				if lkgValErr := validateUnboundAndOxiDNS(lkgCtx, cfg, lkgPaths); lkgValErr == nil {
-					return promoteStagedRun(cfg, lkgCustom, lkgTTL, lkgLocal)
+					paths, err := promoteStagedRun(cfg, lkgCustom, lkgTTL, lkgLocal)
+					if err != nil {
+						return RenderedPaths{}, err
+					}
+					paths.BootMode = "lkg_fallback"
+					paths.LKGReason = redactedReason
+					paths.LKGFiles = listPresentCustomFiles(lkgDir)
+					return paths, nil
 				} else {
 					return RenderedPaths{}, fmt.Errorf("%w (last-known-good fallback also failed: %v)", valErr, lkgValErr)
 				}
@@ -404,6 +423,18 @@ func hasLastKnownGood(cfg config.Config) bool {
 	}
 	st, err := os.Stat(filepath.Join(lkgDir, lkgCompleteMarker))
 	return err == nil && !st.IsDir()
+}
+
+func listPresentCustomFiles(dir string) []string {
+	var files []string
+	for _, name := range stagedAllCustomFiles {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err == nil && !info.IsDir() {
+			files = append(files, name)
+		}
+	}
+	slices.Sort(files)
+	return files
 }
 
 func sweepTempStagingDirs(runDir string) {

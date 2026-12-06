@@ -2894,3 +2894,316 @@ func TestMultiListenAddrReadiness(t *testing.T) {
 		})
 	})
 }
+
+func TestSupervisorStatusAndManualReloadUnderWatchDisabled(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	runDir := filepath.Join(tmp, "run")
+	seedEmptyCustomFiles(t, customDir)
+	origHosts := "192.0.2.10 ok.lan\n"
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte(origHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var reloadHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/reload":
+			reloadHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case "/api/readyz":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		StagedDir:   filepath.Join(runDir, "custom"),
+		BootMode:    BootModeNormal,
+	}
+	seedEmptyCustomFiles(t, paths.StagedDir)
+	if err := os.WriteFile(filepath.Join(paths.StagedDir, "hosts.txt"), []byte(origHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+
+	cfg := config.Config{
+		UnboundPort: 5301,
+		CNAuto:      false,
+		UseHosts:    true,
+		WatchCustom: false,
+		APIEnable:   true,
+		APIListen:   srv.Listener.Addr().String(),
+		Paths: config.Paths{
+			DataDir:         filepath.Join(tmp, "data"),
+			CustomDir:       customDir,
+			RunDir:          runDir,
+			UnboundBin:      helperBinPath,
+			UnboundCheckBin: helperBinPath,
+			OxiDNSBin:       helperBinPath,
+		},
+	}
+
+	triggerCh := make(chan struct{}, 4)
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.OxiDNSReadyCheck = func(context.Context, string) error { return nil }
+	sup.WatchInterval = 25 * time.Millisecond
+	sup.WatchDebounce = 25 * time.Millisecond
+	sup.ReloadSettle = 25 * time.Millisecond
+	sup.ShutdownTimeout = 2 * time.Second
+	sup.ReloadTrigger = triggerCh
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+	cleanupSupervisor(t, cancel, errCh)
+
+	waitForCondition(t, 2*time.Second, "initial status.json written", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil && st.Healthy && st.UnboundPID > 0 && st.OxiDNSPID > 0
+	})
+
+	st, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ControllerPID != os.Getpid() || st.WatchCustom || st.BootMode != BootModeNormal || st.State != StateHealthy {
+		t.Fatalf("unexpected initial runtime status: %+v", st)
+	}
+	info, err := os.Stat(StatusFilePath(runDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("status.json mode = %04o, want 0644", info.Mode().Perm())
+	}
+
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("BAD_RUNTIME broken.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if hits := reloadHits.Load(); hits != 0 {
+		t.Fatalf("WATCH_CUSTOM=no must not poll before trigger, got %d reload hits", hits)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil || !st.Healthy {
+		t.Fatalf("expected untouched healthy status before manual trigger, got err=%v st=%+v", err, st)
+	}
+
+	triggerCh <- struct{}{}
+	waitForCondition(t, 3*time.Second, "rejected hosts.txt persisted in status.json", func() bool {
+		cur, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			return false
+		}
+		fs, ok := cur.CustomFiles["hosts.txt"]
+		return !cur.Healthy && cur.State == StateDegraded && ok && fs.State == FileStateRejected && fs.Error != ""
+	})
+
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte(origHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	triggerCh <- struct{}{}
+	waitForCondition(t, 3*time.Second, "reverted hosts.txt recovers status.json", func() bool {
+		cur, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			return false
+		}
+		fs, ok := cur.CustomFiles["hosts.txt"]
+		return cur.Healthy && cur.State == StateHealthy && ok && fs.State == FileStateOK && fs.Error == ""
+	})
+
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("192.0.2.55 fixed.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	triggerCh <- struct{}{}
+	waitForCondition(t, 3*time.Second, "valid hosts.txt reloaded on manual trigger", func() bool {
+		cur, err := ReadRuntimeStatus(runDir)
+		return err == nil && cur.Healthy && cur.LastReloadTrigger == "manual" && cur.LastReloadAt != "" && reloadHits.Load() >= 1
+	})
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean shutdown, got: %v", err)
+	}
+}
+
+func TestSupervisorStatusLKGRecoveryAndSIGHUPUpdatesOxiDNSPID(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	runDir := filepath.Join(tmp, "run")
+	seedEmptyCustomFiles(t, customDir)
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("BAD_RUNTIME broken-on-disk.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stagedDir := filepath.Join(runDir, "custom")
+	seedEmptyCustomFiles(t, stagedDir)
+	if err := os.WriteFile(filepath.Join(stagedDir, "hosts.txt"), []byte("192.0.2.10 lkg-ok.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		StagedDir:   stagedDir,
+		BootMode:    BootModeLKGFallback,
+		LKGReason:   "boot validation failed on hosts.txt",
+		LKGFiles:    []string{"hosts.txt", "unbound_custom.conf"},
+	}
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+
+	cfg := config.Config{
+		UnboundPort: 5301,
+		CNAuto:      false,
+		UseHosts:    true,
+		WatchCustom: false,
+		APIEnable:   false,
+		Paths: config.Paths{
+			DataDir:         filepath.Join(tmp, "data"),
+			CustomDir:       customDir,
+			RunDir:          runDir,
+			UnboundBin:      helperBinPath,
+			UnboundCheckBin: helperBinPath,
+			OxiDNSBin:       helperBinPath,
+		},
+	}
+
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.OxiDNSReadyCheck = func(context.Context, string) error { return nil }
+	sup.WatchInterval = 25 * time.Millisecond
+	sup.WatchDebounce = 25 * time.Millisecond
+	sup.ReloadSettle = 25 * time.Millisecond
+	sup.ShutdownTimeout = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+	cleanupSupervisor(t, cancel, errCh)
+
+	waitForCondition(t, 2*time.Second, "initial LKG status.json written", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil && !st.Healthy && st.LKGActive && st.BootMode == BootModeLKGFallback && st.OxiDNSPID > 0
+	})
+
+	initial, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialOxiPID := initial.OxiDNSPID
+
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("192.0.2.66 sighup-recovered.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatalf("send SIGHUP: %v", err)
+	}
+
+	waitForCondition(t, 4*time.Second, "SIGHUP reloads hosts.txt, updates OxiDNSPID, and clears LKGActive", func() bool {
+		cur, err := ReadRuntimeStatus(runDir)
+		return err == nil &&
+			cur.Healthy &&
+			cur.State == StateHealthy &&
+			!cur.LKGActive &&
+			cur.BootMode == BootModeLKGFallback &&
+			cur.LastReloadTrigger == "sighup" &&
+			cur.OxiDNSPID > 0 &&
+			cur.OxiDNSPID != initialOxiPID
+	})
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean shutdown, got: %v", err)
+	}
+}
+
+func TestSupervisorWatchIdleTicksAvoidStatusDiskChurn(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	runDir := filepath.Join(tmp, "run")
+	seedEmptyCustomFiles(t, customDir)
+
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		StagedDir:   filepath.Join(runDir, "custom"),
+		BootMode:    BootModeNormal,
+	}
+	seedEmptyCustomFiles(t, paths.StagedDir)
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+
+	cfg := config.Config{
+		UnboundPort: 5301,
+		CNAuto:      false,
+		UseHosts:    true,
+		WatchCustom: true,
+		APIEnable:   false,
+		Paths: config.Paths{
+			DataDir:         filepath.Join(tmp, "data"),
+			CustomDir:       customDir,
+			RunDir:          runDir,
+			UnboundBin:      helperBinPath,
+			UnboundCheckBin: helperBinPath,
+			OxiDNSBin:       helperBinPath,
+		},
+	}
+
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.OxiDNSReadyCheck = func(context.Context, string) error { return nil }
+	sup.WatchInterval = 20 * time.Millisecond
+	sup.WatchDebounce = 15 * time.Millisecond
+	sup.ReloadSettle = 15 * time.Millisecond
+	sup.ShutdownTimeout = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+	cleanupSupervisor(t, cancel, errCh)
+
+	waitForCondition(t, 2*time.Second, "initial status.json written", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil && st.Healthy
+	})
+
+	beforeSt, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(StatusFilePath(runDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(160 * time.Millisecond)
+
+	afterSt, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Stat(StatusFilePath(runDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSt.UpdatedAt != beforeSt.UpdatedAt || !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+		t.Fatalf("idle WATCH_CUSTOM=yes ticks must not rewrite status.json: before=%s (%v), after=%s (%v)",
+			beforeSt.UpdatedAt, beforeInfo.ModTime(), afterSt.UpdatedAt, afterInfo.ModTime())
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean shutdown, got: %v", err)
+	}
+}

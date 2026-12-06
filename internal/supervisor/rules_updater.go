@@ -49,6 +49,7 @@ type ruleUpdater struct {
 	restartOxiCh  chan<- controlReq
 	sigTrigger    <-chan os.Signal
 	manualTrigger <-chan struct{}
+	status        *statusStore
 	now           func() time.Time
 }
 
@@ -169,7 +170,10 @@ func (u *ruleUpdater) run(ctx context.Context) {
 }
 
 func (u *ruleUpdater) runOnce(ctx context.Context) {
-	var reloadedTags []string
+	var (
+		reloadedTags []string
+		errs         []string
+	)
 	for _, target := range u.targets() {
 		if ctx.Err() != nil {
 			return
@@ -182,10 +186,12 @@ func (u *ruleUpdater) runOnce(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			redactedErr := config.RedactSecretsInText(err.Error())
+			errs = append(errs, fmt.Sprintf("%s: %s", target.name, redactedErr))
 			u.logf("warning: update %s from %s failed (keeping existing rules): %s",
 				target.name,
 				config.RedactUpstreamValue(target.url),
-				config.RedactSecretsInText(err.Error()),
+				redactedErr,
 			)
 			continue
 		}
@@ -194,10 +200,18 @@ func (u *ruleUpdater) runOnce(ctx context.Context) {
 		}
 	}
 
-	if len(reloadedTags) == 0 || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return
 	}
-	u.applyUpdatedRules(ctx, reloadedTags)
+	if len(reloadedTags) > 0 {
+		if err := u.applyUpdatedRules(ctx, reloadedTags); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			errs = append(errs, config.RedactSecretsInText(err.Error()))
+		}
+	}
+	_ = u.status.RecordRuleUpdate(u.now().UTC(), strings.Join(errs, "; "))
 }
 
 func (u *ruleUpdater) updateTarget(ctx context.Context, target ruleDownloadTarget) (bool, error) {
@@ -320,22 +334,22 @@ func (u *ruleUpdater) verifyOptionalChecksum(ctx context.Context, target ruleDow
 	return nil
 }
 
-func (u *ruleUpdater) applyUpdatedRules(ctx context.Context, reloadedTags []string) {
+func (u *ruleUpdater) applyUpdatedRules(ctx context.Context, reloadedTags []string) error {
 	u.apiMu.Lock()
 	defer u.apiMu.Unlock()
 
 	if !u.cfg.APIEnable {
 		if u.restartOxiCh == nil {
-			return
+			return nil
 		}
 		if err := sendControlReq(ctx, u.restartOxiCh, false); err != nil {
 			if ctx.Err() == nil {
 				u.logf("warning: failed to restart oxidns after rule update: %v", err)
 			}
-			return
+			return fmt.Errorf("restart oxidns: %w", err)
 		}
 		u.logf("updated rules and restarted oxidns (%s)", strings.Join(reloadedTags, ", "))
-		return
+		return nil
 	}
 
 	reloadCtx, cancel := context.WithTimeout(ctx, u.reloadTimeout)
@@ -344,22 +358,29 @@ func (u *ruleUpdater) applyUpdatedRules(ctx context.Context, reloadedTags []stri
 	baseURL, err := oxiDNSAPIBaseURL(u.cfg.APIListen)
 	if err != nil {
 		u.logf("warning: provider reload skipped (%v)", err)
-		return
+		return fmt.Errorf("api url: %w", err)
 	}
 
-	var succeeded []string
+	var (
+		succeeded []string
+		errs      []string
+	)
 	for _, tag := range reloadedTags {
 		if _, err := reloadOxiDNSProvider(reloadCtx, u.apiClient, u.cfg, baseURL, tag); err != nil {
 			if ctx.Err() != nil {
-				return
+				return ctx.Err()
 			}
 			u.logf("warning: reload provider %s failed: %v", tag, err)
+			errs = append(errs, fmt.Sprintf("reload provider %s: %v", tag, err))
 			continue
 		}
 		succeeded = append(succeeded, tag)
 	}
 	if len(succeeded) == 0 {
-		return
+		if len(errs) > 0 {
+			return errors.New(strings.Join(errs, "; "))
+		}
+		return nil
 	}
 
 	flushed, err := flushActiveOxiDNSCaches(reloadCtx, u.apiClient, u.cfg, baseURL)
@@ -367,9 +388,16 @@ func (u *ruleUpdater) applyUpdatedRules(ctx context.Context, reloadedTags []stri
 		if ctx.Err() == nil {
 			u.logf("reloaded providers (%s) (cache flush failed: %v)", strings.Join(succeeded, ", "), err)
 		}
-		return
+		if len(errs) > 0 {
+			return errors.New(strings.Join(errs, "; "))
+		}
+		return nil
 	}
 	u.logf("reloaded providers (%s) and flushed caches (%s)", strings.Join(succeeded, ", "), strings.Join(flushed, ", "))
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 func (u *ruleUpdater) logf(format string, args ...any) {

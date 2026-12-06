@@ -102,6 +102,14 @@ type customWatcher struct {
 	retryBackoff          map[string]time.Duration
 	lastRetrySnap         map[string]contentSnap
 	readErrs              map[string]string
+	readErrDirty          bool
+	pollEnabled           bool
+	sigReloadCh           <-chan os.Signal
+	manualReloadCh        <-chan struct{}
+	status                *statusStore
+	fileState             map[string]string
+	fileErrors            map[string]string
+	fileUpdatedAt         map[string]string
 	apiMu                 *sync.Mutex
 	httpClient            *http.Client
 	sighupUnboundCh       chan<- controlReq
@@ -117,6 +125,10 @@ func newCustomWatcher(
 	sighupUnboundCh chan<- controlReq,
 	restartOxiCh chan<- controlReq,
 	checkOxiAliveCh chan<- controlReq,
+	pollEnabled bool,
+	sigReloadCh <-chan os.Signal,
+	manualReloadCh <-chan struct{},
+	status *statusStore,
 ) *customWatcher {
 	if apiMu == nil {
 		apiMu = &sync.Mutex{}
@@ -144,6 +156,13 @@ func newCustomWatcher(
 		retryBackoff:      make(map[string]time.Duration, len(targets)),
 		lastRetrySnap:     make(map[string]contentSnap, len(targets)),
 		readErrs:          make(map[string]string),
+		pollEnabled:       pollEnabled,
+		sigReloadCh:       sigReloadCh,
+		manualReloadCh:    manualReloadCh,
+		status:            status,
+		fileState:         make(map[string]string, len(targets)),
+		fileErrors:        make(map[string]string, len(targets)),
+		fileUpdatedAt:     make(map[string]string, len(targets)),
 		apiMu:             apiMu,
 		httpClient:        newOxiDNSAPIClient(),
 		sighupUnboundCh:   sighupUnboundCh,
@@ -151,6 +170,7 @@ func newCustomWatcher(
 		checkOxiAliveCh:   checkOxiAliveCh,
 	}
 	for _, t := range w.targets {
+		w.fileState[t.name] = FileStateOK
 		baselinePath := t.path
 		if s.paths.StagedDir != "" {
 			stagedCandidate := filepath.Join(s.paths.StagedDir, t.name)
@@ -236,32 +256,106 @@ func (w *customWatcher) run(ctx context.Context) {
 		return
 	}
 
-	ticker := time.NewTicker(w.interval)
-	defer ticker.Stop()
+	var (
+		ticker   *time.Ticker
+		tickerCh <-chan time.Time
+	)
+	if w.pollEnabled {
+		ticker = time.NewTicker(w.interval)
+		defer ticker.Stop()
+		tickerCh = ticker.C
+	}
 
+	manualCh := w.manualReloadCh
 	for {
+		var (
+			trigger   string
+			immediate bool
+		)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-tickerCh:
+			trigger = "watch"
+		case <-w.sigReloadCh:
+			trigger = "sighup"
+			immediate = true
+		case _, ok := <-manualCh:
+			if !ok {
+				manualCh = nil
+				continue
+			}
+			trigger = "manual"
+			immediate = true
 		}
 
-		now := time.Now()
-		if !w.hasPendingChanges(now) {
-			continue
-		}
-
-		if !sleepContext(ctx, w.debounce) {
-			return
-		}
-
-		changed, groupHash, oxiSyncDue := w.collectPendingChanges(time.Now())
-		if len(changed) == 0 && !oxiSyncDue {
-			continue
-		}
-
-		w.applyChanges(ctx, changed, groupHash, oxiSyncDue)
+		w.runPass(ctx, trigger, immediate)
 	}
+}
+
+func (w *customWatcher) runPass(ctx context.Context, trigger string, immediate bool) {
+	if immediate {
+		w.logf("received %s reload trigger; scanning custom files", trigger)
+		w.resetBackoffForImmediateReload()
+		now := time.Now()
+		snaps, fullGroupHash := w.inspectAllTargets()
+		w.takeReadErrDirty()
+		w.reconcileRevertedTargets(snaps, fullGroupHash, now)
+		changed, oxiSyncDue := w.collectPendingFromSnaps(snaps, fullGroupHash, now)
+		reloaded := false
+		if len(changed) > 0 || oxiSyncDue {
+			reloaded = w.applyChanges(ctx, changed, snaps, fullGroupHash, oxiSyncDue)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		w.flushStatus(time.Now().UTC(), trigger, reloaded, snaps)
+		return
+	}
+
+	now := time.Now()
+	snaps, fullGroupHash := w.inspectAllTargets()
+	readErrChanged := w.takeReadErrDirty()
+	reverted := w.reconcileRevertedTargets(snaps, fullGroupHash, now)
+	if !w.hasPendingFromSnaps(snaps, fullGroupHash, now) {
+		if reverted || readErrChanged || (w.status.IsLKGActive() && w.allAppliedMatchDisk(snaps)) {
+			w.flushStatus(now.UTC(), trigger, false, snaps)
+		}
+		return
+	}
+
+	if !sleepContext(ctx, w.debounce) {
+		return
+	}
+
+	now = time.Now()
+	snaps, fullGroupHash = w.inspectAllTargets()
+	readErrChangedAfter := w.takeReadErrDirty()
+	revertedAfter := w.reconcileRevertedTargets(snaps, fullGroupHash, now)
+	changed, oxiSyncDue := w.collectPendingFromSnaps(snaps, fullGroupHash, now)
+	if len(changed) == 0 && !oxiSyncDue {
+		if reverted || revertedAfter || readErrChanged || readErrChangedAfter || (w.status.IsLKGActive() && w.allAppliedMatchDisk(snaps)) {
+			w.flushStatus(now.UTC(), trigger, false, snaps)
+		}
+		return
+	}
+
+	reloaded := w.applyChanges(ctx, changed, snaps, fullGroupHash, oxiSyncDue)
+	if ctx.Err() != nil {
+		return
+	}
+	w.flushStatus(time.Now().UTC(), trigger, reloaded, snaps)
+}
+
+func (w *customWatcher) resetBackoffForImmediateReload() {
+	clear(w.retryAt)
+	clear(w.retryBackoff)
+	clear(w.lastRetrySnap)
+	clear(w.failedValidation)
+	clear(w.hasFailedVal)
+	w.hasFailedFullGroup = false
+	w.oxiSyncRetryAt = time.Time{}
+	w.oxiSyncRetryBackoff = 0
 }
 
 func (w *customWatcher) inspectTarget(t watchTarget) (fileStat, contentSnap, bool) {
@@ -271,7 +365,7 @@ func (w *customWatcher) inspectTarget(t watchTarget) (fileStat, contentSnap, boo
 		return fileStat{}, contentSnap{}, false
 	}
 	if w.hasLastStat[t.name] && st == w.lastStat[t.name] {
-		delete(w.readErrs, t.name)
+		w.clearReadError(t.name)
 		return st, w.lastSnap[t.name], true
 	}
 
@@ -280,18 +374,35 @@ func (w *customWatcher) inspectTarget(t watchTarget) (fileStat, contentSnap, boo
 		w.logReadErrorOnce(t.name, err)
 		return fileStat{}, contentSnap{}, false
 	}
-	delete(w.readErrs, t.name)
+	w.clearReadError(t.name)
 	w.lastStat[t.name] = st
 	w.lastSnap[t.name] = snap
 	w.hasLastStat[t.name] = true
 	return st, snap, true
 }
 
+func (w *customWatcher) takeReadErrDirty() bool {
+	dirty := w.readErrDirty
+	w.readErrDirty = false
+	return dirty
+}
+
+func (w *customWatcher) clearReadError(name string) {
+	if _, had := w.readErrs[name]; had {
+		delete(w.readErrs, name)
+		w.readErrDirty = true
+	}
+}
+
 func (w *customWatcher) logReadErrorOnce(name string, err error) {
-	msg := err.Error()
+	msg := config.RedactSecretsInText(strings.TrimSpace(err.Error()))
 	if w.readErrs[name] != msg {
 		w.readErrs[name] = msg
-		w.logf("failed to read %s (skipping): %v", name, err)
+		w.fileState[name] = FileStateRetryPending
+		w.fileErrors[name] = msg
+		w.fileUpdatedAt[name] = formatStatusTime(time.Now())
+		w.readErrDirty = true
+		w.logf("failed to read %s (skipping): %s", name, msg)
 	}
 }
 
@@ -375,8 +486,7 @@ func (w *customWatcher) inspectAllTargets() (map[string]contentSnap, [sha256.Siz
 	return snaps, w.fullGroupFingerprint(snaps)
 }
 
-func (w *customWatcher) hasPendingChanges(now time.Time) bool {
-	snaps, fullGroupHash := w.inspectAllTargets()
+func (w *customWatcher) hasPendingFromSnaps(snaps map[string]contentSnap, fullGroupHash [sha256.Size]byte, now time.Time) bool {
 	if w.needsOxiSync(now, fullGroupHash) {
 		return true
 	}
@@ -392,8 +502,7 @@ func (w *customWatcher) hasPendingChanges(now time.Time) bool {
 	return false
 }
 
-func (w *customWatcher) collectPendingChanges(now time.Time) ([]changedItem, [sha256.Size]byte, bool) {
-	snaps, fullGroupHash := w.inspectAllTargets()
+func (w *customWatcher) collectPendingFromSnaps(snaps map[string]contentSnap, fullGroupHash [sha256.Size]byte, now time.Time) ([]changedItem, bool) {
 	var changed []changedItem
 	for _, t := range w.targets {
 		snap, ok := snaps[t.name]
@@ -404,43 +513,144 @@ func (w *customWatcher) collectPendingChanges(now time.Time) ([]changedItem, [sh
 			changed = append(changed, changedItem{target: t, snap: snap})
 		}
 	}
-	return changed, fullGroupHash, w.needsOxiSync(now, fullGroupHash)
+	return changed, w.needsOxiSync(now, fullGroupHash)
+}
+
+func (w *customWatcher) reconcileRevertedTargets(snaps map[string]contentSnap, fullGroupHash [sha256.Size]byte, now time.Time) bool {
+	changed := false
+	anyFullDiff := false
+	ts := formatStatusTime(now)
+	for _, t := range w.targets {
+		snap, ok := snaps[t.name]
+		if !ok {
+			if w.isFullOxiTarget(t) {
+				anyFullDiff = true
+			}
+			continue
+		}
+		matchesApplied := w.appliedOK[t.name] && snap == w.applied[t.name]
+		if w.isFullOxiTarget(t) && !matchesApplied {
+			anyFullDiff = true
+		}
+		if matchesApplied {
+			_, hasRetry := w.retryAt[t.name]
+			wasDegraded := w.fileState[t.name] != "" && w.fileState[t.name] != FileStateOK
+			if w.hasFailedVal[t.name] || hasRetry || wasDegraded || w.fileErrors[t.name] != "" {
+				delete(w.failedValidation, t.name)
+				delete(w.hasFailedVal, t.name)
+				delete(w.retryAt, t.name)
+				delete(w.retryBackoff, t.name)
+				delete(w.lastRetrySnap, t.name)
+				w.fileState[t.name] = FileStateOK
+				delete(w.fileErrors, t.name)
+				w.fileUpdatedAt[t.name] = ts
+				changed = true
+			}
+		}
+	}
+	if w.hasFailedFullGroup && (!anyFullDiff || fullGroupHash != w.failedFullGroupHash) {
+		w.hasFailedFullGroup = false
+		if !anyFullDiff {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (w *customWatcher) allAppliedMatchDisk(snaps map[string]contentSnap) bool {
+	if len(w.targets) == 0 {
+		return false
+	}
+	for _, t := range w.targets {
+		snap, ok := snaps[t.name]
+		if !ok || !w.appliedOK[t.name] || snap != w.applied[t.name] {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *customWatcher) snapshotFileStates() map[string]FileReloadStatus {
+	if len(w.targets) == 0 {
+		return nil
+	}
+	out := make(map[string]FileReloadStatus, len(w.targets))
+	for _, t := range w.targets {
+		state := w.fileState[t.name]
+		if state == "" {
+			state = FileStateOK
+		}
+		out[t.name] = FileReloadStatus{
+			State:     state,
+			Error:     w.fileErrors[t.name],
+			UpdatedAt: w.fileUpdatedAt[t.name],
+		}
+	}
+	return out
+}
+
+func (w *customWatcher) flushStatus(now time.Time, trigger string, reloaded bool, snaps map[string]contentSnap) {
+	if w.status == nil {
+		return
+	}
+	_ = w.status.UpdateCustomState(
+		now,
+		trigger,
+		reloaded,
+		w.oxiSyncPending,
+		w.allAppliedMatchDisk(snaps),
+		w.snapshotFileStates(),
+	)
 }
 
 func (w *customWatcher) markApplied(item changedItem) {
-	w.applied[item.target.name] = item.snap
-	w.appliedOK[item.target.name] = true
-	delete(w.failedValidation, item.target.name)
-	delete(w.hasFailedVal, item.target.name)
-	delete(w.retryAt, item.target.name)
-	delete(w.retryBackoff, item.target.name)
-	delete(w.lastRetrySnap, item.target.name)
+	name := item.target.name
+	w.applied[name] = item.snap
+	w.appliedOK[name] = true
+	delete(w.failedValidation, name)
+	delete(w.hasFailedVal, name)
+	delete(w.retryAt, name)
+	delete(w.retryBackoff, name)
+	delete(w.lastRetrySnap, name)
+	w.fileState[name] = FileStateOK
+	delete(w.fileErrors, name)
+	w.fileUpdatedAt[name] = formatStatusTime(time.Now())
 }
 
-func (w *customWatcher) markValidationFailed(item changedItem) {
-	w.failedValidation[item.target.name] = item.snap
-	w.hasFailedVal[item.target.name] = true
-	delete(w.retryAt, item.target.name)
-	delete(w.retryBackoff, item.target.name)
-	delete(w.lastRetrySnap, item.target.name)
+func (w *customWatcher) markValidationFailed(item changedItem, errMsg string) {
+	name := item.target.name
+	w.failedValidation[name] = item.snap
+	w.hasFailedVal[name] = true
+	delete(w.retryAt, name)
+	delete(w.retryBackoff, name)
+	delete(w.lastRetrySnap, name)
+	w.fileState[name] = FileStateRejected
+	w.fileErrors[name] = config.RedactSecretsInText(strings.TrimSpace(errMsg))
+	w.fileUpdatedAt[name] = formatStatusTime(time.Now())
 }
 
-func (w *customWatcher) markFullGroupValidationFailed(items []changedItem, groupHash [sha256.Size]byte) {
+func (w *customWatcher) markFullGroupValidationFailed(items []changedItem, groupHash [sha256.Size]byte, errMsg string) {
 	w.failedFullGroupHash = groupHash
 	w.hasFailedFullGroup = true
 	w.oxiSyncRetryAt = time.Time{}
 	w.oxiSyncRetryBackoff = 0
+	redacted := config.RedactSecretsInText(strings.TrimSpace(errMsg))
+	ts := formatStatusTime(time.Now())
 	for _, item := range items {
-		delete(w.retryAt, item.target.name)
-		delete(w.retryBackoff, item.target.name)
-		delete(w.lastRetrySnap, item.target.name)
+		name := item.target.name
+		delete(w.retryAt, name)
+		delete(w.retryBackoff, name)
+		delete(w.lastRetrySnap, name)
+		w.fileState[name] = FileStateRejected
+		w.fileErrors[name] = redacted
+		w.fileUpdatedAt[name] = ts
 	}
 }
 
-func (w *customWatcher) scheduleFullGroupRetry(items []changedItem, groupHash [sha256.Size]byte) {
+func (w *customWatcher) scheduleFullGroupRetry(items []changedItem, groupHash [sha256.Size]byte, errMsg string) {
 	w.hasFailedFullGroup = false
 	for _, item := range items {
-		w.scheduleRetry(item)
+		w.scheduleRetry(item, errMsg)
 	}
 	if w.oxiSyncPending {
 		w.scheduleOxiSyncRetry(groupHash)
@@ -462,13 +672,14 @@ func (w *customWatcher) scheduleOxiSyncRetry(groupHash [sha256.Size]byte) {
 	w.oxiSyncRetryGroupHash = groupHash
 }
 
-func (w *customWatcher) scheduleRetry(item changedItem) {
-	delete(w.failedValidation, item.target.name)
-	delete(w.hasFailedVal, item.target.name)
+func (w *customWatcher) scheduleRetry(item changedItem, errMsg string) {
+	name := item.target.name
+	delete(w.failedValidation, name)
+	delete(w.hasFailedVal, name)
 	if w.isFullOxiTarget(item.target) {
 		w.hasFailedFullGroup = false
 	}
-	backoff := w.retryBackoff[item.target.name]
+	backoff := w.retryBackoff[name]
 	if backoff <= 0 {
 		backoff = w.interval
 	} else {
@@ -477,12 +688,34 @@ func (w *customWatcher) scheduleRetry(item changedItem) {
 			backoff = maxWatchRetryBackoff
 		}
 	}
-	w.retryBackoff[item.target.name] = backoff
-	w.retryAt[item.target.name] = time.Now().Add(backoff)
-	w.lastRetrySnap[item.target.name] = item.snap
+	w.retryBackoff[name] = backoff
+	w.retryAt[name] = time.Now().Add(backoff)
+	w.lastRetrySnap[name] = item.snap
+	w.fileState[name] = FileStateRetryPending
+	w.fileErrors[name] = config.RedactSecretsInText(strings.TrimSpace(errMsg))
+	w.fileUpdatedAt[name] = formatStatusTime(time.Now())
 }
 
-func (w *customWatcher) applyChanges(ctx context.Context, changed []changedItem, groupHash [sha256.Size]byte, oxiSyncDue bool) {
+func (w *customWatcher) markFullGroupApplied(items []changedItem, snaps map[string]contentSnap) {
+	seen := make(map[string]struct{}, len(items)+len(w.targets))
+	for _, item := range items {
+		seen[item.target.name] = struct{}{}
+		w.markApplied(item)
+	}
+	for _, t := range w.targets {
+		if !w.isFullOxiTarget(t) {
+			continue
+		}
+		if _, already := seen[t.name]; already {
+			continue
+		}
+		if snap, ok := snaps[t.name]; ok {
+			w.markApplied(changedItem{target: t, snap: snap})
+		}
+	}
+}
+
+func (w *customWatcher) applyChanges(ctx context.Context, changed []changedItem, snaps map[string]contentSnap, groupHash [sha256.Size]byte, oxiSyncDue bool) bool {
 	var (
 		unboundItem   *changedItem
 		oxiFullItems  []changedItem
@@ -507,11 +740,16 @@ func (w *customWatcher) applyChanges(ctx context.Context, changed []changedItem,
 	}
 	needOxiFull := len(fullTargets) > 0 || oxiSyncDue
 	unboundLocalChanged := false
+	reloaded := false
 
 	if unboundItem != nil {
-		unboundLocalChanged = w.reloadUnbound(ctx, *unboundItem, !needOxiFull)
+		var ubReloaded bool
+		unboundLocalChanged, ubReloaded = w.reloadUnbound(ctx, *unboundItem, !needOxiFull)
+		if ubReloaded {
+			reloaded = true
+		}
 		if ctx.Err() != nil {
-			return
+			return reloaded
 		}
 		if unboundLocalChanged {
 			w.oxiSyncPending = true
@@ -522,59 +760,68 @@ func (w *customWatcher) applyChanges(ctx context.Context, changed []changedItem,
 	}
 
 	if len(fullTargets) > 0 {
-		w.reloadOxiDNSFull(ctx, fullTargets, groupHash, false)
+		if w.reloadOxiDNSFull(ctx, fullTargets, snaps, groupHash, false) {
+			reloaded = true
+		}
 		if ctx.Err() != nil {
-			return
+			return reloaded
 		}
 		if w.oxiSyncPending && w.hasFailedFullGroup {
-			w.reloadOxiDNSFull(ctx, nil, groupHash, true)
+			if w.reloadOxiDNSFull(ctx, nil, snaps, groupHash, true) {
+				reloaded = true
+			}
 			if ctx.Err() != nil {
-				return
+				return reloaded
 			}
 		}
 	} else if w.oxiSyncPending && (unboundLocalChanged || oxiSyncDue) {
-		w.reloadOxiDNSFull(ctx, nil, groupHash, true)
+		if w.reloadOxiDNSFull(ctx, nil, snaps, groupHash, true) {
+			reloaded = true
+		}
 		if ctx.Err() != nil {
-			return
+			return reloaded
 		}
 	}
 	if len(providerItems) > 0 {
-		w.reloadOxiDNSProviders(ctx, providerItems)
+		if w.reloadOxiDNSProviders(ctx, providerItems) {
+			reloaded = true
+		}
 	}
+	return reloaded
 }
 
-func (w *customWatcher) reloadUnbound(ctx context.Context, item changedItem, allowCacheClear bool) bool {
+func (w *customWatcher) reloadUnbound(ctx context.Context, item changedItem, allowCacheClear bool) (bool, bool) {
 	reloadCtx, cancel := context.WithTimeout(ctx, w.reloadTimeout)
 	defer cancel()
 
 	localChanged, err := render.StageAndValidateUnbound(reloadCtx, w.cfg, w.paths.UnboundConf)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false
+			return false, false
 		}
 		if render.IsValidationFailure(err) {
-			w.markValidationFailed(item)
+			w.markValidationFailed(item, err.Error())
 			w.logf("unbound_custom.conf validation failed (keeping active config): %v", err)
-			return false
+			return false, false
 		}
-		w.scheduleRetry(item)
+		w.scheduleRetry(item, err.Error())
 		w.logf("unbound_custom.conf validation transient error (will retry): %v", err)
-		return false
+		return false, false
 	}
 
 	if err := sendControlReq(ctx, w.sighupUnboundCh, false); err != nil {
 		if ctx.Err() != nil {
-			return false
+			return false, false
 		}
-		w.scheduleRetry(item)
+		w.scheduleRetry(item, err.Error())
 		w.logf("unbound SIGHUP failed (will retry): %v", err)
-		return false
+		return false, false
 	}
 
 	unboundReady := true
 	if w.unboundReadyCheck != nil && w.unboundAddr != "" {
 		if !sleepContext(reloadCtx, unboundReloadSettle) {
-			return false
+			return false, false
 		}
 		if readyErr := w.unboundReadyCheck(reloadCtx, w.unboundAddr); readyErr != nil {
 			unboundReady = false
@@ -600,7 +847,7 @@ func (w *customWatcher) reloadUnbound(ctx context.Context, item changedItem, all
 		w.apiMu.Unlock()
 		if cacheErr != nil {
 			if ctx.Err() != nil {
-				return false
+				return false, false
 			}
 			w.markApplied(item)
 			if w.cfg.APIEnable {
@@ -608,40 +855,40 @@ func (w *customWatcher) reloadUnbound(ctx context.Context, item changedItem, all
 			} else {
 				w.logf("reloaded unbound_custom.conf via SIGHUP (oxidns cache-clear restart failed: %v)", cacheErr)
 			}
-			return false
+			return false, true
 		}
 	}
 
 	w.markApplied(item)
 	w.logf("reloaded unbound_custom.conf via SIGHUP")
-	return localChanged
+	return localChanged, true
 }
 
-func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []changedItem) {
+func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []changedItem) bool {
 	reloadCtx, cancel := context.WithTimeout(ctx, w.reloadTimeout)
 	defer cancel()
 
 	baseURL, err := oxiDNSAPIBaseURL(w.cfg.APIListen)
 	if err != nil {
 		for _, item := range items {
-			w.scheduleRetry(item)
+			w.scheduleRetry(item, err.Error())
 		}
 		w.logf("provider reload failed (keeping active rules): %v", err)
-		return
+		return false
 	}
 
 	var succeededTags []string
 	for _, item := range items {
 		if err := render.StageAndValidateProviderFile(reloadCtx, w.cfg, item.target.name); err != nil {
 			if ctx.Err() != nil {
-				return
+				return len(succeededTags) > 0
 			}
 			if render.IsValidationFailure(err) {
-				w.markValidationFailed(item)
+				w.markValidationFailed(item, err.Error())
 				w.logf("%s validation failed (keeping active rules): %v", item.target.name, err)
 				continue
 			}
-			w.scheduleRetry(item)
+			w.scheduleRetry(item, err.Error())
 			w.logf("%s validation transient error (will retry): %v", item.target.name, err)
 			continue
 		}
@@ -655,14 +902,14 @@ func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []chang
 
 		if reloadErr != nil {
 			if ctx.Err() != nil {
-				return
+				return len(succeededTags) > 0
 			}
 			if status == http.StatusBadRequest {
-				w.markValidationFailed(item)
+				w.markValidationFailed(item, reloadErr.Error())
 				w.logf("provider reload rejected %s (keeping active rules): %v", item.target.name, reloadErr)
 				continue
 			}
-			w.scheduleRetry(item)
+			w.scheduleRetry(item, reloadErr.Error())
 			w.logf("provider reload failed for %s (will retry): %v", item.target.name, reloadErr)
 			continue
 		}
@@ -675,7 +922,7 @@ func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []chang
 	}
 
 	if len(succeededTags) == 0 {
-		return
+		return false
 	}
 
 	w.apiMu.Lock()
@@ -683,15 +930,16 @@ func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []chang
 	w.apiMu.Unlock()
 	if flushErr != nil {
 		if ctx.Err() != nil {
-			return
+			return true
 		}
 		w.logf("hot-reloaded providers %v (cache flush failed: %v)", succeededTags, flushErr)
-		return
+		return true
 	}
 	w.logf("hot-reloaded providers %v and flushed cache", succeededTags)
+	return true
 }
 
-func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedItem, groupHash [sha256.Size]byte, fromActive bool) {
+func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedItem, snaps map[string]contentSnap, groupHash [sha256.Size]byte, fromActive bool) bool {
 	reloadCtx, cancel := context.WithTimeout(ctx, w.reloadTimeout)
 	defer cancel()
 
@@ -703,28 +951,28 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 	}
 	if stageErr != nil {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if fromActive {
 			w.scheduleOxiSyncRetry(groupHash)
 			w.logf("oxidns local-domain sync validation failed (will retry with backoff): %v", stageErr)
-			return
+			return false
 		}
 		if render.IsValidationFailure(stageErr) {
-			w.markFullGroupValidationFailed(items, groupHash)
+			w.markFullGroupValidationFailed(items, groupHash, stageErr.Error())
 			w.logf("oxidns config validation failed (keeping active config): %v", stageErr)
-			return
+			return false
 		}
-		w.scheduleFullGroupRetry(items, groupHash)
+		w.scheduleFullGroupRetry(items, groupHash, stageErr.Error())
 		w.logf("oxidns config validation transient error (will retry): %v", stageErr)
-		return
+		return false
 	}
 
-	retryFailure := func() {
+	retryFailure := func(errMsg string) {
 		if fromActive {
 			w.scheduleOxiSyncRetry(groupHash)
 		} else {
-			w.scheduleFullGroupRetry(items, groupHash)
+			w.scheduleFullGroupRetry(items, groupHash, errMsg)
 		}
 	}
 
@@ -735,40 +983,41 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 		baseURL, err := oxiDNSAPIBaseURL(w.cfg.APIListen)
 		if err != nil {
 			_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
-			retryFailure()
+			retryFailure(err.Error())
 			w.logf("oxidns reload via /api/reload failed (rolled back): %v", err)
-			return
+			return false
 		}
 		beforeStatus, hasBefore := w.fetchReloadStatus(reloadCtx, baseURL)
 		status, body, err := doOxiDNSAPIRequest(reloadCtx, w.httpClient, w.cfg, http.MethodPost, baseURL+"/api/reload")
 		if err != nil {
 			_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
 			if ctx.Err() != nil {
-				return
+				return false
 			}
-			retryFailure()
+			retryFailure(err.Error())
 			w.logf("oxidns reload via /api/reload failed (rolled back, will retry): %v", err)
-			return
+			return false
 		}
 		if status < 200 || status >= 300 {
 			_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
+			errMsg := fmt.Sprintf("HTTP %d: %s", status, body)
 			if status == http.StatusBadRequest && !fromActive {
-				w.markFullGroupValidationFailed(items, groupHash)
+				w.markFullGroupValidationFailed(items, groupHash, errMsg)
 			} else {
-				retryFailure()
+				retryFailure(errMsg)
 			}
 			w.logf("oxidns reload via /api/reload failed (rolled back): HTTP %d: %s", status, body)
-			return
+			return false
 		}
 		if status == http.StatusAccepted {
 			if err := w.confirmAsyncReload(reloadCtx, baseURL, beforeStatus, hasBefore); err != nil {
 				_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
 				if ctx.Err() != nil {
-					return
+					return false
 				}
-				retryFailure()
+				retryFailure(err.Error())
 				w.logf("oxidns async /api/reload did not stabilize (rolled back, will retry): %v", err)
-				return
+				return false
 			}
 		}
 		w.oxiSyncPending = false
@@ -776,15 +1025,13 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 		w.oxiSyncRetryBackoff = 0
 		if !fromActive {
 			w.hasFailedFullGroup = false
-			for _, item := range items {
-				w.markApplied(item)
-			}
+			w.markFullGroupApplied(items, snaps)
 			if err := render.SaveLastKnownGoodOxiDNS(w.cfg); err != nil {
 				w.logf("warning: failed to persist last-known-good oxidns snapshot: %v", err)
 			}
 		}
 		w.logf("hot-reloaded oxidns config via /api/reload")
-		return
+		return true
 	}
 
 	w.apiMu.Lock()
@@ -792,35 +1039,34 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 	w.apiMu.Unlock()
 	if restartErr != nil {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if render.IsValidationFailure(restartErr) {
 			if fromActive {
-				retryFailure()
+				retryFailure(restartErr.Error())
 				w.logf("oxidns restart rolled back while syncing local domains (will retry with backoff): %v", restartErr)
-				return
+				return false
 			}
-			w.markFullGroupValidationFailed(items, groupHash)
+			w.markFullGroupValidationFailed(items, groupHash, restartErr.Error())
 			w.logf("oxidns restart rolled back to previous config (fix custom rules to retry): %v", restartErr)
-			return
+			return false
 		}
-		retryFailure()
+		retryFailure(restartErr.Error())
 		w.logf("oxidns restart failed (keeping previous config, will retry): %v", restartErr)
-		return
+		return false
 	}
 	w.oxiSyncPending = false
 	w.oxiSyncRetryAt = time.Time{}
 	w.oxiSyncRetryBackoff = 0
 	if !fromActive {
 		w.hasFailedFullGroup = false
-		for _, item := range items {
-			w.markApplied(item)
-		}
+		w.markFullGroupApplied(items, snaps)
 		if err := render.SaveLastKnownGoodOxiDNS(w.cfg); err != nil {
 			w.logf("warning: failed to persist last-known-good oxidns snapshot: %v", err)
 		}
 	}
 	w.logf("restarted oxidns with updated config")
+	return true
 }
 
 func (w *customWatcher) fetchReloadStatus(ctx context.Context, baseURL string) (reloadStatusResp, bool) {

@@ -1,0 +1,370 @@
+package supervisor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bbingz/sodadns/internal/config"
+	"github.com/bbingz/sodadns/internal/render"
+)
+
+func TestStatusStoreLifecycleAndRedaction(t *testing.T) {
+	runDir := t.TempDir()
+	var logBuf bytes.Buffer
+	store := newStatusStore(runDir, render.RenderedPaths{BootMode: BootModeNormal}, 4242, true, &logBuf)
+	t0 := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	if err := store.InitAndWrite(t0, 4243, 4244); err != nil {
+		t.Fatalf("InitAndWrite failed: %v", err)
+	}
+
+	statusPath := StatusFilePath(runDir)
+	info, err := os.Stat(statusPath)
+	if err != nil {
+		t.Fatalf("stat status.json: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o644 {
+		t.Fatalf("status.json mode = %04o, want 0644", perm)
+	}
+
+	st, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatalf("ReadRuntimeStatus failed: %v", err)
+	}
+	if !st.Healthy || st.State != StateHealthy || st.BootMode != BootModeNormal || st.LKGActive {
+		t.Fatalf("unexpected initial status: %+v", st)
+	}
+	if st.ControllerPID != 4242 || st.UnboundPID != 4243 || st.OxiDNSPID != 4244 || !st.WatchCustom {
+		t.Fatalf("unexpected PIDs/watch state: %+v", st)
+	}
+	if len(st.DegradedReasons) != 0 {
+		t.Fatalf("expected no degraded reasons on healthy boot, got %v", st.DegradedReasons)
+	}
+
+	t1 := t0.Add(2 * time.Second)
+	if err := store.SetOxiDNSPID(t1, 5555); err != nil {
+		t.Fatalf("SetOxiDNSPID failed: %v", err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatalf("ReadRuntimeStatus after SetOxiDNSPID: %v", err)
+	}
+	if st.OxiDNSPID != 5555 {
+		t.Fatalf("OxiDNSPID = %d, want 5555", st.OxiDNSPID)
+	}
+
+	t2 := t1.Add(3 * time.Second)
+	err = store.UpdateCustomState(t2, "watch", false, false, false, map[string]FileReloadStatus{
+		"hosts.txt": {
+			State:     FileStateRejected,
+			Error:     "bad upstream socks5://alice:TOPSECRET99@198.51.100.5:1080 and https://dns.nextdns.io/secret-token-42",
+			UpdatedAt: t2.Format(time.RFC3339Nano),
+		},
+		"unbound_custom.conf": {
+			State:     FileStateOK,
+			UpdatedAt: t2.Format(time.RFC3339Nano),
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateCustomState(rejected) failed: %v", err)
+	}
+
+	rawOnDisk, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"TOPSECRET99", "alice:TOPSECRET99", "secret-token-42"} {
+		if strings.Contains(string(rawOnDisk), secret) {
+			t.Fatalf("status.json leaked secret %q:\n%s", secret, string(rawOnDisk))
+		}
+	}
+
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Healthy || st.State != StateDegraded {
+		t.Fatalf("expected degraded status on rejected file, got healthy=%v state=%q", st.Healthy, st.State)
+	}
+	if !slices.Equal(st.DegradedReasons, []string{"custom_file_rejected:hosts.txt"}) {
+		t.Fatalf("DegradedReasons = %v, want [custom_file_rejected:hosts.txt]", st.DegradedReasons)
+	}
+	if st.LastReloadAt != "" || st.LastReloadTrigger != "" {
+		t.Fatalf("rejected scan must not set LastReloadAt/LastReloadTrigger, got %q / %q", st.LastReloadAt, st.LastReloadTrigger)
+	}
+
+	txt := st.FormatText()
+	for _, needle := range []string{"state: degraded", "custom_file_rejected:hosts.txt", "hosts.txt: rejected"} {
+		if !strings.Contains(txt, needle) {
+			t.Fatalf("FormatText missing %q:\n%s", needle, txt)
+		}
+	}
+
+	t3 := t2.Add(4 * time.Second)
+	err = store.UpdateCustomState(t3, "watch", false, true, false, map[string]FileReloadStatus{
+		"force_cn.txt": {State: FileStateRetryPending, Error: "transient timeout"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReasons := []string{"custom_file_retry:force_cn.txt", "oxidns_local_sync_pending"}
+	if !slices.Equal(st.DegradedReasons, wantReasons) {
+		t.Fatalf("DegradedReasons = %v, want %v", st.DegradedReasons, wantReasons)
+	}
+
+	t4 := t3.Add(5 * time.Second)
+	err = store.UpdateCustomState(t4, "sighup", true, false, true, map[string]FileReloadStatus{
+		"force_cn.txt": {State: FileStateOK},
+		"hosts.txt":    {State: FileStateOK},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordRuleUpdate(t4.Add(time.Second), "download failed via socks5://bob:RULEPASS@198.51.100.7:1080"); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Healthy || st.State != StateHealthy {
+		t.Fatalf("rule update error must not mark DNS unhealthy, got healthy=%v state=%q reasons=%v", st.Healthy, st.State, st.DegradedReasons)
+	}
+	if st.LastRuleError == "" || strings.Contains(st.LastRuleError, "RULEPASS") {
+		t.Fatalf("expected redacted LastRuleError, got %q", st.LastRuleError)
+	}
+	if st.LastReloadTrigger != "sighup" || st.LastReloadAt == "" {
+		t.Fatalf("expected sighup LastReloadTrigger and LastReloadAt, got %q / %q", st.LastReloadTrigger, st.LastReloadAt)
+	}
+
+	if err := store.RecordRuleUpdate(t4.Add(2*time.Second), ""); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastRuleError != "" {
+		t.Fatalf("expected LastRuleError cleared on clean rule update, got %q", st.LastRuleError)
+	}
+
+	encoded, err := st.FormatJSON()
+	if err != nil {
+		t.Fatalf("FormatJSON failed: %v", err)
+	}
+	var roundTrip RuntimeStatus
+	if err := json.Unmarshal(encoded, &roundTrip); err != nil {
+		t.Fatalf("FormatJSON output invalid JSON: %v", err)
+	}
+}
+
+func TestStatusStoreLKGFallbackRecovery(t *testing.T) {
+	runDir := t.TempDir()
+	store := newStatusStore(runDir, render.RenderedPaths{
+		BootMode:  BootModeLKGFallback,
+		LKGReason: "parse failed for https://alice:LKGSECRET@dns.example/tok-123",
+		LKGFiles:  []string{"unbound_custom.conf", "hosts.txt"},
+	}, 9001, false, nil)
+
+	t0 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	if err := store.InitAndWrite(t0, 9002, 9003); err != nil {
+		t.Fatal(err)
+	}
+	st, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Healthy || st.State != StateDegraded || st.BootMode != BootModeLKGFallback || !st.LKGActive {
+		t.Fatalf("unexpected LKG boot status: %+v", st)
+	}
+	if !slices.Equal(st.DegradedReasons, []string{"lkg_fallback"}) {
+		t.Fatalf("DegradedReasons = %v, want [lkg_fallback]", st.DegradedReasons)
+	}
+	if !slices.Equal(st.LKGFiles, []string{"hosts.txt", "unbound_custom.conf"}) {
+		t.Fatalf("expected sorted LKGFiles, got %v", st.LKGFiles)
+	}
+	if strings.Contains(st.LKGReason, "LKGSECRET") || strings.Contains(st.LKGReason, "tok-123") {
+		t.Fatalf("LKGReason leaked secret: %q", st.LKGReason)
+	}
+
+	if err := store.UpdateCustomState(t0.Add(time.Second), "sighup", false, false, false, map[string]FileReloadStatus{
+		"hosts.txt": {State: FileStateRejected, Error: "still bad"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Healthy || !st.LKGActive {
+		t.Fatalf("LKGActive must stay true while disk differs: %+v", st)
+	}
+
+	if err := store.UpdateCustomState(t0.Add(2*time.Second), "sighup", true, true, true, map[string]FileReloadStatus{
+		"hosts.txt": {State: FileStateOK},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Healthy || !st.LKGActive {
+		t.Fatalf("LKGActive must stay true while oxiSyncPending is true: %+v", st)
+	}
+
+	if err := store.UpdateCustomState(t0.Add(3*time.Second), "sighup", true, false, true, map[string]FileReloadStatus{
+		"hosts.txt":           {State: FileStateOK},
+		"unbound_custom.conf": {State: FileStateOK},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Healthy || st.State != StateHealthy || st.LKGActive {
+		t.Fatalf("expected LKG recovery to healthy with LKGActive=false, got %+v", st)
+	}
+	if st.BootMode != BootModeLKGFallback {
+		t.Fatalf("BootMode must preserve audit history %q, got %q", BootModeLKGFallback, st.BootMode)
+	}
+	if len(st.DegradedReasons) != 0 {
+		t.Fatalf("expected zero DegradedReasons after recovery, got %v", st.DegradedReasons)
+	}
+}
+
+func TestReadRuntimeStatusErrors(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := ReadRuntimeStatus(dir); err == nil {
+		t.Fatalf("expected error reading missing status.json")
+	}
+	if err := os.WriteFile(StatusFilePath(dir), []byte("{not-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRuntimeStatus(dir); err == nil {
+		t.Fatalf("expected error parsing invalid status.json")
+	}
+	if err := os.WriteFile(StatusFilePath(dir), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRuntimeStatus(dir); err == nil {
+		t.Fatalf("expected error parsing empty status.json without state")
+	}
+}
+
+func TestCustomWatcherUnreadableFileDegradesAndRecoversStatus(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	runDir := filepath.Join(tmp, "run")
+	stagedDir := filepath.Join(runDir, "custom")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stagedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostsPath := filepath.Join(customDir, "hosts.txt")
+	orig := []byte("192.0.2.10 ok.lan\n")
+	if err := os.WriteFile(hostsPath, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "hosts.txt"), orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		UseHosts:    true,
+		WatchCustom: true,
+		Paths: config.Paths{
+			CustomDir: customDir,
+			RunDir:    runDir,
+		},
+	}
+	paths := render.RenderedPaths{
+		StagedDir: stagedDir,
+		BootMode:  BootModeNormal,
+	}
+	store := newStatusStore(runDir, paths, os.Getpid(), true, io.Discard)
+	if err := store.InitAndWrite(time.Now().UTC(), 100, 101); err != nil {
+		t.Fatal(err)
+	}
+	sup := New(cfg, paths, io.Discard)
+	sup.WatchDebounce = time.Millisecond
+	w := newCustomWatcher(sup, io.Discard, nil, "127.0.0.1:5301", nil, nil, nil, true, nil, nil, store)
+
+	if err := os.Remove(hostsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(hostsPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.runPass(context.Background(), "watch", false)
+
+	st, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Healthy || st.State != StateDegraded {
+		t.Fatalf("expected degraded status on unreadable hosts.txt, got %+v", st)
+	}
+	if st.CustomFiles["hosts.txt"].State != FileStateRetryPending || st.CustomFiles["hosts.txt"].Error == "" {
+		t.Fatalf("expected hosts.txt retry_pending with error, got %+v", st.CustomFiles["hosts.txt"])
+	}
+
+	if err := os.Remove(hostsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hostsPath, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.runPass(context.Background(), "watch", false)
+
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Healthy || st.State != StateHealthy {
+		t.Fatalf("expected healthy status after hosts.txt became readable again, got %+v", st)
+	}
+	if st.CustomFiles["hosts.txt"].State != FileStateOK || st.CustomFiles["hosts.txt"].Error != "" {
+		t.Fatalf("expected hosts.txt ok with empty error, got %+v", st.CustomFiles["hosts.txt"])
+	}
+}
+
+func TestPrepareForRunRemovesStaleStatusJSON(t *testing.T) {
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := StatusFilePath(runDir)
+	if err := os.WriteFile(stale, []byte(`{"healthy":true,"state":"healthy","controller_pid":1}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		Paths: config.Paths{
+			DataDir:   filepath.Join(tmp, "data"),
+			CustomDir: filepath.Join(tmp, "data", "custom"),
+			RulesDir:  filepath.Join(tmp, "data", "rules"),
+			CacheDir:  filepath.Join(tmp, "data", "cache"),
+			RunDir:    runDir,
+		},
+	}
+	_, _ = render.PrepareForRun(context.Background(), cfg, true, io.Discard)
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("expected stale status.json removed by PrepareForRun, stat err=%v", err)
+	}
+}

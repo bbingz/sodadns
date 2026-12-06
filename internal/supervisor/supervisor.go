@@ -58,6 +58,7 @@ type Supervisor struct {
 	WatchDebounce     time.Duration
 	ReloadTimeout     time.Duration
 	ReloadSettle      time.Duration
+	ReloadTrigger     <-chan struct{}
 	RuleUpdateTrigger <-chan struct{}
 }
 
@@ -126,17 +127,23 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 	var (
 		apiMu           sync.Mutex
+		status          *statusStore
 		watcher         *customWatcher
 		updater         *ruleUpdater
 		bgCancel        context.CancelFunc
 		watchDone       chan struct{}
 		ruleDone        chan struct{}
+		customSigCh     chan os.Signal
 		ruleSigCh       chan os.Signal
 		sighupUnboundCh chan controlReq
 		restartOxiCh    chan controlReq
 		checkOxiAliveCh chan controlReq
 	)
-	hasWatcher := s.cfg.WatchCustom && s.cfg.Paths.CustomDir != ""
+	if s.cfg.Paths.RunDir != "" {
+		_ = os.Remove(StatusFilePath(s.cfg.Paths.RunDir))
+		status = newStatusStore(s.cfg.Paths.RunDir, s.paths, os.Getpid(), s.cfg.WatchCustom, logOut)
+	}
+	hasWatcher := s.cfg.Paths.CustomDir != ""
 	hasRuleUpdater := s.cfg.CNAuto && s.cfg.Paths.RulesDir != ""
 	if hasWatcher || hasRuleUpdater {
 		restartOxiCh = make(chan controlReq)
@@ -144,13 +151,17 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 	if hasWatcher {
 		sighupUnboundCh = make(chan controlReq)
-		watcher = newCustomWatcher(s, logOut, &apiMu, unboundAddr, sighupUnboundCh, restartOxiCh, checkOxiAliveCh)
+		customSigCh = make(chan os.Signal, 1)
+		signal.Notify(customSigCh, syscall.SIGHUP)
+		defer signal.Stop(customSigCh)
+		watcher = newCustomWatcher(s, logOut, &apiMu, unboundAddr, sighupUnboundCh, restartOxiCh, checkOxiAliveCh, s.cfg.WatchCustom, customSigCh, s.ReloadTrigger, status)
 	}
 	if hasRuleUpdater {
 		ruleSigCh = make(chan os.Signal, 1)
 		signal.Notify(ruleSigCh, syscall.SIGUSR1)
 		defer signal.Stop(ruleSigCh)
 		updater = newRuleUpdater(s.cfg, logOut, &apiMu, s.reloadTimeout(), restartOxiCh, ruleSigCh, s.RuleUpdateTrigger)
+		updater.status = status
 	}
 
 	oxidns, err := s.startAndVerifyOxiDNS(ctx, logOut)
@@ -168,6 +179,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		return fmt.Errorf("supervisor: start oxidns: %w", err)
 	}
 	logf("started oxidns (pid=%d)", oxidns.pid())
+	_ = status.InitAndWrite(time.Now().UTC(), unbound.pid(), oxidns.pid())
 
 	if watcher != nil || updater != nil {
 		var bgCtx context.Context
@@ -178,7 +190,11 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				defer close(watchDone)
 				watcher.run(bgCtx)
 			}()
-			logf("watching custom rules in %s (interval=%s)", s.cfg.Paths.CustomDir, s.watchInterval())
+			if s.cfg.WatchCustom {
+				logf("watching custom rules in %s (interval=%s, trigger=SIGHUP)", s.cfg.Paths.CustomDir, s.watchInterval())
+			} else {
+				logf("custom rule polling disabled (trigger=SIGHUP) for %s", s.cfg.Paths.CustomDir)
+			}
 		}
 		if updater != nil {
 			ruleDone = make(chan struct{})
@@ -191,6 +207,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 
 	stopBackground := func() {
+		if customSigCh != nil {
+			signal.Stop(customSigCh)
+		}
 		if ruleSigCh != nil {
 			signal.Stop(ruleSigCh)
 		}
@@ -288,6 +307,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			if startErr == nil {
 				oxidns = next
 				logf("restarted oxidns (pid=%d)", oxidns.pid())
+				_ = status.SetOxiDNSPID(time.Now().UTC(), oxidns.pid())
 				req.reply <- nil
 				continue
 			}
@@ -304,6 +324,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				if retryErr == nil {
 					oxidns = retried
 					logf("restarted oxidns on retry (pid=%d)", oxidns.pid())
+					_ = status.SetOxiDNSPID(time.Now().UTC(), oxidns.pid())
 					req.reply <- nil
 					continue
 				}
@@ -341,6 +362,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			}
 			oxidns = recovered
 			logf("rolled back oxidns (pid=%d) to previous config", oxidns.pid())
+			_ = status.SetOxiDNSPID(time.Now().UTC(), oxidns.pid())
 			req.reply <- &render.ValidationFailureError{Err: startErr}
 		}
 	}

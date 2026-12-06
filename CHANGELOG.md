@@ -2,6 +2,22 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-05 (Runtime status.json, sodadns status CLI, and SIGHUP manual reload, Closes #4)
+
+- **Boot Mode & LKG Fallback Metadata (`internal/render/files.go`, `internal/render/render_test.go`)**:
+  - Extended `RenderedPaths` with backward-compatible `BootMode` (`"normal"` / `"lkg_fallback"`), `LKGReason` (redacted via `config.RedactSecretsInText`), and sorted `LKGFiles` populated by `PrepareForRun` on LKG fallback boots.
+- **Atomic Runtime Status & SIGHUP Reload (`internal/supervisor/status.go`, `internal/supervisor/status_test.go`, `internal/supervisor/watch.go`, `internal/supervisor/supervisor.go`, `internal/supervisor/rules_updater.go`, `internal/supervisor/supervisor_test.go`)**:
+  - Added thread-safe `statusStore` atomically writing redacted `0644` JSON to `${RUN_DIR}/status.json` (`RuntimeStatus`, `FileReloadStatus`, `StatusFilePath`, `ReadRuntimeStatus`, `FormatText`, `FormatJSON`) with zero steady-state disk churn on idle `WATCH_CUSTOM=yes` ticks.
+  - Updated `Supervisor.Run` to emit initial `status.json` after Unbound + OxiDNS readiness, update `OxiDNSPID` across all restart/retry/rollback paths, keep `customWatcher` active for `SIGHUP` (and test `ReloadTrigger`) even when `WATCH_CUSTOM=no` (disabling periodic polling while handling immediate non-debounced reload passes and clearing retry backoff on `SIGHUP`), reconcile reverted custom files back to `"ok"`, recover `lkg_active` to `false` once all active files match disk with zero errors while preserving `boot_mode: "lkg_fallback"` for audit history, and record redacted rule update outcomes via `RecordRuleUpdate`.
+- **CLI Status Subcommand (`cmd/sodadns/main.go`, `cmd/sodadns/main_test.go`)**:
+  - Added `sodadns status [--json] [--run-dir <dir>]` (defaulting to `RUN_DIR` env or `/run/sodadns`), checking controller PID liveness (`syscall.Kill(pid, 0)` `ESRCH` -> `controller_not_running`) and returning exit `0` when healthy or exit `1` when degraded or unavailable.
+- **E2E & Documentation (`scripts/live-e2e.sh`, `README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Added Stage 20 (`20/20`) to `scripts/live-e2e.sh` verifying `status.json`, `sodadns status --json`, `SIGHUP` rejection & recovery under `WATCH_CUSTOM=no`, dead controller PID detection, and LKG fallback degraded status + `SIGHUP` recovery.
+  - Updated `README.md` and `README.zh-CN.md` to document `${RUN_DIR}/status.json`, `sodadns status [--json] [--run-dir ...]`, `SIGHUP` manual custom-file reload, and the 20-stage E2E suite.
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on all 63 embedded `<<'PY'` blocks in `scripts/live-e2e.sh` + Markdown link/anchor verification PASS.
+  - `CHECKS_NOT_RUN`: Local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; verified by GitHub Actions CI `live-e2e` on PR).
+
 ## 2026-12-05 (Multi-address LISTEN_ADDR binding, Closes #3)
 
 - **Multi-Address Parsing & Canonical Accessors (`internal/config/config.go`, `internal/config/config_test.go`)**:
