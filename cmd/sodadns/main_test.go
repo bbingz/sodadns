@@ -257,6 +257,38 @@ func TestLoadProbeDefaults(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("cnauto_overseas_domain_default", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+			set  bool
+			want string
+		}{
+			{name: "unset", set: false, want: probe.DefaultOverseasDomain},
+			{name: "yes", raw: "yes", set: true, want: probe.DefaultOverseasDomain},
+			{name: "true", raw: "true", set: true, want: probe.DefaultOverseasDomain},
+			{name: "one", raw: "1", set: true, want: probe.DefaultOverseasDomain},
+			{name: "on_upper", raw: " ON ", set: true, want: probe.DefaultOverseasDomain},
+			{name: "no", raw: "no", set: true, want: ""},
+			{name: "false", raw: "false", set: true, want: ""},
+			{name: "zero", raw: "0", set: true, want: ""},
+			{name: "off_upper", raw: " OFF ", set: true, want: ""},
+			{name: "invalid", raw: "maybe", set: true, want: probe.DefaultOverseasDomain},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("CNAUTO", tc.raw)
+				if !tc.set {
+					_ = os.Unsetenv("CNAUTO")
+				}
+				got := loadProbeDefaults().OverseasDomain
+				if got != tc.want {
+					t.Errorf("CNAUTO=%q (set=%v) -> OverseasDomain=%q, want %q", tc.raw, tc.set, got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestRenderSubcommand(t *testing.T) {
@@ -719,6 +751,7 @@ esac
 func TestTestSubcommand(t *testing.T) {
 	var returnAAAA atomic.Bool
 	var dnssecPassNoError atomic.Bool
+	var targetDNSSECLeakNoError atomic.Bool
 	unboundSrv := startMockDNS(t, false, func(qname string, qtype probe.QType, req []byte) []byte {
 		if qname == "localhost" && qtype == probe.TypeA {
 			return buildDNSReply(req, probe.RcodeNoError, []mockRR{{
@@ -768,7 +801,7 @@ func TestTestSubcommand(t *testing.T) {
 					rdata: []byte{198, 51, 100, 42},
 				}})
 			case "dnssec-failed.org", "bad.dnssec.test":
-				if dnssecPassNoError.Load() {
+				if dnssecPassNoError.Load() || targetDNSSECLeakNoError.Load() {
 					return buildDNSReply(req, probe.RcodeNoError, []mockRR{{
 						qtype: probe.TypeA,
 						ttl:   60,
@@ -961,6 +994,171 @@ func TestTestSubcommand(t *testing.T) {
 		code := runCLI([]string{"test", "--quick"}, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("expected exit 0 despite unrelated invalid SOCKS5, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("cnauto_no_skips_overseas_by_default_and_flag_overrides", func(t *testing.T) {
+		t.Setenv("CNAUTO", "no")
+
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"test",
+			"--cn-domain", "cn.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("CNAUTO=no test expected exit 0, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		if strings.Contains(stdout.String(), "overseas_resolution") {
+			t.Fatalf("expected overseas_resolution skipped when CNAUTO=no, got:\n%s", stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{
+			"test",
+			"--cn-domain", "cn.test",
+			"--overseas-domain", "overseas.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("CNAUTO=no with explicit --overseas-domain expected exit 0, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "[PASS] overseas_resolution") {
+			t.Fatalf("expected overseas_resolution when explicitly overridden, got:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("json_output_pass_fail_and_dnssec_e2e_split", func(t *testing.T) {
+		type jsonEnvelope struct {
+			Passed      bool                `json:"passed"`
+			PassedCount int                 `json:"passed_count"`
+			TotalCount  int                 `json:"total_count"`
+			Checks      []probe.CheckResult `json:"checks"`
+		}
+		findJSONCheck := func(t *testing.T, env jsonEnvelope, name string) probe.CheckResult {
+			t.Helper()
+			for _, c := range env.Checks {
+				if c.Name == name {
+					return c
+				}
+			}
+			t.Fatalf("check %q missing from JSON report: %+v", name, env.Checks)
+			return probe.CheckResult{}
+		}
+
+		t.Setenv("CNAUTO", "yes")
+		t.Setenv("DNSSEC", "no")
+
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"test",
+			"--json",
+			"--cn-domain", "cn.test",
+			"--overseas-domain", "overseas.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("test --json passing run expected exit 0, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		var passEnv jsonEnvelope
+		if err := json.Unmarshal(stdout.Bytes(), &passEnv); err != nil {
+			t.Fatalf("unmarshal passing json: %v\n%s", err, stdout.String())
+		}
+		if !passEnv.Passed || passEnv.TotalCount == 0 || passEnv.PassedCount != passEnv.TotalCount {
+			t.Fatalf("unexpected passing json envelope: %+v", passEnv)
+		}
+		if !strings.Contains(stdout.String(), `"latency_ns"`) {
+			t.Fatalf("expected latency_ns field in JSON output:\n%s", stdout.String())
+		}
+		for _, want := range []string{"unbound_alive", "cn_resolution", "overseas_resolution", "negative_cache_fastpath", "ipv6_policy", "https_qtype_policy", "tcp_listener"} {
+			if c := findJSONCheck(t, passEnv, want); !c.Passed {
+				t.Fatalf("expected %s passed in JSON output, got %+v", want, c)
+			}
+		}
+
+		returnAAAA.Store(true)
+		defer returnAAAA.Store(false)
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{
+			"test",
+			"--json",
+			"--cn-domain", "cn.test",
+			"--overseas-domain", "overseas.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("test --json failing run expected exit 1, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		var failEnv jsonEnvelope
+		if err := json.Unmarshal(stdout.Bytes(), &failEnv); err != nil {
+			t.Fatalf("unmarshal failing json: %v\n%s", err, stdout.String())
+		}
+		if failEnv.Passed || failEnv.PassedCount != failEnv.TotalCount-1 {
+			t.Fatalf("unexpected failing json envelope: %+v", failEnv)
+		}
+		if c := findJSONCheck(t, failEnv, "ipv6_policy"); c.Passed {
+			t.Fatalf("expected ipv6_policy failed in JSON output, got %+v", c)
+		}
+		returnAAAA.Store(false)
+
+		t.Setenv("DNSSEC", "yes")
+		dnssecPassNoError.Store(false)
+		targetDNSSECLeakNoError.Store(true)
+		defer targetDNSSECLeakNoError.Store(false)
+
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{
+			"test",
+			"--json",
+			"--cn-domain", "cn.test",
+			"--overseas-domain", "overseas.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("DNSSEC target leak expected exit 1, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		var leakEnv jsonEnvelope
+		if err := json.Unmarshal(stdout.Bytes(), &leakEnv); err != nil {
+			t.Fatalf("unmarshal dnssec leak json: %v\n%s", err, stdout.String())
+		}
+		if leakEnv.Passed {
+			t.Fatalf("expected passed=false on target DNSSEC leak: %+v", leakEnv)
+		}
+		if c := findJSONCheck(t, leakEnv, "dnssec_validation"); c.Passed || !strings.Contains(c.Detail, "addr="+targetSrv.addr) {
+			t.Fatalf("expected dnssec_validation FAIL against target %s, got %+v", targetSrv.addr, c)
+		}
+		if c := findJSONCheck(t, leakEnv, "unbound_dnssec"); !c.Passed || !strings.Contains(c.Detail, "addr="+unboundSrv.addr) {
+			t.Fatalf("expected unbound_dnssec PASS against unbound %s, got %+v", unboundSrv.addr, c)
+		}
+
+		targetDNSSECLeakNoError.Store(false)
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{
+			"test",
+			"--json",
+			"--cn-domain", "cn.test",
+			"--overseas-domain", "overseas.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("DNSSEC both SERVFAIL expected exit 0, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		var dsPassEnv jsonEnvelope
+		if err := json.Unmarshal(stdout.Bytes(), &dsPassEnv); err != nil {
+			t.Fatalf("unmarshal dnssec pass json: %v\n%s", err, stdout.String())
+		}
+		if !dsPassEnv.Passed || dsPassEnv.PassedCount != dsPassEnv.TotalCount {
+			t.Fatalf("expected all checks passed in DNSSEC JSON run: %+v", dsPassEnv)
+		}
+		if c := findJSONCheck(t, dsPassEnv, "dnssec_validation"); !c.Passed || !strings.Contains(c.Detail, "addr="+targetSrv.addr) {
+			t.Fatalf("expected dnssec_validation PASS against target %s, got %+v", targetSrv.addr, c)
+		}
+		if c := findJSONCheck(t, dsPassEnv, "unbound_dnssec"); !c.Passed || !strings.Contains(c.Detail, "addr="+unboundSrv.addr) {
+			t.Fatalf("expected unbound_dnssec PASS against unbound %s, got %+v", unboundSrv.addr, c)
 		}
 	})
 

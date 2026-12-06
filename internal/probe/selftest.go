@@ -2,7 +2,9 @@ package probe
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 	"time"
@@ -40,15 +42,41 @@ func DefaultSelfTestOptions(targetAddr string) SelfTestOptions {
 }
 
 type CheckResult struct {
-	Name    string
-	Passed  bool
-	Latency time.Duration
-	Detail  string
+	Name    string        `json:"name"`
+	Passed  bool          `json:"passed"`
+	Latency time.Duration `json:"latency_ns"`
+	Detail  string        `json:"detail"`
 }
 
 type SelfTestReport struct {
-	Passed bool
-	Checks []CheckResult
+	Passed bool          `json:"passed"`
+	Checks []CheckResult `json:"checks"`
+}
+
+type selfTestJSONReport struct {
+	Passed      bool          `json:"passed"`
+	PassedCount int           `json:"passed_count"`
+	TotalCount  int           `json:"total_count"`
+	Checks      []CheckResult `json:"checks"`
+}
+
+func (r SelfTestReport) FormatJSON() ([]byte, error) {
+	checks := r.Checks
+	if checks == nil {
+		checks = []CheckResult{}
+	}
+	passedCount := 0
+	for _, c := range checks {
+		if c.Passed {
+			passedCount++
+		}
+	}
+	return json.MarshalIndent(selfTestJSONReport{
+		Passed:      r.Passed,
+		PassedCount: passedCount,
+		TotalCount:  len(checks),
+		Checks:      checks,
+	}, "", "  ")
 }
 
 func (r SelfTestReport) FormatText() string {
@@ -131,11 +159,10 @@ func RunSelfTest(ctx context.Context, opts SelfTestOptions) SelfTestReport {
 		checks = append(checks, checkBlockedQType(ctx, "https_qtype_policy", targetAddr, cnDomain, TypeHTTPS, timeout))
 	}
 	if dnssecBadDomain != "" {
-		dnssecTarget := targetAddr
-		if unboundAddr != "" {
-			dnssecTarget = unboundAddr
+		checks = append(checks, checkDNSSECValidation(ctx, "dnssec_validation", targetAddr, dnssecBadDomain, timeout))
+		if unboundAddr != "" && !sameEndpoint(unboundAddr, targetAddr) {
+			checks = append(checks, checkDNSSECValidation(ctx, "unbound_dnssec", unboundAddr, dnssecBadDomain, timeout))
 		}
-		checks = append(checks, checkDNSSECValidation(ctx, dnssecTarget, dnssecBadDomain, timeout))
 	}
 	checks = append(checks, checkTCPListener(ctx, targetAddr, cnDomain, timeout))
 
@@ -343,22 +370,22 @@ func checkBlockedQType(ctx context.Context, name, targetAddr, domain string, qty
 	}
 }
 
-func checkDNSSECValidation(ctx context.Context, targetAddr, domain string, timeout time.Duration) CheckResult {
-	res, err := exchangeUDPWithTimeout(ctx, targetAddr, domain, TypeA, timeout)
+func checkDNSSECValidation(ctx context.Context, name, addr, domain string, timeout time.Duration) CheckResult {
+	res, err := exchangeUDPWithTimeout(ctx, addr, domain, TypeA, timeout)
 	if err != nil {
 		return CheckResult{
-			Name:   "dnssec_validation",
+			Name:   name,
 			Passed: false,
-			Detail: fmt.Sprintf("query %s A failed: %v", domain, err),
+			Detail: fmt.Sprintf("addr=%s query %s A failed: %v", addr, domain, err),
 		}
 	}
 	passed := res.Rcode == RcodeServFail
-	detail := fmt.Sprintf("addr=%s qname=%s rcode=%s answers=%d ips=%s", targetAddr, domain, res.Rcode, res.AnswerCount, formatIPs(res.IPs))
+	detail := fmt.Sprintf("addr=%s qname=%s rcode=%s answers=%d ips=%s", addr, domain, res.Rcode, res.AnswerCount, formatIPs(res.IPs))
 	if !passed {
 		detail += " (expected SERVFAIL)"
 	}
 	return CheckResult{
-		Name:    "dnssec_validation",
+		Name:    name,
 		Passed:  passed,
 		Latency: res.Latency,
 		Detail:  detail,
@@ -381,6 +408,26 @@ func checkTCPListener(ctx context.Context, targetAddr, cnDomain string, timeout 
 		Latency: res.Latency,
 		Detail:  fmt.Sprintf("qname=%s rcode=%s answers=%d ips=%s", cnDomain, res.Rcode, res.AnswerCount, formatIPs(res.IPs)),
 	}
+}
+
+func sameEndpoint(a, b string) bool {
+	return normalizeEndpoint(a) == normalizeEndpoint(b)
+}
+
+func normalizeEndpoint(raw string) string {
+	s := strings.TrimSpace(raw)
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return strings.ToLower(s)
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return net.JoinHostPort(ip.Unmap().String(), port)
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func formatIPs(ips []netip.Addr) string {

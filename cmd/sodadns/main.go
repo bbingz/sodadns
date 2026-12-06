@@ -313,6 +313,7 @@ func runTest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	var (
 		quick              bool
+		emitJSON           bool
 		target             string
 		unboundAddr        string
 		cnDomain           string
@@ -326,10 +327,11 @@ func runTest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	)
 
 	fs.BoolVar(&quick, "quick", false, "run quick health checks suitable for container HEALTHCHECK")
+	fs.BoolVar(&emitJSON, "json", false, "emit JSON report instead of human-readable text")
 	fs.StringVar(&target, "target", defaultTarget, "target DNS server host:port")
 	fs.StringVar(&unboundAddr, "unbound", defaultUnbound, "Unbound host:port (pass empty string to skip)")
 	fs.StringVar(&cnDomain, "cn-domain", probe.DefaultCNDomain, "domain used for CN and listener checks")
-	fs.StringVar(&overseasDomain, "overseas-domain", probe.DefaultOverseasDomain, "domain used for overseas check (pass empty string to skip)")
+	fs.StringVar(&overseasDomain, "overseas-domain", defaults.OverseasDomain, "domain used for overseas check (empty skips; defaults to empty when CNAUTO=no)")
 	fs.StringVar(&nxDomain, "nx-domain", "", "domain used for negative-cache check (default: auto nonce)")
 	fs.StringVar(&dnssecBadDomain, "dnssec-bad-domain", defaults.DNSSECBadDomain, "domain expected to SERVFAIL under DNSSEC (pass empty string to skip)")
 	fs.DurationVar(&timeout, "timeout", probe.DefaultSelfTestTimeout, "per-query timeout")
@@ -376,7 +378,16 @@ func runTest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		Timeout:            timeout,
 		NegCacheMaxLatency: negMax,
 	})
-	fmt.Fprint(stdout, report.FormatText())
+	if emitJSON {
+		data, err := report.FormatJSON()
+		if err != nil {
+			fmt.Fprintf(stderr, "sodadns test: format json: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "%s\n", data)
+	} else {
+		fmt.Fprint(stdout, report.FormatText())
+	}
 	if !report.Passed {
 		return 1
 	}
@@ -507,6 +518,7 @@ type probeDefaults struct {
 	UnboundPort        int
 	ExpectIPv6Blocked  bool
 	ExpectHTTPSBlocked bool
+	OverseasDomain     string
 	DNSSECBadDomain    string
 }
 
@@ -517,6 +529,7 @@ func loadProbeDefaults() probeDefaults {
 		UnboundPort:        5301,
 		ExpectIPv6Blocked:  true,
 		ExpectHTTPSBlocked: true,
+		OverseasDomain:     probe.DefaultOverseasDomain,
 	}
 	if raw, ok := os.LookupEnv("LISTEN_ADDR"); ok {
 		if addrs, err := config.ParseListenAddrs(raw); err == nil && len(addrs) > 0 {
@@ -554,6 +567,14 @@ func loadProbeDefaults() probeDefaults {
 			defaults.ExpectHTTPSBlocked = true
 		case "no", "false", "0", "off":
 			defaults.ExpectHTTPSBlocked = false
+		}
+	}
+	if raw, ok := os.LookupEnv("CNAUTO"); ok {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "yes", "true", "1", "on":
+			defaults.OverseasDomain = probe.DefaultOverseasDomain
+		case "no", "false", "0", "off":
+			defaults.OverseasDomain = ""
 		}
 	}
 	if raw, ok := os.LookupEnv("DNSSEC"); ok {

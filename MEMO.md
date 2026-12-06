@@ -2,6 +2,11 @@
 
 ## Changelog Memo
 
+### 2026-12-06
+
+- [新增] 完成 Issue #5（PR-5，Closes #5）：为 `probe.CheckResult` / `SelfTestReport` 补充 JSON 标签与 `FormatJSON()`（含 `passed_count`/`total_count` 与空切片非 null 序列化）；`RunSelfTest` 在开启 DNSSEC 校验时同时执行端到端 `dnssec_validation`（`--target`）与直连 `unbound_dnssec`（`--unbound` 不同地址时），并在错误路径附带 `addr=`；`sodadns test` 新增 `--json` 输出并按 `CNAUTO=no` 默认跳过 `overseas_resolution`（显式 `--overseas-domain` 可覆盖）；`scripts/live-e2e.sh` 扩展至 23 阶段（升级 Stage 12 离线 DNSSEC 失败封闭与 `test --json`，新增 Stage 21 `CACHE_PERSIST=yes` 落盘与重启恢复、Stage 22 RFC 1928/1929 认证 `SOCKS5` + TCP 上游、Stage 23 `API_USER`/`API_PASS` Basic Auth 与认证热重载），同步更新中英文 README。详见 [CHANGELOG.md](./CHANGELOG.md)。
+- [验证] `go test -race -count=1 ./...` 5 包全过、`HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 通过（含 `shellcheck` 零告警）、`scripts/live-e2e.sh` 全部 77 个嵌入 `<<'PY'` 块 `ast.parse` 100% 通过、提取实跑 `mock_socks5.py` + `mock_overseas_dns.py`（TCP 与 `dnssec_unsigned` + 本地真实 `unbound` 校验）及文档链接/模板检查全部通过；完整 `./scripts/live-e2e.sh` 留待 CI（本地无 `oxidns` 二进制）。详见 [CHANGELOG.md](./CHANGELOG.md)。
+
 ### 2026-12-05
 
 - [新增] 完成 Issue #4（PR-4，Closes #4）：扩展 `RenderedPaths` 记录启动模式与脱敏 LKG 回退元数据；在 `supervisor` 新增原子持久化（`0644`、全链路脱敏、空转零落盘）的 `${RUN_DIR}/status.json` 状态模型，新增 `sodadns status [--json] [--run-dir <dir>]` 子命令（检查主控 PID 存活，降级/LKG 回退/校验失败时返回非零退出码），并在 `sodadns run` 常驻处理 `SIGHUP` 立即触发暂存校验重载（即使 `WATCH_CUSTOM=no` 也可用，修复或回退错误文件后自动恢复健康态）；同步新增 `live-e2e.sh` Stage 20（20/20）与中英文 README。详见 [CHANGELOG.md](./CHANGELOG.md)。
