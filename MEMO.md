@@ -5,7 +5,7 @@
 ### 2026-12-06
 
 - [新增] 完成 Issue #5（PR-5，Closes #5）：为 `probe.CheckResult` / `SelfTestReport` 补充 JSON 标签与 `FormatJSON()`（含 `passed_count`/`total_count` 与空切片非 null 序列化）；`RunSelfTest` 在开启 DNSSEC 校验时同时执行端到端 `dnssec_validation`（`--target`）与直连 `unbound_dnssec`（`--unbound` 不同地址时），并在错误路径附带 `addr=`；`sodadns test` 新增 `--json` 输出并按 `CNAUTO=no` 默认跳过 `overseas_resolution`（显式 `--overseas-domain` 可覆盖）；`scripts/live-e2e.sh` 扩展至 23 阶段（升级 Stage 12 离线 DNSSEC 失败封闭与 `test --json`，新增 Stage 21 `CACHE_PERSIST=yes` 落盘与重启恢复、Stage 22 RFC 1928/1929 认证 `SOCKS5` + TCP 上游、Stage 23 `API_USER`/`API_PASS` Basic Auth 与认证热重载），同步更新中英文 README。详见 [CHANGELOG.md](./CHANGELOG.md)。
-- [验证] `go test -race -count=1 ./...` 5 包全过、`HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 通过（含 `shellcheck` 零告警）、`scripts/live-e2e.sh` 全部 77 个嵌入 `<<'PY'` 块 `ast.parse` 100% 通过、提取实跑 `mock_socks5.py` + `mock_overseas_dns.py`（TCP 与 `dnssec_unsigned` + 本地真实 `unbound` 校验）及文档链接/模板检查全部通过；完整 `./scripts/live-e2e.sh` 留待 CI（本地无 `oxidns` 二进制）。详见 [CHANGELOG.md](./CHANGELOG.md)。
+- [验证] `go test -race -count=1 ./...` 5 包全过、`HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 通过（含 `shellcheck` 零告警）、`scripts/live-e2e.sh` 全部 77 个嵌入 `<<'PY'` 块 `ast.parse` 100% 通过、提取实跑 `mock_socks5.py` + `mock_overseas_dns.py`（TCP 模式）及文档链接/模板检查全部通过；完整 23 阶段 `./scripts/live-e2e.sh`（含 Stage 12 `dnssec_unsigned` 对接真实 `unbound` + `oxidns`）留待 CI（本地无 `oxidns` 二进制）。详见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ### 2026-12-05
 

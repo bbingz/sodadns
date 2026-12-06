@@ -15,8 +15,8 @@ All notable changes to SodaDNS are documented in reverse chronological order.
   - Added Stage 21 (`21/23`, `CACHE_PERSIST=yes` clean shutdown dump and restart restore with unreachable upstream), Stage 22 (`22/23`, RFC 1928/1929 authenticated `SOCKS5` proxy + TCP overseas upstream and secret redaction), and Stage 23 (`23/23`, `API_USER`/`API_PASS` Basic Auth enforcement and authenticated `WATCH_CUSTOM=yes` hot-reload with `status.json` verification).
   - Updated `README.md` and `README.zh-CN.md` to document `sodadns test --json`, `CNAUTO=no` overseas skip behavior, dual DNSSEC checks, and the 23-stage E2E suite.
 - **Verification Evidence**:
-  - `CHECKS_RUN`: `go test -race -count=1 ./...` 5/5 PASS; `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on all `77/77` embedded `<<'PY'` blocks in `scripts/live-e2e.sh`; live extracted harness smoke test exercising `mock_socks5.py` + `mock_overseas_dns.py` (`tcp` mode + `dnssec_unsigned` mode against real local `unbound`); Markdown links/anchors and GitHub templates schema verification PASS.
-  - `CHECKS_NOT_RUN`: Full local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; verified by GitHub Actions CI `live-e2e` on PR).
+  - `CHECKS_RUN`: `go test -race -count=1 ./...` 5/5 PASS; `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on all `77/77` embedded `<<'PY'` blocks in `scripts/live-e2e.sh`; live extracted harness smoke test exercising `mock_socks5.py` + `mock_overseas_dns.py` (`tcp` mode); Markdown links/anchors and GitHub templates schema verification PASS.
+  - `CHECKS_NOT_RUN`: Full local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; full 23-stage suite including Stage 12 `dnssec_unsigned` against real `unbound` + `oxidns` verified by GitHub Actions CI `live-e2e` on PR).
 
 ## 2026-12-05 (Runtime status.json, sodadns status CLI, and SIGHUP manual reload, Closes #4)
 
@@ -31,7 +31,7 @@ All notable changes to SodaDNS are documented in reverse chronological order.
   - Added Stage 20 (`20/20`) to `scripts/live-e2e.sh` verifying `status.json`, `sodadns status --json`, `SIGHUP` rejection & recovery under `WATCH_CUSTOM=no`, dead controller PID detection, and LKG fallback degraded status + `SIGHUP` recovery.
   - Updated `README.md` and `README.zh-CN.md` to document `${RUN_DIR}/status.json`, `sodadns status [--json] [--run-dir ...]`, `SIGHUP` manual custom-file reload, and the 20-stage E2E suite.
 - **Verification Evidence**:
-  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on all 63 embedded `<<'PY'` blocks in `scripts/live-e2e.sh` + Markdown link/anchor verification PASS.
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on `53` embedded `<<'PY'` blocks in `scripts/live-e2e.sh` (of `63` total; expanded to `77/77` full-match regex in PR-5) + Markdown link/anchor verification PASS.
   - `CHECKS_NOT_RUN`: Local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; verified by GitHub Actions CI `live-e2e` on PR).
 
 ## 2026-12-05 (Multi-address LISTEN_ADDR binding, Closes #3)
