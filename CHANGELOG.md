@@ -2,6 +2,20 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-06 (README refresh: v0.2.2 descriptions, sanitized live soak telemetry, and EN/zh-CN visual architecture & benchmark diagrams)
+
+- **Visual Diagrams (`docs/assets/*.{svg,png}`)**:
+  - Added editable SVG sources and 1920px retina PNG renders (English + Simplified Chinese pairs) for:
+    - Split-horizon data plane (`docs/assets/architecture-split-horizon.{svg,png}`, `docs/assets/architecture-split-horizon.zh-CN.{svg,png}`)
+    - Deterministic validation guardrail & safe hot-reload / LKG recovery loop (`docs/assets/guardrail-hot-reload.{svg,png}`, `docs/assets/guardrail-hot-reload.zh-CN.{svg,png}`)
+    - Measured container throughput & live production soak telemetry (`docs/assets/performance-benchmarks.{svg,png}`, `docs/assets/performance-benchmarks.zh-CN.{svg,png}`)
+- **Documentation & Data Refresh (`README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Added live GitHub Release and CI badges and updated hero copy and Highlights to reflect `v0.2.2` capabilities (strictly read-only `/data:ro` `render --validate`, Go-supervised verified `.dat` updates with `UPDATE_JITTER`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`, cgroup v2 `memswap_limit`, and boot-time `status.json`).
+  - Replaced ASCII architecture art with embedded PNG diagrams, added the Deterministic Validation Guardrail subsection, and added sanitized 2-hour high-concurrency production soak metrics (424,793 SodaDNS / 1,857,471 frontend queries, `100.00%` `lazy_refresh`, `99.97%` Unbound, `99.96%` SOCKS5 overseas DoH, `58x` expired-repeat `p50` reduction `59.45 ms -> 1.03 ms`, `388.8 MiB` RSS / `0 kB` swap).
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `rsvg-convert` XML/render validation and visual PNG inspection of all 6 diagrams; Markdown links, anchors, image paths, and GitHub templates check PASS; `HYGIENE_CHECK_HISTORY=1` personal-path hygiene check PASS.
+  - `CHECKS_NOT_RUN`: Go unit/race suite (docs and static diagram assets only; zero Go or script code modified).
+
 ## 2026-12-06 (v0.2.2 operational hardening: strictly read-only render --validate, SERVE_EXPIRED_CLIENT_TIMEOUT, cgroup v2 swap prevention, and boot-time status.json custom_files)
 
 - **Strictly Read-Only `sodadns render --validate` (`internal/render/files.go`, `internal/render/render_test.go`, `cmd/sodadns/main.go`, `cmd/sodadns/main_test.go`, `AGENTS.md`)**:

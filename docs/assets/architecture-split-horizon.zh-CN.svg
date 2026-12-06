@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620">
+  <defs>
+    <style>
+      .t-sans { font-family: 'Helvetica Neue', 'Hiragino Sans GB', 'PingFang SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; }
+      .t-mono { font-family: 'Menlo', 'SF Mono', 'Monaco', 'Consolas', monospace; }
+    </style>
+    <linearGradient id="blue-pill-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F0F7FF"/>
+      <stop offset="100%" stop-color="#DCEBFF"/>
+    </linearGradient>
+    <linearGradient id="emerald-pill-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F0FDF7"/>
+      <stop offset="100%" stop-color="#DCFCEB"/>
+    </linearGradient>
+    <linearGradient id="bar-blue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="bar-sky" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="bar-emerald" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="bar-rose" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F87171"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="4" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <filter id="blue-glow" x="-10%" y="-14%" width="120%" height="132%">
+      <feDropShadow dx="0" dy="3" stdDeviation="7" flood-color="#2563EB" flood-opacity="0.16"/>
+    </filter>
+    <marker id="chev-dark" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 2.5 2 L 9.5 6 L 2.5 10" fill="none" stroke="#27272A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="chev-blue" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 2.5 2 L 9.5 6 L 2.5 10" fill="none" stroke="#2563EB" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="chev-muted" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 2.5 2 L 9.5 6 L 2.5 10" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="chev-emerald" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 2.5 2 L 9.5 6 L 2.5 10" fill="none" stroke="#059669" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="chev-rose" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 2.5 2 L 9.5 6 L 2.5 10" fill="none" stroke="#DC2626" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="620" rx="28" fill="#F5F6F8"/>
+  <rect x="16" y="16" width="1168" height="588" rx="24" fill="#FFFFFF" stroke="#E8EAEE" stroke-width="1.2" filter="url(#card-shadow)"/>
+  <text x="44" y="60" class="t-sans" font-size="19" font-weight="600" fill="#18181B">SodaDNS 双引擎分流数据面</text>
+  <rect x="990.0" y="38" width="168.0" height="28" rx="14" fill="#EFF6FF" stroke="#DBEAFE" stroke-width="1"/>
+  <text x="1074.0" y="56.5" text-anchor="middle" class="t-sans" font-size="12" font-weight="500" fill="#1D4ED8">双进程架构 · 零负缓存放大</text>
+  <line x1="44" y1="80" x2="1156" y2="80" stroke="#F1F3F5" stroke-width="1"/>
+  <path d="M 278 294 L 352 294" fill="none" stroke="#27272A" stroke-width="1.6" marker-end="url(#chev-dark)"/>
+  <circle cx="344" cy="294" r="3.5" fill="#2563EB"/>
+  <path d="M 157 338 L 157 412" fill="none" stroke="#DC2626" stroke-width="1.5" stroke-dasharray="2 5" stroke-linecap="round" marker-end="url(#chev-rose)"/>
+  <path d="M 492 236 L 492 172" fill="none" stroke="#2563EB" stroke-width="1.6" marker-end="url(#chev-blue)"/>
+  <path d="M 532 172 L 532 236" fill="none" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="2 5" stroke-linecap="round" marker-end="url(#chev-blue)"/>
+  <path d="M 674 264 L 752 264 Q 768 264 768 248 L 768 166 Q 768 150 784 150 L 856 150" fill="none" stroke="#059669" stroke-width="1.6" marker-end="url(#chev-emerald)"/>
+  <circle cx="683" cy="264" r="3.5" fill="#059669"/>
+  <path d="M 674 308 L 856 308" fill="none" stroke="#2563EB" stroke-width="1.6" marker-end="url(#chev-blue)"/>
+  <circle cx="683" cy="308" r="3.5" fill="#2563EB"/>
+  <path d="M 674 334 L 752 334 Q 768 334 768 350 L 768 440 Q 768 456 784 456 L 856 456" fill="none" stroke="#64748B" stroke-width="1.5" stroke-dasharray="2 5" stroke-linecap="round" marker-end="url(#chev-muted)"/>
+  <path d="M 1010 194 L 1010 264" fill="none" stroke="#2563EB" stroke-width="1.6" stroke-dasharray="2 5" stroke-linecap="round" marker-end="url(#chev-blue)"/>
+  <rect x="36.0" y="250.0" width="242.0" height="88.0" rx="44.0" fill="#FFFFFF" stroke="#52525B" stroke-width="1.4"/>
+  <text x="157.0" y="289.0" text-anchor="middle" class="t-sans" font-size="16" font-weight="600" fill="#18181B">客户端 DNS 请求</text>
+  <text x="157.0" y="310.0" text-anchor="middle" class="t-sans" font-size="12.5" font-style="italic" fill="#71717A">UDP / TCP :53 · ALLOW_CLIENTS ACL</text>
+  <rect x="64" y="416" width="186" height="36" rx="18" fill="#FEF2F2" stroke="#F87171" stroke-width="1.3"/>
+  <text x="157" y="438.5" text-anchor="middle" class="t-sans" font-size="13.5" font-weight="600" fill="#991B1B">非白名单 IP -&gt; REFUSED</text>
+  <rect x="358.0" y="104.0" width="310.0" height="64.0" rx="32.0" fill="#F1F2F5" stroke="#E4E4E7" stroke-width="1.1"/>
+  <text x="513.0" y="131.0" text-anchor="middle" class="t-sans" font-size="16" font-weight="600" fill="#18181B">热缓存 / 类型拦截短路</text>
+  <text x="513.0" y="152.0" text-anchor="middle" class="t-sans" font-size="12.5" font-style="italic" fill="#6B7280">cache_main · 拦截 AAAA/HTTPS + 合成 SOA</text>
+  <rect x="356.0" y="236.0" width="318.0" height="116.0" rx="46.0" fill="url(#blue-pill-grad)" stroke="#3B82F6" stroke-width="1.8" filter="url(#blue-glow)"/>
+  <text x="515.0" y="279.0" text-anchor="middle" class="t-sans" font-size="16.5" font-weight="600" fill="#1E3A8A">OxiDNS v1.7.1 核心热路径</text>
+  <text x="515.0" y="301.0" text-anchor="middle" class="t-sans" font-size="12.5" font-style="italic" fill="#2563EB">hosts · force_ttl · 正/负缓存 · lazy_refresh</text>
+  <text x="515.0" y="320.0" text-anchor="middle" class="t-sans" font-size="12" fill="#2563EB">本地域短路 · GeoSite 策略 · /api/metrics</text>
+  <rect x="860.0" y="106.0" width="300.0" height="88.0" rx="44.0" fill="url(#emerald-pill-grad)" stroke="#10B981" stroke-width="1.5"/>
+  <text x="1010.0" y="145.0" text-anchor="middle" class="t-sans" font-size="16" font-weight="600" fill="#065F46">Unbound 1.26.2 本地根递归</text>
+  <text x="1010.0" y="166.0" text-anchor="middle" class="t-sans" font-size="12.5" font-style="italic" fill="#047857">tcp+pipeline :5301 · 多核根递归 · 可选 DNSSEC</text>
+  <rect x="860.0" y="268.0" width="300.0" height="88.0" rx="44.0" fill="#FFFFFF" stroke="#52525B" stroke-width="1.4"/>
+  <text x="1010.0" y="307.0" text-anchor="middle" class="t-sans" font-size="16" font-weight="600" fill="#18181B">境外加密防污染上游</text>
+  <text x="1010.0" y="328.0" text-anchor="middle" class="t-sans" font-size="12.5" font-style="italic" fill="#71717A">固定 IP DoH / DoT · 可选 SOCKS5 代理</text>
+  <rect x="860.0" y="412.0" width="300.0" height="88.0" rx="44.0" fill="#F1F2F5" stroke="#E4E4E7" stroke-width="1.1"/>
+  <text x="1010.0" y="451.0" text-anchor="middle" class="t-sans" font-size="16" font-weight="600" fill="#18181B">自定义转发分支（可选）</text>
+  <text x="1010.0" y="472.0" text-anchor="middle" class="t-sans" font-size="12.5" font-style="italic" fill="#6B7280">旁路由 · FakeIP · 企业 DNS（独立不持久化缓存）</text>
+  <rect x="283.0" y="255.0" width="66.0" height="26" rx="13" fill="#F3F4F6" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="316.0" y="272.3" text-anchor="middle" class="t-sans" font-size="12" font-weight="500" fill="#4B5563">内网放行</text>
+  <rect x="549.0" y="189.0" width="126.0" height="26" rx="13" fill="#E8F2FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="612.0" y="206.3" text-anchor="middle" class="t-sans" font-size="12" font-weight="500" fill="#1D4ED8">0.21 ms 短路返回</text>
+  <rect x="692.0" y="193.0" width="152.0" height="26" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="768.0" y="210.3" text-anchor="middle" class="t-sans" font-size="12" font-weight="500" fill="#047857">本地域 · 国内 · 主路径</text>
+  <rect x="706.0" y="295.0" width="124.0" height="26" rx="13" fill="#E8F2FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="768.0" y="312.3" text-anchor="middle" class="t-sans" font-size="12" font-weight="500" fill="#1D4ED8">force_nocn · 境外域</text>
+  <rect x="699.0" y="475.0" width="138.0" height="26" rx="13" fill="#F3F4F6" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="768.0" y="492.3" text-anchor="middle" class="t-sans" font-size="12" font-weight="500" fill="#4B5563">force_forward / AUTO</text>
+  <rect x="917.0" y="217.0" width="186.0" height="26" rx="13" fill="#E8F2FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="1010.0" y="234.3" text-anchor="middle" class="t-sans" font-size="12" font-weight="500" fill="#1D4ED8">非 CN IP / 超时 -&gt; 回落加密</text>
+  <rect x="403.0" y="399.0" width="224.0" height="26" rx="13" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="515.0" y="416.3" text-anchor="middle" class="t-sans" font-size="12" font-weight="500" fill="#047857">本地 NXDOMAIN / NODATA 永不外泄</text>
+  <line x1="44" y1="538" x2="1156" y2="538" stroke="#ECEEF2" stroke-width="1"/>
+  <line x1="48" y1="566" x2="80" y2="566" stroke="#27272A" stroke-width="1.8"/>
+  <text x="90" y="570.5" class="t-sans" font-size="12.5" fill="#52525B">主数据流</text>
+  <line x1="200" y1="566" x2="232" y2="566" stroke="#64748B" stroke-width="1.8" stroke-dasharray="2 5" stroke-linecap="round"/>
+  <text x="242" y="570.5" class="t-sans" font-size="12.5" fill="#52525B">回落 / 可选 / 拦截路径</text>
+  <circle cx="434" cy="566" r="7" fill="url(#blue-pill-grad)" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="450" y="570.5" class="t-sans" font-size="12.5" fill="#52525B">核心热路径与策略引擎</text>
+  <circle cx="636" cy="566" r="7" fill="url(#emerald-pill-grad)" stroke="#10B981" stroke-width="1.5"/>
+  <text x="652" y="570.5" class="t-sans" font-size="12.5" fill="#52525B">本地递归（隐私不出境）</text>
+  <text x="1156" y="570.5" text-anchor="end" class="t-sans" font-size="12" font-style="italic" fill="#9CA3AF">SodaDNS v0.2.2 · OxiDNS v1.7.1 + Unbound 1.26.2</text>
+</svg>

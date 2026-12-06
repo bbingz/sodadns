@@ -5,6 +5,8 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/bbingz/sodadns/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/bbingz/sodadns?color=2563EB"></a>
+  <a href="https://github.com/bbingz/sodadns/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bbingz/sodadns/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg">
   <img alt="Go: 1.27 stdlib-only" src="https://img.shields.io/badge/Go-1.27%20(stdlib--only)-00ADD8.svg">
   <img alt="OxiDNS: v1.7.1" src="https://img.shields.io/badge/OxiDNS-v1.7.1-orange.svg">
@@ -12,20 +14,20 @@
   <img alt="Platforms: linux/amd64, linux/arm64" src="https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20linux%2Farm64-lightgrey.svg">
 </p>
 
-A container-ready **local recursive DNS** and **China split-horizon resolver** powered by two DNS engines — [OxiDNS](https://github.com/svenshi/oxidns) `v1.7.1` (Rust hot-path cache, routing, DoH/DoT, SOCKS5) and [Unbound](https://github.com/NLnetLabs/unbound) `1.26.2` (multi-core local root recursion with optional DNSSEC) — orchestrated by a zero-dependency Go controller (`sodadns`).
+A production-hardened, container-ready **local recursive DNS** and **China split-horizon resolver** powered by two DNS engines — [OxiDNS](https://github.com/svenshi/oxidns) `v1.7.1` (Rust hot-path cache, policy routing, DoH/DoT, SOCKS5) and [Unbound](https://github.com/NLnetLabs/unbound) `1.26.2` (multi-core local root recursion with optional DNSSEC) — orchestrated by a zero-dependency Go controller (`sodadns`).
 
-SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code commit `2024-08-28`). It keeps the core design — local root recursion for domestic domains plus encrypted anti-pollution resolution for overseas domains — while collapsing five stacked processes (`mosdns`, two `unbound` instances, two `dnscrypt-proxy` instances, and `redis`) down to **two processes**, eliminating negative-cache amplification, fixing FD/thread sizing, and replacing destructive startup scripts with validated staging and automatic recovery.
+SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code commit `2024-08-28`). It preserves local root recursion for domestic domains plus encrypted anti-pollution resolution for overseas domains while collapsing five stacked processes (`mosdns`, two `unbound` instances, two `dnscrypt-proxy` instances, and `redis`) into **two DNS processes**, eliminating negative-cache amplification, enforcing deterministic pre-promotion validation guardrails, and delivering sub-millisecond performance validated in both multi-million-query benchmarks and live high-concurrency deployments.
 
 ---
 
 ## Highlights
 
-- **Two-process architecture**: Rust hot path (`oxidns`) + local recursive engine (`unbound`) supervised by a single stdlib-only Go binary (`sodadns`), shipping as a ~70 MB multi-arch (`linux/amd64`, `linux/arm64`) Alpine 3.22 image.
-- **High throughput & zero negative-cache amplification**: Sub-millisecond positive and negative (`NXDOMAIN` / `NODATA`) caching, lazy refresh, and synthetic RFC 2308 `SOA` records on blocked `AAAA`/`HTTPS`/`SVCB` replies so upstream resolvers (e.g., AdGuardHome) cache them properly.
-- **Privacy-preserving split-horizon routing**: Local domains (`*.lan`, `*.local`, `home.arpa`, `invalid`, `internal`, RFC1918, CGNAT, loopback, link-local, and ULA reverse zones, plus zones auto-extracted from `unbound_custom.conf`), local `NXDOMAIN`, and local `NODATA` stay strictly local and never leak overseas. `geoip_cn` checks strictly `["cn"]` (never `"private"`) to defeat private-IP poisoning.
-- **Hardened by default**: Runs as non-root `sodadns` (`10001:10001`) with `cap_drop: [ALL]` and `cap_add: [NET_BIND_SERVICE]` only; `ALLOW_CLIENTS` restricts access to private/loopback CIDRs (`REFUSED` otherwise); non-loopback `API_LISTEN` mandates HTTP Basic Auth; validation errors redact SOCKS5 passwords and upstream URL path tokens.
-- **Safe hot-reload & last-known-good (LKG) boot recovery**: `/data/custom/*` is never overwritten. `WATCH_CUSTOM=yes` (or manual `SIGHUP` even when `WATCH_CUSTOM=no`) stages edits into an isolated temp directory, validates via `unbound-checkconf`, `oxidns check`, and an ephemeral loopback `oxidns start` dry-run before promoting, persists operational state to `RunDir/status.json` (`sodadns status [--json]`), and falls back to persisted `/data/.sodadns-lkg/custom/` on reboot if a broken file is left on disk.
-- **Resource-aware auto-sizing**: Inspects real `RLIMIT_NOFILE` and Linux cgroup v1/v2 CPU/memory limits to tune Unbound threads, slabs, TCP concurrency, `stream-wait-size`, and OxiDNS cache capacity automatically.
+- **Two-process Rust + C runtime, stdlib-only Go controller**: `oxidns` + `unbound` supervised by a single zero-dependency Go binary (`sodadns`), shipping as a ~70 MB multi-arch (`linux/amd64`, `linux/arm64`) Alpine 3.22 image with SBOM and provenance attestations.
+- **Proven throughput & low tail latency**: `96.1k QPS` (`p50 0.208 ms`) in container benchmarks with zero errors, and `1.03 ms` expired-repeat `p50` (`58x` lower than legacy `1200 ms`) with `100.00%` `lazy_refresh` success and `0 kB` swap in live high-concurrency deployments behind AdGuardHome (`SERVE_EXPIRED_CLIENT_TIMEOUT=0` + cgroup v2 `memswap_limit`).
+- **Privacy-preserving split-horizon routing**: Local domains (`*.lan`, `*.local`, `home.arpa`, `invalid`, `internal`, complete RFC1918, CGNAT `100.64.0.0/10`, loopback, link-local, and ULA reverse zones, plus `unbound_custom.conf` zones and pure-blocking `local-zone`s), local `NXDOMAIN`, and local `NODATA` stay strictly local and never leak overseas. `geoip_cn` checks strictly `["cn"]` (never `"private"`) to defeat private-IP poisoning.
+- **Deterministic validation guardrail & LKG self-healing**: `/data/custom/*` is never overwritten. `sodadns render --validate` runs strictly read-only on both `DATA_DIR` and `RUN_DIR` (safe for `/data:ro` pre-upgrade checks). Live edits (`WATCH_CUSTOM=yes` or `SIGHUP`) and Go-supervised rule updates (`UPDATE` with per-host `UPDATE_JITTER`, or `SIGUSR1`) stage into isolated temp dirs, verify via `unbound-checkconf`, `oxidns check`, `.sha256sum` + `oxidns export-dat`, and an ephemeral loopback `oxidns start` probe before atomic promotion under `apiMu`, rolling back `.prev` on failure and falling back to `/data/.sodadns-lkg/custom/` on reboot.
+- **Hardened & HA-ready by default**: Non-root `sodadns` (`10001:10001`) with `cap_drop: [ALL]` and `cap_add: [NET_BIND_SERVICE]`; private/loopback `ALLOW_CLIENTS` default (`REFUSED` otherwise); comma-separated multi-address `LISTEN_ADDR`; mandatory HTTP Basic Auth for non-loopback `API_LISTEN`; redacted error logs; boot-time zero-idle-write `${RUN_DIR}/status.json` (`sodadns status --json`) and `sodadns test --json`.
+- **Resource-aware auto-sizing**: Reads real `RLIMIT_NOFILE` and Linux cgroup v1/v2 CPU/memory limits to tune Unbound threads, slabs, TCP concurrency, `stream-wait-size`, and OxiDNS cache capacity automatically.
 
 ---
 
@@ -47,19 +49,9 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 
 ## Architecture & Routing Order
 
-```text
-Client (UDP/TCP :53)
-  -> OxiDNS v1.7.1 (client ACL, hosts, force_ttl_rules static/redirect/forward,
-                    hot-path positive + negative cache, lazy refresh,
-                    local-domain short-circuit, force/GeoSite routing,
-                    fallback, SOCKS5 DoH/DoT, custom-file & rule hot-reload, /api/metrics)
-       |-> Local / CN / unclassified primary
-       |     -> Unbound 1.26.2 (tcp+pipeline://127.0.0.1:5301, multi-core root recursion, optional DNSSEC)
-       |-> Custom forward branch (optional)
-       |     -> Side-router / FakeIP / corporate DNS (CUSTOM_FORWARD + force_forward.txt / AUTO_FORWARD)
-       `-> Overseas / non-CN GeoIP / stall fallback
-             -> Pinned DoH/DoT upstreams (direct or via SOCKS5)
-```
+<p align="center">
+  <img alt="SodaDNS Split-Horizon Data Plane" src="docs/assets/architecture-split-horizon.png" width="100%">
+</p>
 
 ### Split-Horizon Evaluation Order (`CNAUTO=yes`)
 
@@ -71,6 +63,14 @@ Client (UDP/TCP :53)
 6. **Domain policy**: `force_forward.txt` -> `force_cn.txt` -> `force_nocn.txt` -> `geosite:cn` -> `geosite:geolocation-!cn`.
 7. **Non-`A`/`AAAA` queries** (`TXT`, `MX`, `SRV`, `PTR`, etc.): Unbound primary wrapped in `fallback_non_a_aaaa` (falls over to overseas/custom only on timeout or non-DNSSEC `SERVFAIL`).
 8. **Unclassified `A`/`AAAA` queries**: Unbound primary wrapped in `fallback_unclassified` — accepts local `NXDOMAIN`, local `NOERROR` NODATA, or answers matching `geoip:cn`; drops non-CN IPs (including private-IP poisoning) and resolves via encrypted `OVERSEAS_UPSTREAMS` (or `CUSTOM_FORWARD` when `AUTO_FORWARD=yes`).
+
+### Deterministic Validation Guardrail & Hot-Reload Lifecycle
+
+Every `/data/custom/*` edit and GeoIP/GeoSite rule mirror update passes through an isolated staging and validation guardrail before touching live configs under `apiMu`, keeping running DNS live on invalid edits and recovering automatically from persisted LKG snapshots on reboot:
+
+<p align="center">
+  <img alt="SodaDNS Deterministic Validation Guardrail and Safe Reload Loop" src="docs/assets/guardrail-hot-reload.png" width="100%">
+</p>
 
 ---
 
@@ -414,13 +414,31 @@ Run the full local CI gate (zero Docker required — `gofmt`, native + `linux/am
 ./scripts/ci-check.sh
 ```
 
-Run the 24-stage live end-to-end verification suite against real Unbound and OxiDNS binaries (covering split-horizon routing, ACL, fallbacks, IPv6 modes, offline `DNSSEC=yes` bad-signature `SERVFAIL` fail-closed + `sodadns test --json`, custom forward/TTL rules, hot-reload, LKG reboot recovery, verified rule mirror updates, multi-address `LISTEN_ADDR`, `status.json`/`SIGHUP`, `CACHE_PERSIST=yes` dump & restore, authenticated `SOCKS5` + TCP upstream, `API_USER`/`API_PASS` Basic Auth hot-reload, and `v0.2.1` HA hardening including boot-window `SIGHUP`, `API_ENABLE=no` `SIGUSR1` `.dat.prev` backup/restart, and `RULES_REQUIRE_CHECKSUM=yes` fail-closed enforcement):
+Run the 24-stage live end-to-end verification suite against real Unbound and OxiDNS binaries (covering read-only `/data:ro` `render --validate`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`, split-horizon routing, ACL, fallbacks, IPv6 modes, offline `DNSSEC=yes` bad-signature `SERVFAIL` fail-closed + `sodadns test --json`, custom forward/TTL rules, hot-reload, LKG reboot recovery, verified rule mirror updates, multi-address `LISTEN_ADDR`, boot-time `t=0` `status.json`/`SIGHUP`, `CACHE_PERSIST=yes` dump & restore, authenticated `SOCKS5` + TCP upstream, `API_USER`/`API_PASS` Basic Auth hot-reload, and HA hardening including boot-window `SIGHUP`, `API_ENABLE=no` `SIGUSR1` `.dat.prev` backup/restart, and `RULES_REQUIRE_CHECKSUM=yes` fail-closed enforcement; GitHub Actions additionally verifies `--read-only` + `/data:ro` container smoke checks):
 
 ```sh
 ./scripts/live-e2e.sh
 ```
 
 ### Measured Performance
+
+<p align="center">
+  <img alt="SodaDNS Measured Throughput and Live Production Soak Telemetry" src="docs/assets/performance-benchmarks.png" width="100%">
+</p>
+
+#### Live High-Concurrency Production Soak (Linux amd64, behind AdGuardHome)
+
+2-hour continuous campus-scale live traffic running `deploy/docker-compose.campus.yaml` (`network_mode: host`, loopback `API_ENABLE=yes` + Basic Auth, `SOCKS5`, `mem_limit: 8g`, `memswap_limit: 8g`, `MAX_TTL=600`, `LAZY_CACHE_TTL=300`, `SERVE_EXPIRED_TTL=86400`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`):
+
+| Metric | Observed Result | Notes |
+| --- | --- | --- |
+| Live query volume (2h) | `424,793` SodaDNS / `1,857,471` frontend | `0.015%` errors (`63` upstream blackhole timeouts), `0` `ERROR` logs |
+| `cache_main` & `lazy_refresh` | `80.17%` hit (`5,828` entries) / `100.00%` refresh | `271,362 / 271,362` background refreshes succeeded (`failed=0`) |
+| `forward_unbound` / `forward_overseas` | `99.97%` (`13.29 ms` avg) / `99.96%` (`139.8 ms` avg) | Local root recursion + `SOCKS5` encrypted DoH |
+| Expired-repeat `A` latency (`p50`) | `1.03 ms` (`p95 25.07 ms`, `max 49.16 ms`) | Down `58x` from `59.45 ms` at legacy `1200 ms` (`>10M` cumulative queries) |
+| Resource footprint & swap | `3.65%` CPU · `388.8 MiB` RSS · `0 kB` swap | `memory.swap.max=0` / `swap.current=0` even under heavy host swap |
+| Live `SIGUSR1` `.dat` update via `SOCKS5` | `9s` total, zero OxiDNS PID change | `geoip.dat` SHA-256 skip; `geosite.dat` `.sha256sum` + `export-dat` + `.prev` + reload |
+| `v0.2.2` read-only preflight & `t=0` status | `7/7` `test --json` PASS · `0` `/data/rules` mutations | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` + `t=0` `custom_files` |
 
 #### Linux ARM64 Container (production campus preset, 32 concurrent UDP workers, 3 runs x 2s)
 

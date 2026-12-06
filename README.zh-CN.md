@@ -5,6 +5,8 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/bbingz/sodadns/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/bbingz/sodadns?color=2563EB"></a>
+  <a href="https://github.com/bbingz/sodadns/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bbingz/sodadns/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg">
   <img alt="Go: 1.27 stdlib-only" src="https://img.shields.io/badge/Go-1.27%20(stdlib--only)-00ADD8.svg">
   <img alt="OxiDNS: v1.7.1" src="https://img.shields.io/badge/OxiDNS-v1.7.1-orange.svg">
@@ -14,36 +16,28 @@
 
 > 本文档为简体中文配套说明，权威与最新内容请以英文主文档 [`README.md`](README.md) 为准。
 
-**SodaDNS** 是一款面向容器部署的**本地根递归 DNS** 与 **中国分流解析器**，由两套高性能 DNS 引擎——[OxiDNS](https://github.com/svenshi/oxidns) `v1.7.1`（Rust 热路径缓存、策略分流、DoH/DoT、SOCKS5）与 [Unbound](https://github.com/NLnetLabs/unbound) `1.26.2`（多核本地根递归、可选 DNSSEC 校验）——配合零外部依赖的 Go 控制器（`sodadns`）构建而成。
+**SodaDNS** 是一款经过生产高并发验证、面向容器部署的**本地根递归 DNS** 与 **中国分流解析器**，由两套高性能 DNS 引擎（[OxiDNS](https://github.com/svenshi/oxidns) `v1.7.1` Rust 热路径缓存/策略分流/DoH/DoT/SOCKS5 与 [Unbound](https://github.com/NLnetLabs/unbound) `1.26.2` 多核本地根递归/可选 DNSSEC）配合零外部依赖的 Go 控制器（`sodadns`）构建而成。
 
-SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 Go/Rust 现代化继任者。它保留“国内域名本地根递归 + 境外域名加密防污染解析”的核心工作流，同时将原本堆叠的 5 个进程（`mosdns`、2 个 `unbound`、2 个 `dnscrypt-proxy`、`redis`）精简为 **2 个 DNS 进程**，根除负缓存查询放大、FD/线程计算错误与升级覆盖用户配置等问题。
+SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 Go/Rust 现代化继任者。它保留“国内域名本地根递归 + 境外域名加密防污染解析”的核心工作流，将原本堆叠的 5 个进程（`mosdns`、2 个 `unbound`、2 个 `dnscrypt-proxy`、`redis`）精简为 **2 个 DNS 进程**，根除负缓存查询放大，并引入确定性校验护栏、只读预检、原子晋升与 LKG 自愈闭环。
 
 ---
 
 ## 核心特性
 
-- **双进程极简架构**：Rust 热路径（`oxidns`）+ 本地根递归（`unbound`），由纯标准库 Go 控制器（`sodadns`）统一托管；多架构 Alpine 3.22 镜像（`linux/amd64`、`linux/arm64`）约 70 MB。
-- **高吞吐与零负缓存放大**：亚毫秒级正/负缓存（`NXDOMAIN` / `NODATA`）、惰性后台刷新（`LAZY_CACHE_TTL`），并为拦截的 `AAAA`/`HTTPS`/`SVCB` 应答附带合成 RFC 2308 `SOA`，让前端解析器（如 AdGuardHome）也能直接缓存拦截结果。
-- **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、RFC1918/CGNAT/环回/链路本地/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的内网与纯拦截区）、本地 `NXDOMAIN` 与 `NODATA` 均严格留在本地，永不泄露至境外上游；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
-- **默认最小权限安全**：以非 root 用户 `sodadns`（`10001:10001`）运行，仅授予 `NET_BIND_SERVICE`（`cap_drop: [ALL]`）；`ALLOW_CLIENTS` 默认仅放行环回与内网段（其余返回 `REFUSED`）；非环回 `API_LISTEN` 强制要求 Basic Auth；校验报错自动脱敏 SOCKS5 密码与上游 URL 路径令牌。
-- **安全热重载、运行态可观测与 LKG 兜底自愈**：永不覆盖 `/data/custom/*`。开启 `WATCH_CUSTOM=yes`（或在 `WATCH_CUSTOM=no` 时发送 `SIGHUP` 手动触发）后，所有编辑先在临时目录经 `unbound-checkconf`、`oxidns check` 与独立环回 `oxidns start` 干跑校验再原子生效；运行态状态原子落盘到 `${RUN_DIR}/status.json`（可通过 `sodadns status [--json]` 巡检与告警），校验通过的快照持久化到 `/data/.sodadns-lkg/custom/`，即便磁盘留有错误配置重启也能回退 LKG 正常拉起。
+- **双进程极简架构**：Rust 热路径（`oxidns`）+ 本地根递归（`unbound`），由纯标准库 Go 控制器（`sodadns`）统一托管；多架构 Alpine 3.22 镜像（`linux/amd64`、`linux/arm64`）约 70 MB，附带 SBOM 与 provenance 证明。
+- **高吞吐与低长尾延迟**：容器压测 `96.1k QPS`（`p50 0.208 ms`，零错误）；高并发现网（前置 AdGuardHome）开启 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` 与 `memswap_limit` 后，过期重复 `A` 查询 `p50` 从 `59.45 ms` 降至 `1.03 ms`（降幅 `58×`），`lazy_refresh` 成功率 `100.00%`，`VmSwap=0 kB`。
+- **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、完整 RFC1918/CGNAT `100.64.0.0/10`/环回/链路本地/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的内网与纯拦截区）、本地 `NXDOMAIN` 与 `NODATA` 均严格留在本地，永不泄露至境外上游；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
+- **确定性校验护栏、只读预检与 LKG 自愈**：永不覆盖 `/data/custom/*`。`sodadns render --validate` 对 `DATA_DIR` 与 `RUN_DIR` 均严格只读（可直接用于 `/data:ro` 升级前预检）；自定义规则热重载（`WATCH_CUSTOM=yes` 或 `SIGHUP`）与 Go 托管规则更新（`UPDATE` 叠加主机错峰 `UPDATE_JITTER` 或 `SIGUSR1`）均先在临时目录经 `unbound-checkconf`、`oxidns check`、`.sha256sum` + `oxidns export-dat` 与独立环回 `oxidns start` 干跑校验再持 `apiMu` 原子晋升，失败回滚 `.prev`，损坏重启自动回退 `/data/.sodadns-lkg/custom/`。
+- **默认最小权限与 HA 就绪**：以非 root 用户 `sodadns`（`10001:10001`）运行，仅授予 `NET_BIND_SERVICE`（`cap_drop: [ALL]`）；默认内网 `ALLOW_CLIENTS`；支持多地址 `LISTEN_ADDR`；非环回 `API_LISTEN` 强制 Basic Auth；启动 `t=0` 即写入零空转写盘的 `${RUN_DIR}/status.json`（`sodadns status --json`）并内置 `sodadns test --json`。
 - **资源自适应 sizing**：自动读取宿主机/容器 `RLIMIT_NOFILE` 与 Linux cgroup v1/v2 CPU/内存配额，统一计算 Unbound 线程、slab、TCP 并发、`stream-wait-size` 与 OxiDNS 缓存容量。
 
 ---
 
 ## 架构与分流顺序
 
-```text
-客户端 (UDP/TCP :53)
-  -> OxiDNS v1.7.1（客户端 ACL、hosts、force_ttl_rules、正/负缓存与惰性刷新、
-                    本地域短路、强制/GeoSite 分流、fallback、SOCKS5 DoH/DoT、热重载、/api/metrics）
-       |-> 本地 / 国内 / 未分类主路径
-       |     -> Unbound 1.26.2 (tcp+pipeline://127.0.0.1:5301，多核本地根递归，可选 DNSSEC)
-       |-> 自定义转发分支（可选）
-       |     -> 旁路由 / FakeIP / 企业内网 DNS (CUSTOM_FORWARD + force_forward.txt / AUTO_FORWARD)
-       `-> 境外 / 非 CN GeoIP / 超时兜底
-             -> 固定 IP 拨号的加密 DoH/DoT 上游（直连或经 SOCKS5）
-```
+<p align="center">
+  <img alt="SodaDNS 双引擎分流数据面" src="docs/assets/architecture-split-horizon.zh-CN.png" width="100%">
+</p>
 
 ### 分流匹配优先级（`CNAUTO=yes`）
 
@@ -54,7 +48,15 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 5. **本地域短路（`local_domains`）**：内置 `.lan`/`.local`/`home.arpa`/`invalid`/`internal`/`localhost` 及 RFC1918、CGNAT（`100.64.0.0/10`）、环回（`127.0.0.0/8`）、链路本地（`169.254.0.0/16`、`fe80::/10`）、ULA（`fc00::/7`）反向区，以及从 `unbound_custom.conf` 自动提取的 `forward-zone`/`stub-zone`/`auth-zone`、纯拦截 `local-zone`（`deny`/`refuse`/`inform_deny`/`always_*`）与私网 `local-data` 区域 -> 仅走本地 Unbound。
 6. **域名策略**：`force_forward.txt` -> `force_cn.txt` -> `force_nocn.txt` -> `geosite:cn` -> `geosite:geolocation-!cn`。
 7. **非 `A`/`AAAA` 查询**（`TXT`、`MX`、`SRV`、`PTR` 等）：走 `fallback_non_a_aaaa`（Unbound 主路径，仅超时或非 DNSSEC `SERVFAIL` 时切备用）。
-8. **未分类 `A`/`AAAA` 查询**：走 `fallback_unclassified`——保留本地 `NXDOMAIN`、本地 `NOERROR` NODATA 与命中 `geoip:cn` 的国内 IP；丢弃非 CN IP（含私网 IP 污染）并转交境外加密上游（或 `AUTO_FORWARD=yes` 时的 `CUSTOM_FORWARD`）。
+8. **未分类 `A`/`AAAA` 查询**：走 `fallback_unclassified`，保留本地 `NXDOMAIN`、本地 `NOERROR` NODATA 与命中 `geoip:cn` 的国内 IP；丢弃非 CN IP（含私网 IP 污染）并转交境外加密上游（或 `AUTO_FORWARD=yes` 时的 `CUSTOM_FORWARD`）。
+
+### 确定性校验护栏与零中断热重载闭环
+
+所有 `/data/custom/*` 编辑与 GeoIP/GeoSite 规则镜像更新均先进入独立临时目录校验，通过后再在 `apiMu` 锁内原子晋升；非法编辑会被直接拦截并保持现网零中断，重启遇损坏配置时自动回退持久化 LKG 快照：
+
+<p align="center">
+  <img alt="SodaDNS 确定性校验护栏与零中断自愈闭环" src="docs/assets/guardrail-hot-reload.zh-CN.png" width="100%">
+</p>
 
 ---
 
@@ -227,9 +229,29 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 - `sodadns status [--json] [--run-dir <dir>]`：读取 `${RUN_DIR}/status.json`（默认 `RUN_DIR` 环境变量或 `/run/sodadns`）并检查主控 PID 存活，输出文本或 JSON（含规则新鲜度 `last_rule_success_at` 与 `consecutive_rule_failures`，规则镜像瞬态故障不影响服务态 `healthy`）；处于 LKG 回退、自定义规则校验被拒/重试中、本地域同步挂起或主控已退出等降级状态时返回退出码 `1`。
 - `sodadns test [--quick] [--json] [--overseas-domain ...] [--dnssec-bad-domain ...]`：执行自检，自动继承 `LISTEN_ADDR`、`DNSPORT`、`UNBOUND_PORT`、`CNAUTO`、`IPV6`、`BLOCK_HTTPS` 与 `DNSSEC`（`CNAUTO=no` 时默认跳过 `overseas_resolution`，显式传入 `--overseas-domain` 可覆盖；开启 `DNSSEC=yes` 时同时校验端到端 `dnssec_validation`（`--target`）与直连 `unbound_dnssec`（当 `--unbound` 非空且与 `--target` 不同时）；`--json` 输出含 `passed`/`passed_count`/`total_count`/`checks` 的 JSON 报告；容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
 - `sodadns bench --workload warm|nxdomain|nodata|mixed`：内置多并发 UDP 压测工具。
-- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（24 阶段真实二进制端到端测试，含离线 `DNSSEC=yes` 失败封闭 + `test --json`、`CACHE_PERSIST=yes` 持久化恢复、认证 `SOCKS5` + TCP 上游、`API_USER`/`API_PASS` 认证热重载，以及 `v0.2.1` HA 加固：启动窗口 `SIGHUP`、`API_ENABLE=no` `SIGUSR1` `.dat.prev` 备份重启与 `RULES_REQUIRE_CHECKSUM=yes` 失败封闭）。
+- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（24 阶段真实二进制端到端测试，含严格只读 `/data:ro` 校验、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`、启动 `t=0` `custom_files`、离线 `DNSSEC=yes` 失败封闭 + `test --json`、`CACHE_PERSIST=yes` 持久化恢复、认证 `SOCKS5` + TCP 上游、`API_USER`/`API_PASS` 认证热重载，以及启动窗口 `SIGHUP`、`API_ENABLE=no` `SIGUSR1` `.dat.prev` 备份重启与 `RULES_REQUIRE_CHECKSUM=yes` 失败封闭；GitHub Actions 另跑 `--read-only` + `/data:ro` 容器烟测）。
 
-### 实测性能（Linux ARM64 容器，32 并发 UDP，217 万请求 0 错误）
+### 实测性能与现网浸泡数据
+
+<p align="center">
+  <img alt="SodaDNS 实测吞吐基准与现网浸泡表现" src="docs/assets/performance-benchmarks.zh-CN.png" width="100%">
+</p>
+
+#### 高并发现网浸泡观测（Linux amd64，前置 AdGuardHome）
+
+使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 预设（`network_mode: host`、环回 `API_ENABLE=yes` + Basic Auth、`SOCKS5`、`mem_limit: 8g` + `memswap_limit: 8g`、`MAX_TTL=600`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`）连续 2 小时实网流量观测：
+
+| 指标 | 实测结果 | 说明 |
+| --- | --- | --- |
+| 2h 实时查询量 | SodaDNS `424,793` / 前端 `1,857,471` | 错包率 `0.015%`（63 条上游黑洞域超时），`0` 条 `ERROR` 日志 |
+| `cache_main` 与 `lazy_refresh` | 命中 `80.17%`（5,828 条）/ 刷新 `100.00%` | 后台刷新 `271,362 / 271,362` 全部成功（`failed=0`） |
+| `forward_unbound` / `forward_overseas` | `99.97%`（均 `13.29 ms`）/ `99.96%`（均 `139.8 ms`） | 本地根递归 + 经 `SOCKS5` 加密 DoH |
+| 过期重复 `A` 查询延迟（`p50`） | `1.03 ms`（`p95 25.07 ms`，`max 49.16 ms`） | 较旧默认 `1200 ms` 下的 `59.45 ms` 降低 `58×`（累计 >1,000 万查询） |
+| 资源占用与防 Swap | CPU `3.65%` · RSS `388.8 MiB` · Swap `0 kB` | cgroup v2 `memory.swap.max=0` / `swap.current=0` |
+| 实网 `SIGUSR1` 经 `SOCKS5` 热更新 | `9s` 完成，OxiDNS PID 全程不变 | `geoip.dat` SHA-256 命中跳过；`geosite.dat` 校验留 `.prev` 热重载清缓存 |
+| `v0.2.2` 只读预检与 `t=0` 状态 | `test --json` `7/7` PASS · `/data/rules` 零改动 | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` 与启动 `custom_files` |
+
+#### 容器压测基准（Linux ARM64，32 并发 UDP，217 万请求 0 错误）
 
 | 场景 | 中位 QPS | 中位 p50 | 中位 p99 | 错误数 |
 | --- | --- | --- | --- | --- |
