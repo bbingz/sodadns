@@ -1226,9 +1226,10 @@ func TestProbeReviewRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("dnssec_check_probes_unbound_directly_when_configured", func(t *testing.T) {
+	t.Run("dnssec_check_probes_target_end_to_end_and_unbound_directly", func(t *testing.T) {
 		var unboundSawBad atomic.Bool
 		var frontendSawBad atomic.Bool
+		var frontendLeakNoError atomic.Bool
 
 		unboundSrv := startMockDNSServer(t, false, func(req []byte) []byte {
 			qname, _, ok := parseMockQuestion(req)
@@ -1249,7 +1250,10 @@ func TestProbeReviewRegressions(t *testing.T) {
 			}
 			if qname == "dnssec-failed.org" {
 				frontendSawBad.Store(true)
-				return buildMockResponse(req, RcodeNoError, []mockRR{{qtype: TypeA, ttl: 60, rdata: []byte{192, 0, 2, 1}}})
+				if frontendLeakNoError.Load() {
+					return buildMockResponse(req, RcodeNoError, []mockRR{{qtype: TypeA, ttl: 60, rdata: []byte{192, 0, 2, 1}}})
+				}
+				return buildMockResponse(req, RcodeServFail, nil)
 			}
 			if strings.HasSuffix(qname, ".invalid") {
 				return buildMockResponse(req, RcodeNXDomain, nil)
@@ -1260,7 +1264,7 @@ func TestProbeReviewRegressions(t *testing.T) {
 			return buildMockResponse(req, RcodeNoError, []mockRR{{qtype: TypeA, ttl: 60, rdata: []byte{192, 0, 2, 2}}})
 		})
 
-		report := RunSelfTest(context.Background(), SelfTestOptions{
+		baseOpts := SelfTestOptions{
 			TargetAddr:         frontendSrv.addr,
 			UnboundAddr:        unboundSrv.addr,
 			CNDomain:           "cn.example",
@@ -1270,16 +1274,84 @@ func TestProbeReviewRegressions(t *testing.T) {
 			ExpectHTTPSBlocked: true,
 			Timeout:            time.Second,
 			NegCacheMaxLatency: 100 * time.Millisecond,
+		}
+
+		findByName := func(report SelfTestReport, name string) (CheckResult, bool) {
+			for _, c := range report.Checks {
+				if c.Name == name {
+					return c, true
+				}
+			}
+			return CheckResult{}, false
+		}
+
+		passReport := RunSelfTest(context.Background(), baseOpts)
+		if !passReport.Passed {
+			t.Fatalf("expected DNSSEC self-test to pass when both target and unbound return SERVFAIL:\n%s", passReport.FormatText())
+		}
+		if !frontendSawBad.Load() || !unboundSawBad.Load() {
+			t.Fatalf("expected both target (%v) and unbound (%v) to receive dnssec-failed.org probe", frontendSawBad.Load(), unboundSawBad.Load())
+		}
+		e2eCheck, ok := findByName(passReport, "dnssec_validation")
+		if !ok || !e2eCheck.Passed || !strings.Contains(e2eCheck.Detail, "addr="+frontendSrv.addr) {
+			t.Fatalf("expected passing dnssec_validation against target %s, got ok=%v check=%+v", frontendSrv.addr, ok, e2eCheck)
+		}
+		ubCheck, ok := findByName(passReport, "unbound_dnssec")
+		if !ok || !ubCheck.Passed || !strings.Contains(ubCheck.Detail, "addr="+unboundSrv.addr) {
+			t.Fatalf("expected passing unbound_dnssec against unbound %s, got ok=%v check=%+v", unboundSrv.addr, ok, ubCheck)
+		}
+
+		frontendLeakNoError.Store(true)
+		defer frontendLeakNoError.Store(false)
+		leakReport := RunSelfTest(context.Background(), baseOpts)
+		if leakReport.Passed {
+			t.Fatalf("expected overall FAIL when target leaks NOERROR on bad DNSSEC domain:\n%s", leakReport.FormatText())
+		}
+		e2eLeak, ok := findByName(leakReport, "dnssec_validation")
+		if !ok || e2eLeak.Passed {
+			t.Fatalf("expected dnssec_validation FAIL on target NOERROR leak, got ok=%v check=%+v", ok, e2eLeak)
+		}
+		ubLeak, ok := findByName(leakReport, "unbound_dnssec")
+		if !ok || !ubLeak.Passed {
+			t.Fatalf("expected unbound_dnssec PASS while target leaked, got ok=%v check=%+v", ok, ubLeak)
+		}
+
+		frontendLeakNoError.Store(false)
+		_, frontendPort, splitErr := net.SplitHostPort(frontendSrv.addr)
+		if splitErr != nil {
+			t.Fatalf("split frontend addr %q: %v", frontendSrv.addr, splitErr)
+		}
+		for _, tc := range []struct {
+			name        string
+			unboundAddr string
+		}{
+			{name: "empty_unbound", unboundAddr: ""},
+			{name: "same_as_target", unboundAddr: frontendSrv.addr},
+			{name: "same_endpoint_mapped_v6", unboundAddr: net.JoinHostPort("::ffff:127.0.0.1", frontendPort)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				opts := baseOpts
+				opts.UnboundAddr = tc.unboundAddr
+				rep := RunSelfTest(context.Background(), opts)
+				if !rep.Passed {
+					t.Fatalf("expected PASS for %s:\n%s", tc.name, rep.FormatText())
+				}
+				if c, found := findByName(rep, "dnssec_validation"); !found || !c.Passed {
+					t.Fatalf("expected passing dnssec_validation for %s, got found=%v check=%+v", tc.name, found, c)
+				}
+				if c, found := findByName(rep, "unbound_dnssec"); found {
+					t.Fatalf("expected no duplicate unbound_dnssec for %s, got %+v", tc.name, c)
+				}
+			})
+		}
+
+		t.Run("error_path_includes_addr", func(t *testing.T) {
+			silentSrv := startMockDNSServer(t, false, func(req []byte) []byte { return nil })
+			res := checkDNSSECValidation(context.Background(), "unbound_dnssec", silentSrv.addr, "dnssec-failed.org", 20*time.Millisecond)
+			if res.Passed || res.Name != "unbound_dnssec" || !strings.Contains(res.Detail, "addr="+silentSrv.addr) {
+				t.Fatalf("expected failed check with addr=%s in detail, got %+v", silentSrv.addr, res)
+			}
 		})
-		if !report.Passed {
-			t.Fatalf("expected DNSSEC self-test probing Unbound to pass:\n%s", report.FormatText())
-		}
-		if !unboundSawBad.Load() {
-			t.Fatalf("expected Unbound to receive dnssec-failed.org probe directly")
-		}
-		if frontendSawBad.Load() {
-			t.Fatalf("frontend should not be probed for dnssec-failed.org when UnboundAddr is set")
-		}
 	})
 
 	t.Run("exchange_udp_rejects_mismatched_question", func(t *testing.T) {
@@ -1311,4 +1383,136 @@ func TestProbeReviewRegressions(t *testing.T) {
 			t.Fatalf("expected ErrInvalidPacket on qdcount=0 NOERROR reply, got: %v", err)
 		}
 	})
+}
+
+func TestSelfTestReportFormatJSON(t *testing.T) {
+	t.Run("passing_report", func(t *testing.T) {
+		report := SelfTestReport{
+			Passed: true,
+			Checks: []CheckResult{
+				{Name: "unbound_alive", Passed: true, Latency: 1250 * time.Microsecond, Detail: "addr=127.0.0.1:5301 rcode=NOERROR"},
+				{Name: "cn_resolution", Passed: true, Latency: 3500 * time.Microsecond, Detail: "qname=www.baidu.com rcode=NOERROR"},
+			},
+		}
+		raw, err := report.FormatJSON()
+		if err != nil {
+			t.Fatalf("FormatJSON: %v", err)
+		}
+
+		var envelope struct {
+			Passed      bool          `json:"passed"`
+			PassedCount int           `json:"passed_count"`
+			TotalCount  int           `json:"total_count"`
+			Checks      []CheckResult `json:"checks"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err != nil {
+			t.Fatalf("unmarshal envelope: %v\n%s", err, raw)
+		}
+		if !envelope.Passed || envelope.PassedCount != 2 || envelope.TotalCount != 2 {
+			t.Fatalf("unexpected counts/passed: %+v\n%s", envelope, raw)
+		}
+		if len(envelope.Checks) != 2 || envelope.Checks[0].Latency != 1250*time.Microsecond || envelope.Checks[1].Name != "cn_resolution" {
+			t.Fatalf("unexpected checks: %+v", envelope.Checks)
+		}
+
+		var roundTrip SelfTestReport
+		if err := json.Unmarshal(raw, &roundTrip); err != nil {
+			t.Fatalf("unmarshal SelfTestReport: %v", err)
+		}
+		if roundTrip.Passed != report.Passed || !slices.Equal(roundTrip.Checks, report.Checks) {
+			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", roundTrip, report)
+		}
+	})
+
+	t.Run("failing_report", func(t *testing.T) {
+		report := SelfTestReport{
+			Passed: false,
+			Checks: []CheckResult{
+				{Name: "unbound_alive", Passed: true, Latency: 500 * time.Microsecond, Detail: "ok"},
+				{Name: "dnssec_validation", Passed: false, Latency: 2 * time.Millisecond, Detail: "addr=127.0.0.1:53 rcode=NOERROR (expected SERVFAIL)"},
+			},
+		}
+		raw, err := report.FormatJSON()
+		if err != nil {
+			t.Fatalf("FormatJSON: %v", err)
+		}
+
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal map: %v\n%s", err, raw)
+		}
+		if payload["passed"] != false || payload["passed_count"] != float64(1) || payload["total_count"] != float64(2) {
+			t.Fatalf("unexpected payload: %+v", payload)
+		}
+		checks, ok := payload["checks"].([]any)
+		if !ok || len(checks) != 2 {
+			t.Fatalf("unexpected checks array: %+v", payload["checks"])
+		}
+		second, ok := checks[1].(map[string]any)
+		if !ok || second["name"] != "dnssec_validation" || second["passed"] != false || second["latency_ns"] != float64(2*time.Millisecond) {
+			t.Fatalf("unexpected failing check entry: %+v", checks[1])
+		}
+
+		var roundTrip SelfTestReport
+		if err := json.Unmarshal(raw, &roundTrip); err != nil {
+			t.Fatalf("unmarshal SelfTestReport: %v", err)
+		}
+		if roundTrip.Passed || !slices.Equal(roundTrip.Checks, report.Checks) {
+			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", roundTrip, report)
+		}
+	})
+
+	t.Run("empty_and_nil_checks_serialize_as_empty_array", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			checks []CheckResult
+		}{
+			{name: "nil", checks: nil},
+			{name: "empty", checks: []CheckResult{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, err := (SelfTestReport{Passed: false, Checks: tc.checks}).FormatJSON()
+				if err != nil {
+					t.Fatalf("FormatJSON: %v", err)
+				}
+				if !strings.Contains(string(raw), `"checks": []`) {
+					t.Fatalf("expected non-null empty checks array, got:\n%s", raw)
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(raw, &payload); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if payload["passed_count"] != float64(0) || payload["total_count"] != float64(0) {
+					t.Fatalf("expected 0/0 counts, got %+v", payload)
+				}
+				arr, ok := payload["checks"].([]any)
+				if !ok || len(arr) != 0 {
+					t.Fatalf("expected empty JSON array for checks, got %#v", payload["checks"])
+				}
+			})
+		}
+	})
+}
+
+func TestSameEndpoint(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b string
+		want bool
+	}{
+		{name: "identical_ipv4", a: "127.0.0.1:5301", b: "127.0.0.1:5301", want: true},
+		{name: "ipv4_mapped_ipv6", a: "[::ffff:127.0.0.1]:5301", b: "127.0.0.1:5301", want: true},
+		{name: "non_canonical_ipv6", a: "[0:0::1]:5301", b: "[::1]:5301", want: true},
+		{name: "uppercase_ipv6", a: "[2001:DB8::1]:53", b: "[2001:db8::1]:53", want: true},
+		{name: "hostname_case_and_dot", a: "LOCALHOST.:5301", b: "localhost:5301", want: true},
+		{name: "different_ports", a: "127.0.0.1:53", b: "127.0.0.1:5301", want: false},
+		{name: "different_hosts", a: "127.0.0.1:5301", b: "[::1]:5301", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sameEndpoint(tc.a, tc.b); got != tc.want {
+				t.Fatalf("sameEndpoint(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
 }

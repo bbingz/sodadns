@@ -223,9 +223,9 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 - `sodadns render [--validate]`：将配置渲染到空 `RUN_DIR`；加 `--validate` 在独立系统临时目录做只读全量校验（含临时环回 `oxidns start` 干跑），绝不触碰运行中的 `RUN_DIR`。
 - `sodadns run [--skip-validate]`：完整启动、校验/自愈、LKG 持久化、原子写入 `${RUN_DIR}/status.json`、响应 `SIGHUP`（立即重载自定义规则，含 `WATCH_CUSTOM=no`）与 `SIGUSR1`（规则更新），并托管双进程。
 - `sodadns status [--json] [--run-dir <dir>]`：读取 `${RUN_DIR}/status.json`（默认 `RUN_DIR` 环境变量或 `/run/sodadns`）并检查主控 PID 存活，输出文本或 JSON；处于 LKG 回退、自定义规则校验被拒/重试中、本地域同步挂起或主控已退出等降级状态时返回退出码 `1`。
-- `sodadns test [--quick]`：执行自检（容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
+- `sodadns test [--quick] [--json] [--overseas-domain ...] [--dnssec-bad-domain ...]`：执行自检，自动继承 `LISTEN_ADDR`、`DNSPORT`、`UNBOUND_PORT`、`CNAUTO`、`IPV6`、`BLOCK_HTTPS` 与 `DNSSEC`（`CNAUTO=no` 时默认跳过 `overseas_resolution`，显式传入 `--overseas-domain` 可覆盖；开启 `DNSSEC=yes` 时同时校验端到端 `dnssec_validation`（`--target`）与直连 `unbound_dnssec`（当 `--unbound` 非空且与 `--target` 不同时）；`--json` 输出含 `passed`/`passed_count`/`total_count`/`checks` 的 JSON 报告；容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
 - `sodadns bench --workload warm|nxdomain|nodata|mixed`：内置多并发 UDP 压测工具。
-- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（20 阶段真实二进制端到端测试）。
+- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（23 阶段真实二进制端到端测试，含离线 `DNSSEC=yes` 失败封闭 + `test --json`、`CACHE_PERSIST=yes` 持久化恢复、认证 `SOCKS5` + TCP 上游以及 `API_USER`/`API_PASS` 认证热重载）。
 
 ### 实测性能（Linux ARM64 容器，32 并发 UDP，217 万请求 0 错误）
 

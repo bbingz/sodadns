@@ -2,6 +2,22 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-06 (Self-test JSON/CNAUTO/end-to-end DNSSEC probes and 23-stage E2E matrix, Closes #5)
+
+- **Self-Test JSON & Dual DNSSEC Validation (`internal/probe/selftest.go`, `internal/probe/probe_test.go`)**:
+  - Added JSON struct tags (`name`, `passed`, `latency_ns`, `detail` on `CheckResult`; `passed`, `checks` on `SelfTestReport`) and `(SelfTestReport).FormatJSON()` emitting indented JSON with `passed`, `passed_count`, `total_count`, and non-nil `checks` (`[]` when empty).
+  - Updated `RunSelfTest` so non-empty `DNSSECBadDomain` always runs end-to-end `dnssec_validation` against `TargetAddr` (verifying OxiDNS -> Unbound `SERVFAIL` fail-closed) and additionally runs direct `unbound_dnssec` against `UnboundAddr` when distinct; updated `checkDNSSECValidation` to accept the check name and include `addr=%s` on error and reply details.
+- **CLI Self-Test Enhancements (`cmd/sodadns/main.go`, `cmd/sodadns/main_test.go`)**:
+  - Added `OverseasDomain` to `probeDefaults` derived from `CNAUTO` (skipping `overseas_resolution` by default when `CNAUTO=no`, while explicit `--overseas-domain` still overrides) and added `sodadns test --json` emitting valid JSON on both pass (exit `0`) and fail (exit `1`).
+- **23-Stage Live E2E Suite & Documentation (`scripts/live-e2e.sh`, `README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Extended `wait_readyz` with optional HTTP Basic Auth, added `dnssec_unsigned` role and TCP framing mode to `mock_overseas_dns.py`, and added pure-stdlib RFC 1928/1929 authenticated `mock_socks5.py`.
+  - Upgraded Stage 12 (`12/23`) to verify offline `DNSSEC=yes` bad-signature `SERVFAIL` fail-closed on both unclassified and forced-CN (`CNFALL=yes`) paths plus `sodadns test --json` under `CNAUTO=yes` and `CNAUTO=no`.
+  - Added Stage 21 (`21/23`, `CACHE_PERSIST=yes` clean shutdown dump and restart restore with unreachable upstream), Stage 22 (`22/23`, RFC 1928/1929 authenticated `SOCKS5` proxy + TCP overseas upstream and secret redaction), and Stage 23 (`23/23`, `API_USER`/`API_PASS` Basic Auth enforcement and authenticated `WATCH_CUSTOM=yes` hot-reload with `status.json` verification).
+  - Updated `README.md` and `README.zh-CN.md` to document `sodadns test --json`, `CNAUTO=no` overseas skip behavior, dual DNSSEC checks, and the 23-stage E2E suite.
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `go test -race -count=1 ./...` 5/5 PASS; `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on all `77/77` embedded `<<'PY'` blocks in `scripts/live-e2e.sh`; live extracted harness smoke test exercising `mock_socks5.py` + `mock_overseas_dns.py` (`tcp` mode); Markdown links/anchors and GitHub templates schema verification PASS.
+  - `CHECKS_NOT_RUN`: Full local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; full 23-stage suite including Stage 12 `dnssec_unsigned` against real `unbound` + `oxidns` verified by GitHub Actions CI `live-e2e` on PR).
+
 ## 2026-12-05 (Runtime status.json, sodadns status CLI, and SIGHUP manual reload, Closes #4)
 
 - **Boot Mode & LKG Fallback Metadata (`internal/render/files.go`, `internal/render/render_test.go`)**:
@@ -15,7 +31,7 @@ All notable changes to SodaDNS are documented in reverse chronological order.
   - Added Stage 20 (`20/20`) to `scripts/live-e2e.sh` verifying `status.json`, `sodadns status --json`, `SIGHUP` rejection & recovery under `WATCH_CUSTOM=no`, dead controller PID detection, and LKG fallback degraded status + `SIGHUP` recovery.
   - Updated `README.md` and `README.zh-CN.md` to document `${RUN_DIR}/status.json`, `sodadns status [--json] [--run-dir ...]`, `SIGHUP` manual custom-file reload, and the 20-stage E2E suite.
 - **Verification Evidence**:
-  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on all 63 embedded `<<'PY'` blocks in `scripts/live-e2e.sh` + Markdown link/anchor verification PASS.
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8-file YAML check, `actionlint`, working-tree + git-history hygiene); `python3` `ast.parse` on `53` embedded `<<'PY'` blocks in `scripts/live-e2e.sh` (of `63` total; expanded to `77/77` full-match regex in PR-5) + Markdown link/anchor verification PASS.
   - `CHECKS_NOT_RUN`: Local real-binary `./scripts/live-e2e.sh` (requires `oxidns` binary not present in local `PATH`; verified by GitHub Actions CI `live-e2e` on PR).
 
 ## 2026-12-05 (Multi-address LISTEN_ADDR binding, Closes #3)

@@ -99,24 +99,56 @@ track_pid() {
   TRACKED_PIDS+=("$1")
 }
 
+untrack_pid() {
+  local target="$1"
+  local next=()
+  local p
+  if [[ "${#TRACKED_PIDS[@]}" -gt 0 ]]; then
+    for p in "${TRACKED_PIDS[@]}"; do
+      if [[ "${p}" != "${target}" ]]; then
+        next+=("${p}")
+      fi
+    done
+  fi
+  if [[ "${#next[@]}" -gt 0 ]]; then
+    TRACKED_PIDS=("${next[@]}")
+  else
+    TRACKED_PIDS=()
+  fi
+}
+
+pid_is_running() {
+  local pid="$1"
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    return 1
+  fi
+  local st
+  st="$(ps -o stat= -p "${pid}" 2>/dev/null | tr -d '[:space:]')"
+  if [[ -z "${st}" || "${st}" == Z* ]]; then
+    return 1
+  fi
+  return 0
+}
+
 stop_pid() {
   local pid="$1"
   if [[ -z "${pid}" ]]; then
     return 0
   fi
-  if kill -0 "${pid}" 2>/dev/null; then
+  if pid_is_running "${pid}"; then
     kill -TERM "${pid}" 2>/dev/null || true
     for _ in $(seq 1 40); do
-      if ! kill -0 "${pid}" 2>/dev/null; then
+      if ! pid_is_running "${pid}"; then
         break
       fi
       sleep 0.1
     done
-    if kill -0 "${pid}" 2>/dev/null; then
+    if pid_is_running "${pid}"; then
       kill -KILL "${pid}" 2>/dev/null || true
     fi
-    wait "${pid}" 2>/dev/null || true
   fi
+  wait "${pid}" 2>/dev/null || true
+  untrack_pid "${pid}"
 }
 
 find_leftovers() {
@@ -189,6 +221,7 @@ stop_clean_and_verify() {
   wait "${pid}"
   local rc=$?
   set -e
+  untrack_pid "${pid}"
   if [[ "${expect_zero}" -eq 1 && "${rc}" -ne 0 ]]; then
     die "expected ${label} exit 0 on SIGTERM, got ${rc}"
   fi
@@ -343,9 +376,14 @@ wait_readyz() {
   local pid="$1"
   local api_port="$2"
   local label="$3"
+  local auth_userpass="${4:-}"
   for _ in $(seq 1 150); do
     kill -0 "${pid}" 2>/dev/null || die "${label} exited prematurely during startup"
-    if curl -fsS --noproxy '*' "http://127.0.0.1:${api_port}/api/readyz" >/dev/null 2>&1; then
+    if [[ -n "${auth_userpass}" ]]; then
+      if curl -fsS --noproxy '*' -u "${auth_userpass}" "http://127.0.0.1:${api_port}/api/readyz" >/dev/null 2>&1; then
+        return 0
+      fi
+    elif curl -fsS --noproxy '*' "http://127.0.0.1:${api_port}/api/readyz" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.1
@@ -423,7 +461,7 @@ step "Allocating free localhost ports"
 read -r DNS_PORT UB_PORT API_PORT MOCK_OVERSEAS_PORT MOCK_CN_PORT MOCK_CF_PORT < <(alloc_ports tcpudp tcpudp tcp udp udp udp)
 echo "Ports: DNS=${DNS_PORT} UNBOUND=${UB_PORT} API=${API_PORT} MOCK_OVERSEAS=${MOCK_OVERSEAS_PORT} MOCK_CN=${MOCK_CN_PORT} MOCK_CF=${MOCK_CF_PORT}"
 
-step "Writing test harnesses (mock DNS responders, blackhole TCP, DNS query helper)"
+step "Writing test harnesses (mock DNS responders, mock SOCKS5, blackhole TCP, DNS query helper)"
 cat > "${WORK_DIR}/mock_overseas_dns.py" <<'PY'
 import concurrent.futures
 import json
@@ -440,8 +478,9 @@ STATS_FILE = sys.argv[2]
 READY_FILE = sys.argv[3]
 ROLE = sys.argv[4] if len(sys.argv) > 4 else "overseas"
 DELAY_S = float(sys.argv[5]) if len(sys.argv) > 5 else (0.04 if ROLE == "overseas" else 0.005)
+TRANSPORT = sys.argv[6].lower() if len(sys.argv) > 6 else "udp"
 
-QTYPE_NAMES = {1: "A", 2: "NS", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 65: "HTTPS"}
+QTYPE_NAMES = {1: "A", 2: "NS", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 43: "DS", 48: "DNSKEY", 65: "HTTPS"}
 
 lock = threading.Lock()
 stats = {"total": 0, "by_qname": {}, "by_qname_qtype": {}}
@@ -538,6 +577,11 @@ def build_response(req: bytes, qname: str, qtype: int, question: bytes) -> bytes
         header = txid + bytes([flags_hi, DNS_FLAG_RA | RCODE_NXDOMAIN]) + struct.pack("!HHHH", 1, 0, 1, 0)
         return header + question + SOA_RR
 
+    if ROLE == "dnssec_unsigned":
+        if qtype == 1:
+            return ok_answer(rr_a("93.184.216.34", ttl=60))
+        return nodata(with_soa=False)
+
     if ROLE == "cn_fallback":
         if qname == "cn-local-test.example" and qtype == 1:
             return ok_answer(rr_a("223.5.5.5"))
@@ -595,10 +639,10 @@ def build_response(req: bytes, qname: str, qtype: int, question: bytes) -> bytes
     return nxdomain()
 
 
-def handle_packet(sock: socket.socket, data: bytes, addr):
+def process_query(data: bytes):
     parsed = parse_question(data)
     if parsed is None:
-        return
+        return None
     qname, qtype, _qclass, question = parsed
     qtype_name = QTYPE_NAMES.get(qtype, f"TYPE{qtype}")
     key = f"{qname}:{qtype_name}"
@@ -609,11 +653,59 @@ def handle_packet(sock: socket.socket, data: bytes, addr):
         write_stats()
     if DELAY_S > 0:
         time.sleep(DELAY_S)
-    resp = build_response(data, qname, qtype, question)
+    return build_response(data, qname, qtype, question)
+
+
+def handle_packet(sock: socket.socket, data: bytes, addr):
+    resp = process_query(data)
+    if resp is None:
+        return
     try:
         sock.sendto(resp, addr)
     except OSError:
         pass
+
+
+def recv_exact(conn: socket.socket, n: int):
+    buf = bytearray()
+    while len(buf) < n:
+        try:
+            chunk = conn.recv(n - len(buf))
+        except socket.timeout:
+            if stop_event.is_set():
+                return None
+            continue
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def handle_tcp_conn(conn: socket.socket):
+    conn.settimeout(0.5)
+    try:
+        while not stop_event.is_set():
+            hdr = recv_exact(conn, 2)
+            if hdr is None:
+                break
+            msg_len = struct.unpack("!H", hdr)[0]
+            if msg_len == 0:
+                break
+            data = recv_exact(conn, msg_len)
+            if data is None:
+                break
+            resp = process_query(data)
+            if resp is not None:
+                conn.sendall(struct.pack("!H", len(resp)) + resp)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def main():
@@ -623,9 +715,19 @@ def main():
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("127.0.0.1", PORT))
-    sock.settimeout(0.2)
+    if TRANSPORT == "tcp":
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", PORT))
+        sock.listen(64)
+        sock.settimeout(0.2)
+    elif TRANSPORT == "udp":
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", PORT))
+        sock.settimeout(0.2)
+    else:
+        raise ValueError(f"unsupported transport: {TRANSPORT}")
+
     with lock:
         write_stats()
     with open(READY_FILE, "w", encoding="utf-8") as fh:
@@ -634,13 +736,245 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
         while not stop_event.is_set():
             try:
-                data, addr = sock.recvfrom(4096)
+                if TRANSPORT == "tcp":
+                    conn, _addr = sock.accept()
+                    pool.submit(handle_tcp_conn, conn)
+                else:
+                    data, addr = sock.recvfrom(4096)
+                    pool.submit(handle_packet, sock, data, addr)
             except socket.timeout:
                 continue
             except OSError:
                 break
-            pool.submit(handle_packet, sock, data, addr)
     sock.close()
+
+
+if __name__ == "__main__":
+    main()
+PY
+
+cat > "${WORK_DIR}/mock_socks5.py" <<'PY'
+import json
+import os
+import signal
+import socket
+import struct
+import sys
+import threading
+
+PORT = int(sys.argv[1])
+STATS_FILE = sys.argv[2]
+READY_FILE = sys.argv[3]
+EXPECTED_USER = sys.argv[4]
+EXPECTED_PASS = sys.argv[5]
+
+lock = threading.Lock()
+stats = {"auth_ok": 0, "auth_fail": 0, "connects": 0, "targets": []}
+stop_event = threading.Event()
+
+
+def write_stats():
+    tmp = STATS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(stats, fh)
+    os.replace(tmp, STATS_FILE)
+
+
+def recv_exact(conn: socket.socket, n: int):
+    buf = bytearray()
+    while len(buf) < n:
+        try:
+            chunk = conn.recv(n - len(buf))
+        except socket.timeout:
+            if stop_event.is_set():
+                return None
+            continue
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def pipe_stream(src: socket.socket, dst: socket.socket):
+    try:
+        while not stop_event.is_set():
+            try:
+                data = src.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def handle_client(conn: socket.socket):
+    conn.settimeout(0.5)
+    upstream = None
+    try:
+        hdr = recv_exact(conn, 2)
+        if hdr is None or hdr[0] != 0x05:
+            return
+        nmethods = hdr[1]
+        methods = recv_exact(conn, nmethods)
+        if methods is None:
+            return
+        if 0x02 not in methods:
+            conn.sendall(b"\x05\xff")
+            with lock:
+                stats["auth_fail"] += 1
+                write_stats()
+            return
+        conn.sendall(b"\x05\x02")
+
+        auth_hdr = recv_exact(conn, 2)
+        if auth_hdr is None:
+            return
+        if auth_hdr[0] != 0x01:
+            conn.sendall(b"\x01\x01")
+            with lock:
+                stats["auth_fail"] += 1
+                write_stats()
+            return
+        ulen = auth_hdr[1]
+        raw_user = recv_exact(conn, ulen)
+        if raw_user is None:
+            return
+        plen_b = recv_exact(conn, 1)
+        if plen_b is None:
+            return
+        raw_pass = recv_exact(conn, plen_b[0])
+        if raw_pass is None:
+            return
+        user = raw_user.decode("utf-8", errors="replace")
+        passwd = raw_pass.decode("utf-8", errors="replace")
+        if user != EXPECTED_USER or passwd != EXPECTED_PASS:
+            conn.sendall(b"\x01\x01")
+            with lock:
+                stats["auth_fail"] += 1
+                write_stats()
+            return
+        with lock:
+            stats["auth_ok"] += 1
+            write_stats()
+        conn.sendall(b"\x01\x00")
+
+        req_hdr = recv_exact(conn, 4)
+        if req_hdr is None:
+            return
+        if req_hdr[0] != 0x05 or req_hdr[1] != 0x01:
+            conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+            return
+        atyp = req_hdr[3]
+        if atyp == 0x01:
+            raw_addr = recv_exact(conn, 4)
+            if raw_addr is None:
+                return
+            host = socket.inet_ntop(socket.AF_INET, raw_addr)
+        elif atyp == 0x03:
+            dlen_b = recv_exact(conn, 1)
+            if dlen_b is None:
+                return
+            raw_addr = recv_exact(conn, dlen_b[0])
+            if raw_addr is None:
+                return
+            host = raw_addr.decode("ascii", errors="replace")
+        elif atyp == 0x04:
+            raw_addr = recv_exact(conn, 16)
+            if raw_addr is None:
+                return
+            host = socket.inet_ntop(socket.AF_INET6, raw_addr)
+        else:
+            conn.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+            return
+
+        raw_port = recv_exact(conn, 2)
+        if raw_port is None:
+            return
+        port = struct.unpack("!H", raw_port)[0]
+
+        try:
+            upstream = socket.create_connection((host, port), timeout=5.0)
+        except OSError:
+            conn.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+            return
+        upstream.settimeout(0.5)
+
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        with lock:
+            stats["connects"] += 1
+            stats["targets"].append(target)
+            write_stats()
+
+        if upstream.family == socket.AF_INET:
+            bind_ip = socket.inet_aton(upstream.getsockname()[0])
+            bind_port = upstream.getsockname()[1]
+        else:
+            bind_ip = b"\x00\x00\x00\x00"
+            bind_port = 0
+        conn.sendall(b"\x05\x00\x00\x01" + bind_ip + struct.pack("!H", bind_port))
+
+        t = threading.Thread(target=pipe_stream, args=(upstream, conn), daemon=True)
+        t.start()
+        pipe_stream(conn, upstream)
+        t.join(timeout=1.0)
+    except OSError:
+        pass
+    finally:
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def main():
+    def _stop(_sig, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", PORT))
+    srv.listen(64)
+    srv.settimeout(0.2)
+
+    with lock:
+        write_stats()
+    with open(READY_FILE, "w", encoding="utf-8") as fh:
+        fh.write("ready\n")
+
+    workers = []
+    while not stop_event.is_set():
+        try:
+            conn, _addr = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
+        t.start()
+        workers.append(t)
+
+    srv.close()
+    for t in workers:
+        t.join(timeout=1.0)
 
 
 if __name__ == "__main__":
@@ -931,7 +1265,7 @@ export DNSPORT="${DNS_PORT}"
 export UNBOUND_PORT="${UB_PORT}"
 export OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}"
 
-step "1/20 Verifying sodadns render --validate, custom file preservation, and legacy warning"
+step "1/23 Verifying sodadns render --validate, custom file preservation, and legacy warning"
 "${SODADNS_BIN}" render --validate
 for f in hosts.txt force_nocn.txt force_cn.txt unbound_custom.conf; do
   cmp -s "${SEED_CUSTOM_DIR}/${f}" "${DATA_DIR}/custom/${f}" \
@@ -944,7 +1278,7 @@ grep -qF "SERVER_IP" <<< "${legacy_err}" \
   || die "expected SERVER_IP in legacy warning, got: ${legacy_err}"
 echo "Render validation, custom file preservation, and legacy env warning passed."
 
-step "2/20 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
+step "2/23 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
 printf 'corrupt-geoip-dat-payload-for-e2e\n' > "${DATA_DIR}/rules/geoip.dat"
 python3 - "${DATA_DIR}/rules/geoip.dat" <<'PY'
 import os, sys, time
@@ -980,14 +1314,14 @@ grep -qF "sodadns" <<< "${metrics_body}" \
   || die "/api/metrics missing sodadns metric prefix"
 echo "Corrupt geoip.dat rejected by render --validate, self-healed by sodadns run, and API/metrics verified."
 
-step "3/20 Running sodadns test --quick (LISTEN_ADDR + DNSPORT + localhost. A)"
+step "3/23 Running sodadns test --quick (LISTEN_ADDR + DNSPORT + localhost. A)"
 quick_out="$("${SODADNS_BIN}" test --quick --cn-domain cn-local-test.example)"
 printf '%s\n' "${quick_out}"
 grep -qF "[PASS] unbound_alive" <<< "${quick_out}" || die "quick test missing [PASS] unbound_alive"
 grep -qF "qname=localhost." <<< "${quick_out}" || die "quick test unbound_alive did not query localhost."
 grep -qF "[PASS] dns_alive" <<< "${quick_out}" || die "quick test missing [PASS] dns_alive"
 
-step "4/20 Verifying USE_HOSTS=yes (local.sodadns.test -> 192.0.2.10)"
+step "4/23 Verifying USE_HOSTS=yes (local.sodadns.test -> 192.0.2.10)"
 hosts_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" local.sodadns.test A)"
 echo "local.sodadns.test A => ${hosts_res}"
 python3 - "${hosts_res}" <<'PY'
@@ -997,7 +1331,7 @@ assert res["rcode"] == 0, f"expected NOERROR, got {res}"
 assert "192.0.2.10" in res["ips"], f"expected 192.0.2.10 in {res}"
 PY
 
-step "5/20 Verifying P1-1 forced overseas TXT and A cold/warm cache hit"
+step "5/23 Verifying P1-1 forced overseas TXT and A cold/warm cache hit"
 txt_before="$(mock_stat_qname_qtype "${MOCK_OVERSEAS_STATS}" "overseas-test.example:TXT")"
 ov_txt="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" overseas-test.example TXT)"
 txt_after="$(mock_stat_qname_qtype "${MOCK_OVERSEAS_STATS}" "overseas-test.example:TXT")"
@@ -1025,7 +1359,7 @@ assert cold["latency_ms"] >= 30.0, f"expected cold query to hit 40ms mock upstre
 assert warm["latency_ms"] < 5.0, f"expected warm query <5ms cache hit, got {warm}"
 PY
 
-step "6/20 Verifying P1-2 unclassified split-horizon and local-domain isolation"
+step "6/23 Verifying P1-2 unclassified split-horizon and local-domain isolation"
 tot_before="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 uc_cn="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" unclassified-cn.example A)"
 tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
@@ -1079,7 +1413,7 @@ tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 echo "local queries => lan=${loc_lan} home.arpa=${loc_home} ptr=${loc_ptr} (mock_delta=$((tot_after - tot_before)))"
 [[ $((tot_after - tot_before)) -eq 0 ]] || die "local/private queries leaked to mock overseas"
 
-step "7/20 Running full sodadns test (7 checks PASS)"
+step "7/23 Running full sodadns test (7 checks PASS)"
 selftest_out="$("${SODADNS_BIN}" test \
   --cn-domain cn-local-test.example \
   --overseas-domain overseas-test.example \
@@ -1091,7 +1425,7 @@ for check_name in unbound_alive cn_resolution overseas_resolution negative_cache
     || die "expected [PASS] ${check_name} in self-test output"
 done
 
-step "8/20 Running sodadns bench smoke and clean SIGTERM shutdown"
+step "8/23 Running sodadns bench smoke and clean SIGTERM shutdown"
 warm_bench_json="$("${SODADNS_BIN}" bench \
   --workload warm \
   --concurrency 16 \
@@ -1140,7 +1474,7 @@ PY
 stop_clean_and_verify "${SODADNS_PID}" "${RUN_DIR}" "main sodadns" 1
 echo "Clean SIGTERM shutdown (exit 0) and zero leftover children verified."
 
-step "9/20 Verifying P1-4 ACL (ALLOW_CLIENTS rejects 127.0.0.1 with REFUSED while keeping localhost. A healthcheck alive)"
+step "9/23 Verifying P1-4 ACL (ALLOW_CLIENTS rejects 127.0.0.1 with REFUSED while keeping localhost. A healthcheck alive)"
 read -r ACL_DNS_PORT ACL_UB_PORT ACL_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 ACL_DATA_DIR="${WORK_DIR}/acl-data"
 ACL_RUN_DIR="${WORK_DIR}/acl-run"
@@ -1171,7 +1505,7 @@ grep -qF "[PASS] dns_alive" <<< "${acl_quick}" \
   || die "expected loopback localhost. A healthcheck to pass under LAN-only ALLOW_CLIENTS: ${acl_quick}"
 stop_clean_and_verify "${ACL_PID}" "${ACL_RUN_DIR}" "sodadns ACL instance" 1
 
-step "10/20 Verifying P1-5 fallback on Unbound stall/timeout (fallback_unclassified + CNFALL=yes)"
+step "10/23 Verifying P1-5 fallback on Unbound stall/timeout (fallback_unclassified + CNFALL=yes)"
 read -r FB_DNS_PORT BLACKHOLE_PORT FB_API_PORT < <(alloc_ports tcpudp tcp tcp)
 BLACKHOLE_READY="${WORK_DIR}/blackhole.ready"
 python3 "${WORK_DIR}/blackhole_tcp.py" "${BLACKHOLE_PORT}" "${BLACKHOLE_READY}" >"${WORK_DIR}/blackhole.log" 2>&1 &
@@ -1224,7 +1558,7 @@ PY
 stop_clean_and_verify "${FB_PID}" "${FB_RUN_DIR}" "oxidns fallback instance" 0
 stop_pid "${BLACKHOLE_PID}"
 
-step "11/20 Verifying P3 IPv6 modes (IPV6=cn_only and IPV6=cn_prefer_v4)"
+step "11/23 Verifying P3 IPv6 modes (IPV6=cn_only and IPV6=cn_prefer_v4)"
 read -r V6A_DNS_PORT V6A_UB_PORT V6A_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 V6A_DATA_DIR="${WORK_DIR}/v6-cn-only-data"
 V6A_RUN_DIR="${WORK_DIR}/v6-cn-only-run"
@@ -1286,19 +1620,48 @@ assert v6only["rcode"] == 0 and "2001:db8:6::6" in v6only["ips"], f"expected IPv
 PY
 stop_clean_and_verify "${V6B_PID}" "${V6B_RUN_DIR}" "sodadns IPV6=cn_prefer_v4" 1
 
-step "12/20 Verifying P1-3 DNSSEC=yes (root.key bootstrap + Unbound local smoke)"
-read -r DS_DNS_PORT DS_UB_PORT DS_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
+step "12/23 Verifying P1-3 DNSSEC=yes offline bad-signature SERVFAIL fail-closed and sodadns test --json"
+read -r DS_DNS_PORT DS_UB_PORT DS_API_PORT DS_MOCK_PORT < <(alloc_ports tcpudp tcpudp tcp udp)
+DS_MOCK_STATS="${WORK_DIR}/mock-ds-stats.json"
+DS_MOCK_READY="${WORK_DIR}/mock-ds.ready"
+python3 "${WORK_DIR}/mock_overseas_dns.py" "${DS_MOCK_PORT}" "${DS_MOCK_STATS}" "${DS_MOCK_READY}" dnssec_unsigned 0 >"${WORK_DIR}/mock-ds.log" 2>&1 &
+DS_MOCK_PID="$!"
+track_pid "${DS_MOCK_PID}"
+wait_file "${DS_MOCK_PID}" "${DS_MOCK_READY}" "mock dnssec_unsigned DNS"
+
 DS_DATA_DIR="${WORK_DIR}/dnssec-data"
 DS_RUN_DIR="${WORK_DIR}/dnssec-run"
 mkdir -p "${DS_DATA_DIR}/custom" "${DS_RUN_DIR}"
 cp -a "${SEED_CUSTOM_DIR}/." "${DS_DATA_DIR}/custom/"
+cat > "${DS_DATA_DIR}/custom/unbound_custom.conf" <<EOF
+server:
+  do-not-query-localhost: no
+  local-zone: "cn-local-test.example." static
+  local-data: "cn-local-test.example. 120 IN A 223.5.5.5"
+
+forward-zone:
+  name: "."
+  forward-addr: 127.0.0.1@${DS_MOCK_PORT}
+EOF
+cat > "${DS_DATA_DIR}/custom/force_cn.txt" <<'EOF'
+domain:cn-local-test.example
+domain:cn-bogus-dnssec.example
+EOF
+cat > "${DS_DATA_DIR}/custom/force_nocn.txt" <<'EOF'
+domain:overseas-test.example
+EOF
+
 DATA_DIR="${DS_DATA_DIR}" \
 RUN_DIR="${DS_RUN_DIR}" \
 DNSPORT="${DS_DNS_PORT}" \
 UNBOUND_PORT="${DS_UB_PORT}" \
 API_LISTEN="127.0.0.1:${DS_API_PORT}" \
 DNSSEC=yes \
-CNAUTO=no \
+CNAUTO=yes \
+CNFALL=yes \
+CN_FALLBACK_UPSTREAMS="udp://127.0.0.1:${MOCK_CN_PORT}" \
+OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}" \
+WATCH_CUSTOM=no \
 "${SODADNS_BIN}" render --validate
 
 [[ -s "${DS_DATA_DIR}/rules/root.key" ]] || die "DNSSEC=yes did not materialize non-empty root.key"
@@ -1310,7 +1673,11 @@ DNSPORT="${DS_DNS_PORT}" \
 UNBOUND_PORT="${DS_UB_PORT}" \
 API_LISTEN="127.0.0.1:${DS_API_PORT}" \
 DNSSEC=yes \
-CNAUTO=no \
+CNAUTO=yes \
+CNFALL=yes \
+CN_FALLBACK_UPSTREAMS="udp://127.0.0.1:${MOCK_CN_PORT}" \
+OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}" \
+WATCH_CUSTOM=no \
 "${SODADNS_BIN}" run >"${WORK_DIR}/dnssec.log" 2>&1 &
 DS_PID="$!"
 track_pid "${DS_PID}"
@@ -1322,10 +1689,99 @@ printf '%s\n' "${DS_QUICK_OUT}"
 grep -qF "[PASS] unbound_alive" <<< "${DS_QUICK_OUT}" || die "DNSSEC quick test missing [PASS] unbound_alive"
 grep -qF "[PASS] dns_alive" <<< "${DS_QUICK_OUT}" || die "DNSSEC quick test missing [PASS] dns_alive"
 
-stop_clean_and_verify "${DS_PID}" "${DS_RUN_DIR}" "sodadns DNSSEC=yes" 1
-echo "DNSSEC=yes root.key bootstrap, validator quick test, and clean shutdown verified."
+ds_ov_tot_before="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+ds_ov_q_before="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "dnssec-bogus.example")"
+ds_cn_tot_before="$(mock_stat_total "${MOCK_CN_STATS}")"
+ds_cn_q_before="$(mock_stat_qname "${MOCK_CN_STATS}" "cn-bogus-dnssec.example")"
 
-step "13/20 Verifying CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry"
+ds_bogus_unclass="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DS_DNS_PORT}" dnssec-bogus.example A)"
+ds_ov_tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+ds_ov_q_after="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "dnssec-bogus.example")"
+echo "dnssec-bogus.example A (unclassified) => ${ds_bogus_unclass} (mock_ov_q_delta=$((ds_ov_q_after - ds_ov_q_before)) mock_ov_tot_delta=$((ds_ov_tot_after - ds_ov_tot_before)))"
+python3 - "${ds_bogus_unclass}" "${ds_ov_q_before}" "${ds_ov_q_after}" "${ds_ov_tot_before}" "${ds_ov_tot_after}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 2 and res["answers"] == 0, f"expected SERVFAIL (2) with 0 answers: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "dnssec-bogus.example leaked to mock overseas"
+assert int(sys.argv[5]) - int(sys.argv[4]) == 0, "unclassified DNSSEC SERVFAIL triggered mock overseas fallback"
+PY
+
+ds_bogus_cn="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DS_DNS_PORT}" cn-bogus-dnssec.example A)"
+ds_cn_tot_after="$(mock_stat_total "${MOCK_CN_STATS}")"
+ds_cn_q_after="$(mock_stat_qname "${MOCK_CN_STATS}" "cn-bogus-dnssec.example")"
+echo "cn-bogus-dnssec.example A (force_cn + CNFALL=yes) => ${ds_bogus_cn} (mock_cn_q_delta=$((ds_cn_q_after - ds_cn_q_before)) mock_cn_tot_delta=$((ds_cn_tot_after - ds_cn_tot_before)))"
+python3 - "${ds_bogus_cn}" "${ds_cn_q_before}" "${ds_cn_q_after}" "${ds_cn_tot_before}" "${ds_cn_tot_after}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 2 and res["answers"] == 0, f"expected SERVFAIL (2) with 0 answers: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "cn-bogus-dnssec.example leaked to mock CN fallback"
+assert int(sys.argv[5]) - int(sys.argv[4]) == 0, "forced-CN DNSSEC SERVFAIL triggered mock CN fallback"
+PY
+
+ds_mock_bogus="$(mock_stat_qname "${DS_MOCK_STATS}" "dnssec-bogus.example")"
+ds_mock_cn_bogus="$(mock_stat_qname "${DS_MOCK_STATS}" "cn-bogus-dnssec.example")"
+ds_mock_tot="$(mock_stat_total "${DS_MOCK_STATS}")"
+echo "dnssec_unsigned mock hits: total=${ds_mock_tot} dnssec-bogus=${ds_mock_bogus} cn-bogus-dnssec=${ds_mock_cn_bogus}"
+python3 - "${ds_mock_tot}" "${ds_mock_bogus}" "${ds_mock_cn_bogus}" <<'PY'
+import sys
+tot, bogus, cn_bogus = [int(a) for a in sys.argv[1:]]
+assert tot >= 2, f"expected dnssec_unsigned mock total >= 2, got {tot}"
+assert bogus >= 1, f"expected Unbound to query dnssec-bogus.example at unsigned mock, got {bogus}"
+assert cn_bogus >= 1, f"expected Unbound to query cn-bogus-dnssec.example at unsigned mock, got {cn_bogus}"
+PY
+
+set +e
+DS_JSON_CNAUTO="$(DNSSEC=yes CNAUTO=yes "${SODADNS_BIN}" test --json \
+  --target "127.0.0.1:${DS_DNS_PORT}" \
+  --unbound "127.0.0.1:${DS_UB_PORT}" \
+  --cn-domain cn-local-test.example \
+  --overseas-domain overseas-test.example \
+  --dnssec-bad-domain dnssec-bogus.example)"
+ds_json_cnauto_rc=$?
+set -e
+[[ "${ds_json_cnauto_rc}" -eq 0 ]] || die "DNSSEC=yes CNAUTO=yes sodadns test --json exited ${ds_json_cnauto_rc}: ${DS_JSON_CNAUTO}"
+python3 - "${DS_JSON_CNAUTO}" "127.0.0.1:${DS_DNS_PORT}" "127.0.0.1:${DS_UB_PORT}" <<'PY'
+import json, sys
+rep = json.loads(sys.argv[1])
+target_addr, ub_addr = sys.argv[2], sys.argv[3]
+assert rep["passed"] is True, f"expected passed=true: {rep}"
+assert rep["total_count"] > 0 and rep["passed_count"] == rep["total_count"], f"expected all checks passed: {rep}"
+by_name = {c["name"]: c for c in rep["checks"]}
+assert by_name.get("overseas_resolution", {}).get("passed") is True, f"expected overseas_resolution pass: {rep}"
+e2e = by_name.get("dnssec_validation", {})
+ub = by_name.get("unbound_dnssec", {})
+assert e2e.get("passed") is True and target_addr in e2e.get("detail", ""), f"unexpected dnssec_validation: {e2e}"
+assert ub.get("passed") is True and ub_addr in ub.get("detail", ""), f"unexpected unbound_dnssec: {ub}"
+PY
+
+set +e
+DS_JSON_NOCNAUTO="$(DNSSEC=yes CNAUTO=no "${SODADNS_BIN}" test --json \
+  --target "127.0.0.1:${DS_DNS_PORT}" \
+  --unbound "127.0.0.1:${DS_UB_PORT}" \
+  --cn-domain cn-local-test.example \
+  --dnssec-bad-domain dnssec-bogus.example)"
+ds_json_nocnauto_rc=$?
+set -e
+[[ "${ds_json_nocnauto_rc}" -eq 0 ]] || die "DNSSEC=yes CNAUTO=no sodadns test --json exited ${ds_json_nocnauto_rc}: ${DS_JSON_NOCNAUTO}"
+python3 - "${DS_JSON_NOCNAUTO}" "127.0.0.1:${DS_DNS_PORT}" "127.0.0.1:${DS_UB_PORT}" <<'PY'
+import json, sys
+rep = json.loads(sys.argv[1])
+target_addr, ub_addr = sys.argv[2], sys.argv[3]
+assert rep["passed"] is True, f"expected passed=true: {rep}"
+assert rep["total_count"] > 0 and rep["passed_count"] == rep["total_count"], f"expected all checks passed: {rep}"
+by_name = {c["name"]: c for c in rep["checks"]}
+assert "overseas_resolution" not in by_name, f"expected overseas_resolution skipped when CNAUTO=no: {rep}"
+e2e = by_name.get("dnssec_validation", {})
+ub = by_name.get("unbound_dnssec", {})
+assert e2e.get("passed") is True and target_addr in e2e.get("detail", ""), f"unexpected dnssec_validation: {e2e}"
+assert ub.get("passed") is True and ub_addr in ub.get("detail", ""), f"unexpected unbound_dnssec: {ub}"
+PY
+
+stop_clean_and_verify "${DS_PID}" "${DS_RUN_DIR}" "sodadns DNSSEC=yes" 1
+stop_pid "${DS_MOCK_PID}"
+echo "DNSSEC=yes offline bad-signature SERVFAIL fail-closed, sodadns test --json (CNAUTO=yes/no), and clean shutdown verified."
+
+step "13/23 Verifying CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry"
 read -r CF_DNS_PORT CF_UB_PORT CF_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 CF_DATA_DIR="${WORK_DIR}/cf-data"
 CF_RUN_DIR="${WORK_DIR}/cf-run"
@@ -1456,7 +1912,7 @@ PY
 stop_clean_and_verify "${CFE_PID}" "${CFE_RUN_DIR}" "sodadns CUSTOM_FORWARD non-lazy" 1
 echo "CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry verified."
 
-step "14/20 Verifying MIN_TTL=30 floor lifting, RULES_TTL=7, and force_ttl_rules.txt shorthand forms"
+step "14/23 Verifying MIN_TTL=30 floor lifting, RULES_TTL=7, and force_ttl_rules.txt shorthand forms"
 read -r TTL_DNS_PORT TTL_UB_PORT TTL_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 TTL_DATA_DIR="${WORK_DIR}/ttl-data"
 TTL_RUN_DIR="${WORK_DIR}/ttl-run"
@@ -1550,7 +2006,7 @@ assert "223.5.5.5" in alias["ips"], f"expected 223.5.5.5 in alias response: {ali
 PY
 echo "RULES_TTL=7 and all force_ttl_rules.txt shorthand forms verified."
 
-step "15/20 Verifying WATCH_CUSTOM=yes live hot-reload (API on: provider, TTL rules, runtime-bad hosts/force_cn rejection, Unbound SIGHUP)"
+step "15/23 Verifying WATCH_CUSTOM=yes live hot-reload (API on: provider, TTL rules, runtime-bad hosts/force_cn rejection, Unbound SIGHUP)"
 ORIG_OXI_PID="$(find_pid_by_needle "start -c ${TTL_RUN_DIR}/oxidns.yaml" "oxidns (Step 15)")"
 ORIG_UB_PID="$(find_pid_by_needle "-d -p -c ${TTL_RUN_DIR}/unbound.conf" "unbound (Step 15)")"
 echo "Recorded child PIDs before hot-reload: oxidns=${ORIG_OXI_PID} unbound=${ORIG_UB_PID}"
@@ -1698,7 +2154,7 @@ echo "(d) unbound_custom.conf hot-reloaded via SIGHUP: ${hot_ub} (unbound pid un
 stop_clean_and_verify "${TTL_PID}" "${TTL_RUN_DIR}" "sodadns RULES_TTL + WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes (API on) live hot-reload and clean shutdown verified."
 
-step "16/20 Verifying WATCH_CUSTOM=yes under default API_ENABLE=no (touch noop, bad-edit rejection, clean restart)"
+step "16/23 Verifying WATCH_CUSTOM=yes under default API_ENABLE=no (touch noop, bad-edit rejection, clean restart)"
 read -r NOAPI_DNS_PORT NOAPI_UB_PORT < <(alloc_ports tcpudp tcpudp)
 NOAPI_DATA_DIR="${WORK_DIR}/noapi-data"
 NOAPI_RUN_DIR="${WORK_DIR}/noapi-run"
@@ -1797,7 +2253,7 @@ echo "(c) valid force_ttl_rules.txt restarted oxidns cleanly (${NOAPI_OXI_PID} -
 stop_clean_and_verify "${NOAPI_PID}" "${NOAPI_RUN_DIR}" "sodadns API_ENABLE=no WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes under default API_ENABLE=no verified."
 
-step "17/20 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
+step "17/23 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
 read -r LKG_DNS_PORT LKG_UB_PORT < <(alloc_ports tcpudp tcpudp)
 LKG_DATA_DIR="${WORK_DIR}/lkg-data"
 LKG_RUN_DIR="${WORK_DIR}/lkg-run"
@@ -1956,7 +2412,7 @@ PY
 stop_clean_and_verify "${LKG2_PID}" "${LKG_RUN_DIR}" "sodadns Stage 17 reboot LKG" 1
 echo "(c) reboot with broken /data/custom/hosts.txt booted cleanly from persisted LKG snapshot and served DNS."
 
-step "18/20 Verifying PR-2 GEOIP_URL/GEOSITE_URL mirror update, corrupt rejection, provider reload, and cache flush"
+step "18/23 Verifying PR-2 GEOIP_URL/GEOSITE_URL mirror update, corrupt rejection, provider reload, and cache flush"
 read -r RU_DNS_PORT RU_UB_PORT RU_API_PORT RU_HTTP_PORT < <(alloc_ports tcpudp tcpudp tcp tcp)
 RU_DATA_DIR="${WORK_DIR}/ru-data"
 RU_RUN_DIR="${WORK_DIR}/ru-run"
@@ -2218,7 +2674,7 @@ stop_clean_and_verify "${RU_PID}" "${RU_RUN_DIR}" "sodadns Stage 18 rule updater
 stop_pid "${RU_HTTP_PID}"
 echo "PR-2 mirror download, corrupt rejection, verified promotion, provider reload, and active cache flush verified."
 
-step "19/20 Verifying PR-3 multi-address LISTEN_ADDR binding (127.0.0.1,::1)"
+step "19/23 Verifying PR-3 multi-address LISTEN_ADDR binding (127.0.0.1,::1)"
 read -r ML_SECOND_IP ML_DNS_PORT < <(alloc_dual_loopback_port)
 ML_UB_PORT=""
 ML_API_PORT=""
@@ -2328,7 +2784,7 @@ echo "(e) sodadns test --quick verified explicit targets and LISTEN_ADDR=${ML_LI
 stop_clean_and_verify "${ML_PID}" "${ML_RUN_DIR}" "sodadns Stage 19 multi-listen" 1
 echo "PR-3 multi-address LISTEN_ADDR binding (${ML_LISTEN_ADDR}) verified."
 
-step "20/20 Verifying PR-4 status.json, sodadns status --json, and SIGHUP reload under WATCH_CUSTOM=no"
+step "20/23 Verifying PR-4 status.json, sodadns status --json, and SIGHUP reload under WATCH_CUSTOM=no"
 read -r ST_DNS_PORT ST_UB_PORT ST_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 ST_DATA_DIR="${WORK_DIR}/st-data"
 ST_RUN_DIR="${WORK_DIR}/st-run"
@@ -2547,5 +3003,298 @@ PY
 stop_clean_and_verify "${ST2_PID}" "${ST_RUN_DIR}" "sodadns Stage 20 LKG reboot" 1
 echo "(d) dead-PID detection, LKG fallback degraded status (exit 1), and SIGHUP recovery (exit 0) verified."
 
+step "21/23 Verifying CACHE_PERSIST=yes clean shutdown dump and restart restore"
+read -r CP_DNS_PORT CP_UB_PORT CP_API_PORT CP_DEAD_PORT < <(alloc_ports tcpudp tcpudp tcp udp)
+CP_DATA_DIR="${WORK_DIR}/cp-data"
+CP_RUN_DIR="${WORK_DIR}/cp-run"
+mkdir -p "${CP_DATA_DIR}/custom" "${CP_RUN_DIR}"
+cp -a "${SEED_CUSTOM_DIR}/." "${CP_DATA_DIR}/custom/"
+
+DATA_DIR="${CP_DATA_DIR}" \
+RUN_DIR="${CP_RUN_DIR}" \
+DNSPORT="${CP_DNS_PORT}" \
+UNBOUND_PORT="${CP_UB_PORT}" \
+API_ENABLE=yes \
+API_LISTEN="127.0.0.1:${CP_API_PORT}" \
+CACHE_PERSIST=yes \
+CNAUTO=yes \
+OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}" \
+WATCH_CUSTOM=no \
+"${SODADNS_BIN}" run >"${WORK_DIR}/cp1.log" 2>&1 &
+CP1_PID="$!"
+track_pid "${CP1_PID}"
+wait_readyz "${CP1_PID}" "${CP_API_PORT}" "sodadns Stage 21 boot 1"
+
+cp_ov_before="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "overseas-test.example")"
+cp_boot1_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${CP_DNS_PORT}" overseas-test.example A)"
+cp_ov_after="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "overseas-test.example")"
+echo "(a) boot 1 overseas-test.example A => ${cp_boot1_res} (mock_ov_delta=$((cp_ov_after - cp_ov_before)))"
+python3 - "${cp_boot1_res}" "${cp_ov_before}" "${cp_ov_after}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected 198.51.100.42 on boot 1: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) >= 1, "expected mock overseas hit on boot 1"
+PY
+
+stop_clean_and_verify "${CP1_PID}" "${CP_RUN_DIR}" "sodadns Stage 21 boot 1" 1
+[[ -s "${CP_DATA_DIR}/cache/oxidns_cache.bin" ]] || die "expected non-empty ${CP_DATA_DIR}/cache/oxidns_cache.bin after clean shutdown"
+echo "(b) persisted cache snapshot materialized at ${CP_DATA_DIR}/cache/oxidns_cache.bin"
+
+DATA_DIR="${CP_DATA_DIR}" \
+RUN_DIR="${CP_RUN_DIR}" \
+DNSPORT="${CP_DNS_PORT}" \
+UNBOUND_PORT="${CP_UB_PORT}" \
+API_ENABLE=yes \
+API_LISTEN="127.0.0.1:${CP_API_PORT}" \
+CACHE_PERSIST=yes \
+CNAUTO=yes \
+OVERSEAS_UPSTREAMS="udp://127.0.0.1:${CP_DEAD_PORT}" \
+QUERY_TIMEOUT=1s \
+WATCH_CUSTOM=no \
+"${SODADNS_BIN}" run >"${WORK_DIR}/cp2.log" 2>&1 &
+CP2_PID="$!"
+track_pid "${CP2_PID}"
+wait_readyz "${CP2_PID}" "${CP_API_PORT}" "sodadns Stage 21 boot 2"
+
+cp_tot_before="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+cp_boot2_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${CP_DNS_PORT}" overseas-test.example A)"
+cp_tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
+echo "(c) boot 2 (dead upstream) overseas-test.example A => ${cp_boot2_res} (mock_ov_tot_delta=$((cp_tot_after - cp_tot_before)))"
+python3 - "${cp_boot2_res}" "${cp_tot_before}" "${cp_tot_after}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected restored cache entry 198.51.100.42 on boot 2: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "unexpected mock overseas hit during boot 2 cache restore"
+PY
+stop_clean_and_verify "${CP2_PID}" "${CP_RUN_DIR}" "sodadns Stage 21 boot 2" 1
+echo "CACHE_PERSIST=yes shutdown dump and restart restore verified."
+
+step "22/23 Verifying RFC 1928/1929 authenticated SOCKS5 proxy and TCP overseas upstream"
+read -r S5_DNS_PORT S5_UB_PORT S5_API_PORT S5_PROXY_PORT S5_TCP_DNS_PORT < <(alloc_ports tcpudp tcpudp tcp tcp tcp)
+S5_DATA_DIR="${WORK_DIR}/s5-data"
+S5_RUN_DIR="${WORK_DIR}/s5-run"
+mkdir -p "${S5_DATA_DIR}/custom" "${S5_RUN_DIR}"
+cp -a "${SEED_CUSTOM_DIR}/." "${S5_DATA_DIR}/custom/"
+
+set +e
+s5_bad_out="$(DATA_DIR="${S5_DATA_DIR}" RUN_DIR="${S5_RUN_DIR}" DNSPORT="${S5_DNS_PORT}" UNBOUND_PORT="${S5_UB_PORT}" \
+  SOCKS5="socks5://s5user:s5secret@127.0.0.1:${S5_PROXY_PORT}" \
+  OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}" \
+  "${SODADNS_BIN}" render --validate 2>&1)"
+s5_bad_rc=$?
+set -e
+[[ "${s5_bad_rc}" -ne 0 ]] || die "expected SOCKS5 + udp:// OVERSEAS_UPSTREAMS to fail render --validate"
+grep -qF "OVERSEAS_UPSTREAMS" <<< "${s5_bad_out}" \
+  || die "expected SOCKS5 validation failure to mention OVERSEAS_UPSTREAMS, got: ${s5_bad_out}"
+if grep -qF "s5secret" <<< "${s5_bad_out}"; then
+  die "SOCKS5 validation failure leaked secret: ${s5_bad_out}"
+fi
+echo "(a) SOCKS5 + udp:// upstream rejected with redacted output"
+
+S5_TCP_DNS_STATS="${WORK_DIR}/mock-s5-tcp-dns-stats.json"
+S5_TCP_DNS_READY="${WORK_DIR}/mock-s5-tcp-dns.ready"
+python3 "${WORK_DIR}/mock_overseas_dns.py" "${S5_TCP_DNS_PORT}" "${S5_TCP_DNS_STATS}" "${S5_TCP_DNS_READY}" overseas 0.005 tcp >"${WORK_DIR}/mock-s5-tcp-dns.log" 2>&1 &
+S5_TCP_DNS_PID="$!"
+track_pid "${S5_TCP_DNS_PID}"
+wait_file "${S5_TCP_DNS_PID}" "${S5_TCP_DNS_READY}" "mock TCP overseas DNS"
+
+S5_PROXY_STATS="${WORK_DIR}/mock-s5-proxy-stats.json"
+S5_PROXY_READY="${WORK_DIR}/mock-s5-proxy.ready"
+python3 "${WORK_DIR}/mock_socks5.py" "${S5_PROXY_PORT}" "${S5_PROXY_STATS}" "${S5_PROXY_READY}" s5user s5secret >"${WORK_DIR}/mock-s5-proxy.log" 2>&1 &
+S5_PROXY_PID="$!"
+track_pid "${S5_PROXY_PID}"
+wait_file "${S5_PROXY_PID}" "${S5_PROXY_READY}" "mock SOCKS5 proxy"
+
+DATA_DIR="${S5_DATA_DIR}" \
+RUN_DIR="${S5_RUN_DIR}" \
+DNSPORT="${S5_DNS_PORT}" \
+UNBOUND_PORT="${S5_UB_PORT}" \
+API_ENABLE=yes \
+API_LISTEN="127.0.0.1:${S5_API_PORT}" \
+SOCKS5="socks5://s5user:s5secret@127.0.0.1:${S5_PROXY_PORT}" \
+OVERSEAS_UPSTREAMS="tcp://127.0.0.1:${S5_TCP_DNS_PORT}" \
+CNAUTO=yes \
+WATCH_CUSTOM=no \
+"${SODADNS_BIN}" run >"${WORK_DIR}/s5.log" 2>&1 &
+S5_PID="$!"
+track_pid "${S5_PID}"
+wait_readyz "${S5_PID}" "${S5_API_PORT}" "sodadns Stage 22 SOCKS5"
+
+s5_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" overseas-test.example A)"
+echo "(b) overseas-test.example A via authenticated SOCKS5 -> TCP DNS => ${s5_res}"
+python3 - "${s5_res}" "${S5_PROXY_STATS}" "${S5_TCP_DNS_STATS}" "127.0.0.1:${S5_TCP_DNS_PORT}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    proxy_stats = json.load(fh)
+with open(sys.argv[3], "r", encoding="utf-8") as fh:
+    dns_stats = json.load(fh)
+expected_target = sys.argv[4]
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected 198.51.100.42 via SOCKS5: {res}"
+assert proxy_stats["auth_ok"] >= 1, f"expected auth_ok >= 1: {proxy_stats}"
+assert proxy_stats["auth_fail"] == 0, f"expected auth_fail == 0: {proxy_stats}"
+assert proxy_stats["connects"] >= 1, f"expected connects >= 1: {proxy_stats}"
+assert expected_target in proxy_stats["targets"], f"expected {expected_target} in targets: {proxy_stats}"
+assert dns_stats["by_qname"].get("overseas-test.example", 0) >= 1, f"expected TCP mock DNS hit: {dns_stats}"
+PY
+
+s5_status_ready=0
+for _ in $(seq 1 20); do
+  if [[ -f "${S5_RUN_DIR}/status.json" ]]; then
+    s5_status_ready=1
+    break
+  fi
+  sleep 0.2
+done
+[[ "${s5_status_ready}" -eq 1 ]] || die "Stage 22 did not create ${S5_RUN_DIR}/status.json"
+if grep -qF "s5secret" "${S5_RUN_DIR}/status.json"; then
+  die "Stage 22 status.json leaked s5secret"
+fi
+if grep -qF "s5secret" "${WORK_DIR}/s5.log"; then
+  die "Stage 22 runtime log leaked s5secret"
+fi
+
+stop_clean_and_verify "${S5_PID}" "${S5_RUN_DIR}" "sodadns Stage 22 SOCKS5" 1
+stop_pid "${S5_PROXY_PID}"
+stop_pid "${S5_TCP_DNS_PID}"
+echo "Authenticated SOCKS5 proxy + TCP overseas upstream and secret redaction verified."
+
+step "23/23 Verifying API_USER/API_PASS Basic Auth enforcement and authenticated WATCH_CUSTOM=yes hot-reload"
+read -r AUTH_DNS_PORT AUTH_UB_PORT AUTH_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
+AUTH_DATA_DIR="${WORK_DIR}/auth-data"
+AUTH_RUN_DIR="${WORK_DIR}/auth-run"
+mkdir -p "${AUTH_DATA_DIR}/custom" "${AUTH_RUN_DIR}"
+cp -a "${SEED_CUSTOM_DIR}/." "${AUTH_DATA_DIR}/custom/"
+cat >> "${AUTH_DATA_DIR}/custom/unbound_custom.conf" <<'EOF'
+  local-zone: "hotreload-nocn.example." static
+  local-data: "hotreload-nocn.example. 60 IN A 223.5.5.5"
+  local-zone: "auth-hot-static.example." static
+EOF
+cat > "${AUTH_DATA_DIR}/custom/force_ttl_rules.txt" <<'EOF'
+# E2E authenticated hot-reload TTL rules
+EOF
+
+if DATA_DIR="${AUTH_DATA_DIR}" RUN_DIR="${AUTH_RUN_DIR}" DNSPORT="${AUTH_DNS_PORT}" UNBOUND_PORT="${AUTH_UB_PORT}" \
+   API_ENABLE=yes API_LISTEN="0.0.0.0:${AUTH_API_PORT}" API_USER="" API_PASS="" \
+   "${SODADNS_BIN}" render --validate >"${WORK_DIR}/auth-nonloopback.log" 2>&1; then
+  die "expected non-loopback API_LISTEN without API_USER/API_PASS to fail render --validate"
+fi
+grep -qF "API_USER" "${WORK_DIR}/auth-nonloopback.log" \
+  || die "expected non-loopback API_LISTEN failure to mention API_USER, got: $(cat "${WORK_DIR}/auth-nonloopback.log")"
+echo "(a) non-loopback API_LISTEN without API_USER/API_PASS rejected"
+
+DATA_DIR="${AUTH_DATA_DIR}" \
+RUN_DIR="${AUTH_RUN_DIR}" \
+DNSPORT="${AUTH_DNS_PORT}" \
+UNBOUND_PORT="${AUTH_UB_PORT}" \
+API_ENABLE=yes \
+API_LISTEN="127.0.0.1:${AUTH_API_PORT}" \
+API_USER="e2euser" \
+API_PASS="e2e-api-secret" \
+WATCH_CUSTOM=yes \
+RULES_TTL=7 \
+CNAUTO=yes \
+OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}" \
+"${SODADNS_BIN}" run >"${WORK_DIR}/auth.log" 2>&1 &
+AUTH_PID="$!"
+track_pid "${AUTH_PID}"
+wait_readyz "${AUTH_PID}" "${AUTH_API_PORT}" "api-auth instance" "e2euser:e2e-api-secret"
+
+code_noauth_health="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${AUTH_API_PORT}/api/health")"
+code_noauth_readyz="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${AUTH_API_PORT}/api/readyz")"
+code_badauth_health="$(curl -sS --noproxy '*' -u "e2euser:wrongpass" -o /dev/null -w '%{http_code}' "http://127.0.0.1:${AUTH_API_PORT}/api/health")"
+code_ok_health="$(curl -sS --noproxy '*' -u "e2euser:e2e-api-secret" -o /dev/null -w '%{http_code}' "http://127.0.0.1:${AUTH_API_PORT}/api/health")"
+code_ok_readyz="$(curl -sS --noproxy '*' -u "e2euser:e2e-api-secret" -o /dev/null -w '%{http_code}' "http://127.0.0.1:${AUTH_API_PORT}/api/readyz")"
+[[ "${code_noauth_health}" == "401" ]] || die "expected 401 for unauthenticated /api/health, got ${code_noauth_health}"
+[[ "${code_noauth_readyz}" == "401" ]] || die "expected 401 for unauthenticated /api/readyz, got ${code_noauth_readyz}"
+[[ "${code_badauth_health}" == "401" ]] || die "expected 401 for wrong-password /api/health, got ${code_badauth_health}"
+[[ "${code_ok_health}" == "200" ]] || die "expected 200 for authenticated /api/health, got ${code_ok_health}"
+[[ "${code_ok_readyz}" == "200" ]] || die "expected 200 for authenticated /api/readyz, got ${code_ok_readyz}"
+echo "(b) HTTP Basic Auth enforced: unauth=${code_noauth_health}/${code_noauth_readyz} wrong=${code_badauth_health} valid=${code_ok_health}/${code_ok_readyz}"
+
+AUTH_ORIG_OXI_PID="$(find_pid_by_needle "start -c ${AUTH_RUN_DIR}/oxidns.yaml" "oxidns (Stage 23)")"
+auth_pre_nocn="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${AUTH_DNS_PORT}" hotreload-nocn.example A)"
+python3 - "${auth_pre_nocn}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "223.5.5.5" in res["ips"], f"expected pre-edit CN answer 223.5.5.5: {res}"
+PY
+
+printf 'domain:hotreload-nocn.example\n' >> "${AUTH_DATA_DIR}/custom/force_nocn.txt"
+auth_nocn=""
+auth_nocn_ok=0
+for _ in $(seq 1 32); do
+  auth_nocn="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${AUTH_DNS_PORT}" hotreload-nocn.example A 1.0 2>/dev/null || true)"
+  if [[ -n "${auth_nocn}" ]] && python3 - "${auth_nocn}" <<'PY' >/dev/null 2>&1
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "198.51.100.66" in res["ips"]
+PY
+  then
+    auth_nocn_ok=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${auth_nocn_ok}" -eq 1 ]] || die "authenticated hot-reload of force_nocn.txt did not take effect within 8s (last=${auth_nocn})"
+AUTH_CUR_OXI_PID="$(find_pid_by_needle "start -c ${AUTH_RUN_DIR}/oxidns.yaml" "oxidns after force_nocn (Stage 23)")"
+[[ "${AUTH_CUR_OXI_PID}" == "${AUTH_ORIG_OXI_PID}" ]] || die "oxidns PID changed on authenticated force_nocn reload: ${AUTH_ORIG_OXI_PID} -> ${AUTH_CUR_OXI_PID}"
+echo "(c) authenticated force_nocn.txt provider reload + cache flush succeeded (oxidns pid unchanged=${AUTH_CUR_OXI_PID}): ${auth_nocn}"
+
+printf 'auth-hot-static.example@@192.0.2.92\n' >> "${AUTH_DATA_DIR}/custom/force_ttl_rules.txt"
+auth_static=""
+auth_static_ok=0
+for _ in $(seq 1 32); do
+  auth_static="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${AUTH_DNS_PORT}" auth-hot-static.example A 1.0 2>/dev/null || true)"
+  if [[ -n "${auth_static}" ]] && python3 - "${auth_static}" <<'PY' >/dev/null 2>&1
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "192.0.2.92" in res["ips"]
+PY
+  then
+    auth_static_ok=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${auth_static_ok}" -eq 1 ]] || die "authenticated hot-reload of force_ttl_rules.txt did not take effect within 8s (last=${auth_static})"
+AUTH_CUR_OXI_PID="$(find_pid_by_needle "start -c ${AUTH_RUN_DIR}/oxidns.yaml" "oxidns after force_ttl_rules (Stage 23)")"
+[[ "${AUTH_CUR_OXI_PID}" == "${AUTH_ORIG_OXI_PID}" ]] || die "oxidns PID changed on authenticated /api/reload: ${AUTH_ORIG_OXI_PID} -> ${AUTH_CUR_OXI_PID}"
+echo "(d) authenticated force_ttl_rules.txt /api/reload succeeded (oxidns pid unchanged=${AUTH_CUR_OXI_PID}): ${auth_static}"
+
+auth_status_ok=0
+for _ in $(seq 1 20); do
+  if [[ -f "${AUTH_RUN_DIR}/status.json" ]] && python3 - "${AUTH_RUN_DIR}/status.json" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+cf = st.get("custom_files", {})
+assert st.get("healthy") is True and st.get("state") == "healthy"
+assert cf.get("force_nocn.txt", {}).get("state") == "ok" and cf.get("force_nocn.txt", {}).get("updated_at")
+assert cf.get("force_ttl_rules.txt", {}).get("state") == "ok" and cf.get("force_ttl_rules.txt", {}).get("updated_at")
+assert st.get("last_reload_trigger") == "watch"
+PY
+  then
+    auth_status_ok=1
+    break
+  fi
+  sleep 0.2
+done
+[[ "${auth_status_ok}" -eq 1 ]] || die "Stage 23 status.json did not record healthy watch reload state"
+python3 - "${AUTH_RUN_DIR}/status.json" <<'PY'
+import json, sys
+raw = open(sys.argv[1], "r", encoding="utf-8").read()
+assert "e2e-api-secret" not in raw, "status.json leaked API_PASS"
+st = json.loads(raw)
+assert st["healthy"] is True and st["state"] == "healthy", f"expected healthy non-degraded status: {st}"
+assert st["custom_files"]["force_nocn.txt"]["state"] == "ok", f"expected force_nocn.txt ok: {st}"
+assert st["custom_files"]["force_ttl_rules.txt"]["state"] == "ok", f"expected force_ttl_rules.txt ok: {st}"
+PY
+stop_clean_and_verify "${AUTH_PID}" "${AUTH_RUN_DIR}" "sodadns Stage 23 api-auth" 1
+if grep -qF "e2e-api-secret" "${WORK_DIR}/auth.log"; then
+  die "Stage 23 runtime log leaked e2e-api-secret"
+fi
+echo "API_USER/API_PASS Basic Auth enforcement and authenticated WATCH_CUSTOM=yes hot-reload verified."
+
 E2E_FAILED=0
-printf '\nALL LIVE E2E CHECKS PASSED\n'
+printf '\nALL LIVE E2E CHECKS PASSED (23/23)\n'
