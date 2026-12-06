@@ -171,7 +171,7 @@ func RenderAndValidateReadOnly(ctx context.Context, cfg config.Config) (Rendered
 	if err != nil {
 		return RenderedPaths{}, err
 	}
-	if err := ValidateRendered(ctx, cfg, tmpPaths); err != nil {
+	if err := validateRenderedInTempDir(ctx, cfg, tmpPaths, tmpDir); err != nil {
 		return RenderedPaths{}, err
 	}
 
@@ -451,12 +451,17 @@ func sweepTempStagingDirs(runDir string) {
 		".tmp-unbound-",
 		".tmp-lkg-",
 		".tmp-datcheck-",
+		".tmp-ruleupdate-",
 	}
 	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".tmp-status-") {
+			_ = os.RemoveAll(filepath.Join(runDir, name))
+			continue
+		}
 		if !entry.IsDir() {
 			continue
 		}
-		name := entry.Name()
 		for _, pfx := range prefixes {
 			if strings.HasPrefix(name, pfx) {
 				_ = os.RemoveAll(filepath.Join(runDir, name))
@@ -467,11 +472,15 @@ func sweepTempStagingDirs(runDir string) {
 }
 
 func ValidateRendered(ctx context.Context, cfg config.Config, paths RenderedPaths) error {
+	return validateRenderedInTempDir(ctx, cfg, paths, cfg.Paths.RunDir)
+}
+
+func validateRenderedInTempDir(ctx context.Context, cfg config.Config, paths RenderedPaths, datTempParent string) error {
 	if err := validateUnbound(ctx, cfg, paths); err != nil {
 		return err
 	}
 	if cfg.CNAuto {
-		if err := validateDatRules(ctx, cfg); err != nil {
+		if err := validateDatRulesInDir(ctx, cfg, datTempParent); err != nil {
 			return err
 		}
 	}
@@ -522,40 +531,90 @@ func ValidateAndHeal(ctx context.Context, cfg config.Config, paths RenderedPaths
 	return validateOxiDNSConfigAndLoad(ctx, cfg, paths)
 }
 
-func StageAndValidateOxiDNS(ctx context.Context, cfg config.Config, dstPath string) error {
-	return stageAndValidateOxiDNS(ctx, cfg, dstPath, true)
+type StagedOxiDNS struct {
+	stageDir          string
+	stageCustom       string
+	stageYAML         string
+	dstPath           string
+	runDir            string
+	activeCustom      string
+	candidateFiles    []string
+	syncFromCustomDir bool
+	promoted          bool
 }
 
-func StageAndValidateOxiDNSFromActive(ctx context.Context, cfg config.Config, dstPath string) error {
-	return stageAndValidateOxiDNS(ctx, cfg, dstPath, false)
+func (s *StagedOxiDNS) Promote(cfg config.Config) error {
+	if s == nil || s.stageYAML == "" {
+		return errors.New("render: staged oxidns config is nil")
+	}
+	if s.promoted {
+		return errors.New("render: staged oxidns config already promoted")
+	}
+	if err := backupActiveOxiDNS(cfg, s.dstPath); err != nil {
+		return fmt.Errorf("render: backup active oxidns config: %w", err)
+	}
+	if s.syncFromCustomDir {
+		if err := syncCustomFileSet(s.stageCustom, s.activeCustom, s.candidateFiles); err != nil {
+			_ = RollbackOxiDNS(cfg, s.dstPath)
+			return fmt.Errorf("render: promote staged custom files: %w", err)
+		}
+	}
+	if err := os.Rename(s.stageYAML, s.dstPath); err != nil {
+		_ = RollbackOxiDNS(cfg, s.dstPath)
+		return fmt.Errorf("render: install validated oxidns config: %w", err)
+	}
+	s.promoted = true
+	return nil
 }
 
-func stageAndValidateOxiDNS(ctx context.Context, cfg config.Config, dstPath string, syncFromCustomDir bool) error {
+func (s *StagedOxiDNS) Close() error {
+	if s == nil || s.stageDir == "" {
+		return nil
+	}
+	dir := s.stageDir
+	s.stageDir = ""
+	return os.RemoveAll(dir)
+}
+
+func PrepareStagedOxiDNS(ctx context.Context, cfg config.Config, dstPath string) (*StagedOxiDNS, error) {
+	return prepareStagedOxiDNS(ctx, cfg, dstPath, true)
+}
+
+func PrepareStagedOxiDNSFromActive(ctx context.Context, cfg config.Config, dstPath string) (*StagedOxiDNS, error) {
+	return prepareStagedOxiDNS(ctx, cfg, dstPath, false)
+}
+
+func prepareStagedOxiDNS(ctx context.Context, cfg config.Config, dstPath string, syncFromCustomDir bool) (*StagedOxiDNS, error) {
 	if dstPath == "" {
-		return errors.New("render: oxidns destination path is empty")
+		return nil, errors.New("render: oxidns destination path is empty")
 	}
 	runDir := cfg.Paths.RunDir
 	if runDir == "" {
 		runDir = filepath.Dir(dstPath)
 	}
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		return fmt.Errorf("render: create run dir: %w", err)
+		return nil, fmt.Errorf("render: create run dir: %w", err)
 	}
 
 	stageDir, err := os.MkdirTemp(runDir, ".tmp-stage-*")
 	if err != nil {
-		return fmt.Errorf("render: create staging dir: %w", err)
+		return nil, fmt.Errorf("render: create staging dir: %w", err)
 	}
-	defer os.RemoveAll(stageDir)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
 
 	activeCustom := OxiDNSCustomDir(cfg)
 	if err := os.MkdirAll(activeCustom, 0o755); err != nil {
-		return fmt.Errorf("render: create active custom dir: %w", err)
+		return nil, fmt.Errorf("render: create active custom dir: %w", err)
 	}
 
 	stageCustom := filepath.Join(stageDir, "custom")
 	if err := os.MkdirAll(stageCustom, 0o755); err != nil {
-		return fmt.Errorf("render: create staged custom dir: %w", err)
+		return nil, fmt.Errorf("render: create staged custom dir: %w", err)
 	}
 	for _, name := range stagedAllCustomFiles {
 		src := filepath.Join(activeCustom, name)
@@ -563,47 +622,64 @@ func stageAndValidateOxiDNS(ctx context.Context, cfg config.Config, dstPath stri
 			src = filepath.Join(cfg.Paths.CustomDir, name)
 		}
 		if err := copyOptionalFileAtomic(src, filepath.Join(stageCustom, name), 0o644); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	candidateFiles := oxiDNSCandidateFiles(cfg)
 	if syncFromCustomDir {
 		if err := syncCustomFileSet(cfg.Paths.CustomDir, stageCustom, candidateFiles); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	ttlRules, err := ParseTTLRulesFile(filepath.Join(stageCustom, "force_ttl_rules.txt"))
 	if err != nil {
-		return &ValidationFailureError{Err: fmt.Errorf("render: parse force_ttl_rules.txt: %w", err)}
+		return nil, &ValidationFailureError{Err: fmt.Errorf("render: parse force_ttl_rules.txt: %w", err)}
 	}
 	extraLocal := ParseUnboundCustomLocalDomainsWithBaseDir(filepath.Join(stageCustom, "unbound_custom.conf"), runDir)
 
 	stageYAML := filepath.Join(stageDir, "oxidns.yaml")
 	rendered := RenderOxiDNSConfigWithOptions(cfg, ttlRules, activeCustom, extraLocal)
 	if err := writeFileAtomic(stageYAML, []byte(rendered), 0o600); err != nil {
-		return fmt.Errorf("render: write staged oxidns config: %w", err)
+		return nil, fmt.Errorf("render: write staged oxidns config: %w", err)
 	}
 
 	if err := runValidator(ctx, "oxidns check", cfg.Paths.OxiDNSBin, "check", "-c", stageYAML, "-d", runDir); err != nil {
-		return wrapValidationErr(ctx, err)
+		return nil, wrapValidationErr(ctx, err)
 	}
 	if err := probeOxiDNSStart(ctx, cfg, ttlRules, extraLocal, stageCustom, stageDir); err != nil {
-		return err
+		return nil, err
 	}
 
-	if err := backupActiveOxiDNS(cfg, dstPath); err != nil {
-		return fmt.Errorf("render: backup active oxidns config: %w", err)
+	cleanup = false
+	return &StagedOxiDNS{
+		stageDir:          stageDir,
+		stageCustom:       stageCustom,
+		stageYAML:         stageYAML,
+		dstPath:           dstPath,
+		runDir:            runDir,
+		activeCustom:      activeCustom,
+		candidateFiles:    candidateFiles,
+		syncFromCustomDir: syncFromCustomDir,
+	}, nil
+}
+
+func StageAndValidateOxiDNS(ctx context.Context, cfg config.Config, dstPath string) error {
+	staged, err := PrepareStagedOxiDNS(ctx, cfg, dstPath)
+	if err != nil {
+		return err
 	}
-	if syncFromCustomDir {
-		if err := syncCustomFileSet(stageCustom, activeCustom, candidateFiles); err != nil {
-			return fmt.Errorf("render: promote staged custom files: %w", err)
-		}
+	defer staged.Close()
+	return staged.Promote(cfg)
+}
+
+func StageAndValidateOxiDNSFromActive(ctx context.Context, cfg config.Config, dstPath string) error {
+	staged, err := PrepareStagedOxiDNSFromActive(ctx, cfg, dstPath)
+	if err != nil {
+		return err
 	}
-	if err := os.Rename(stageYAML, dstPath); err != nil {
-		return fmt.Errorf("render: install validated oxidns config: %w", err)
-	}
-	return nil
+	defer staged.Close()
+	return staged.Promote(cfg)
 }
 
 func StageAndValidateProviderFile(ctx context.Context, cfg config.Config, fileName string) error {
@@ -979,9 +1055,9 @@ func wrapValidationErr(ctx context.Context, err error) error {
 	return err
 }
 
-func validateDatRules(ctx context.Context, cfg config.Config) error {
+func validateDatRulesInDir(ctx context.Context, cfg config.Config, tempParent string) error {
 	for _, spec := range datRuleSpecs {
-		if err := validateOneDatRule(ctx, cfg, spec); err != nil {
+		if err := validateDatFilePathInDir(ctx, cfg, spec, filepath.Join(cfg.Paths.RulesDir, spec.name), tempParent); err != nil {
 			return err
 		}
 	}
@@ -1002,7 +1078,19 @@ func validateOneDatRule(ctx context.Context, cfg config.Config, spec datRuleSpec
 }
 
 func validateDatFilePath(ctx context.Context, cfg config.Config, spec datRuleSpec, datPath string) error {
-	tmpDir, err := os.MkdirTemp("", "sodadns-datcheck-*")
+	return validateDatFilePathInDir(ctx, cfg, spec, datPath, cfg.Paths.RunDir)
+}
+
+func validateDatFilePathInDir(ctx context.Context, cfg config.Config, spec datRuleSpec, datPath, tempParent string) error {
+	var (
+		tmpDir string
+		err    error
+	)
+	if tempParent != "" && os.MkdirAll(tempParent, 0o755) == nil {
+		tmpDir, err = os.MkdirTemp(tempParent, ".tmp-datcheck-*")
+	} else {
+		tmpDir, err = os.MkdirTemp("", "sodadns-datcheck-*")
+	}
 	if err != nil {
 		return fmt.Errorf("render: create dat check temp dir: %w", err)
 	}
@@ -1021,7 +1109,7 @@ func validateDatFilePath(ctx context.Context, cfg config.Config, spec datRuleSpe
 	return runValidator(ctx, "oxidns export-dat "+spec.name, cfg.Paths.OxiDNSBin, args...)
 }
 
-func ValidateAndPromoteDatRule(ctx context.Context, cfg config.Config, ruleName, stagedPath string) (bool, error) {
+func ValidateStagedDatRule(ctx context.Context, cfg config.Config, ruleName, stagedPath string) (bool, error) {
 	spec, ok := lookupDatRuleSpec(ruleName)
 	if !ok {
 		return false, fmt.Errorf("render: unsupported rule file %q", ruleName)
@@ -1046,11 +1134,71 @@ func ValidateAndPromoteDatRule(ctx context.Context, cfg config.Config, ruleName,
 	if err := validateDatFilePath(ctx, cfg, spec, stagedPath); err != nil {
 		return false, wrapValidationErr(ctx, err)
 	}
+	return true, nil
+}
+
+func BackupAndPromoteDatRule(cfg config.Config, ruleName, stagedPath string) (bool, error) {
+	spec, ok := lookupDatRuleSpec(ruleName)
+	if !ok {
+		return false, fmt.Errorf("render: unsupported rule file %q", ruleName)
+	}
+	if cfg.Paths.RulesDir == "" {
+		return false, errors.New("render: RULES_DIR is empty")
+	}
+	if stagedPath == "" {
+		return false, fmt.Errorf("render: staged path for %s is empty", spec.name)
+	}
 	if err := os.MkdirAll(cfg.Paths.RulesDir, 0o755); err != nil {
 		return false, fmt.Errorf("render: create rules dir %q: %w", cfg.Paths.RulesDir, err)
 	}
+
+	dst := filepath.Join(cfg.Paths.RulesDir, spec.name)
+	backedUp := false
+	if info, err := os.Stat(dst); err == nil {
+		if info.IsDir() {
+			return false, fmt.Errorf("render: expected file at %q, found directory", dst)
+		}
+		if err := copyFileAtomic(dst, dst+".prev", 0o644); err != nil {
+			return false, fmt.Errorf("render: backup %s: %w", spec.name, err)
+		}
+		backedUp = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("render: stat %q: %w", dst, err)
+	}
+
 	if err := copyFileAtomic(stagedPath, dst, 0o644); err != nil {
-		return false, fmt.Errorf("render: promote %s: %w", spec.name, err)
+		return backedUp, fmt.Errorf("render: promote %s: %w", spec.name, err)
+	}
+	return backedUp, nil
+}
+
+func RollbackDatRule(cfg config.Config, ruleName string) error {
+	spec, ok := lookupDatRuleSpec(ruleName)
+	if !ok {
+		return fmt.Errorf("render: unsupported rule file %q", ruleName)
+	}
+	if cfg.Paths.RulesDir == "" {
+		return errors.New("render: RULES_DIR is empty")
+	}
+	dst := filepath.Join(cfg.Paths.RulesDir, spec.name)
+	prev := dst + ".prev"
+	info, err := os.Stat(prev)
+	if err != nil || info.IsDir() {
+		return fmt.Errorf("render: no previous %s snapshot available for rollback", spec.name)
+	}
+	if err := copyFileAtomic(prev, dst, 0o644); err != nil {
+		return fmt.Errorf("render: restore previous %s: %w", spec.name, err)
+	}
+	return nil
+}
+
+func ValidateAndPromoteDatRule(ctx context.Context, cfg config.Config, ruleName, stagedPath string) (bool, error) {
+	changed, err := ValidateStagedDatRule(ctx, cfg, ruleName, stagedPath)
+	if err != nil || !changed {
+		return changed, err
+	}
+	if _, err := BackupAndPromoteDatRule(cfg, ruleName, stagedPath); err != nil {
+		return false, err
 	}
 	return true, nil
 }

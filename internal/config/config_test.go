@@ -2176,3 +2176,246 @@ func TestParseListenAddrsAndAccessors(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdateJitterAndRulesRequireChecksumConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := config.LoadFromEnv(envMap(nil), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv defaults failed: %v", err)
+		}
+		if config.DefaultUpdateJitter != 30*time.Minute {
+			t.Errorf("DefaultUpdateJitter = %s, want 30m", config.DefaultUpdateJitter)
+		}
+		if cfg.UpdateJitter != config.DefaultUpdateJitter {
+			t.Errorf("UpdateJitter = %s, want %s", cfg.UpdateJitter, config.DefaultUpdateJitter)
+		}
+		if cfg.RulesRequireChecksum {
+			t.Errorf("RulesRequireChecksum = true, want false")
+		}
+	})
+
+	t.Run("update_jitter_valid_values", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want time.Duration
+		}{
+			{raw: "0", want: 0},
+			{raw: "0s", want: 0},
+			{raw: "15m", want: 15 * time.Minute},
+			{raw: "1h30m", want: 90 * time.Minute},
+			{raw: "6h", want: config.MaxUpdateJitter},
+		} {
+			t.Run(tc.raw, func(t *testing.T) {
+				cfg, err := config.LoadFromEnv(envMap(map[string]string{
+					"UPDATE_JITTER": tc.raw,
+				}), defaultLinuxRes)
+				if err != nil {
+					t.Fatalf("UPDATE_JITTER=%q failed: %v", tc.raw, err)
+				}
+				if cfg.UpdateJitter != tc.want {
+					t.Errorf("UpdateJitter = %s, want %s", cfg.UpdateJitter, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("update_jitter_invalid_values", func(t *testing.T) {
+		for _, raw := range []string{"-1s", "-5m", "6h1s", "7h", "notaduration", "30"} {
+			t.Run(raw, func(t *testing.T) {
+				_, err := config.LoadFromEnv(envMap(map[string]string{
+					"UPDATE_JITTER": raw,
+				}), defaultLinuxRes)
+				assertValidationField(t, err, "UPDATE_JITTER")
+			})
+		}
+	})
+
+	t.Run("rules_require_checksum_valid_and_invalid", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want bool
+		}{
+			{raw: "yes", want: true},
+			{raw: "true", want: true},
+			{raw: "1", want: true},
+			{raw: "no", want: false},
+			{raw: "false", want: false},
+			{raw: "0", want: false},
+		} {
+			t.Run(tc.raw, func(t *testing.T) {
+				cfg, err := config.LoadFromEnv(envMap(map[string]string{
+					"RULES_REQUIRE_CHECKSUM": tc.raw,
+				}), defaultLinuxRes)
+				if err != nil {
+					t.Fatalf("RULES_REQUIRE_CHECKSUM=%q failed: %v", tc.raw, err)
+				}
+				if cfg.RulesRequireChecksum != tc.want {
+					t.Errorf("RulesRequireChecksum = %v, want %v", cfg.RulesRequireChecksum, tc.want)
+				}
+			})
+		}
+		_, err := config.LoadFromEnv(envMap(map[string]string{
+			"RULES_REQUIRE_CHECKSUM": "strict",
+		}), defaultLinuxRes)
+		assertValidationField(t, err, "RULES_REQUIRE_CHECKSUM")
+	})
+}
+
+func TestDeterministicJitter(t *testing.T) {
+	if got := config.DeterministicJitter("node-a", 0); got != 0 {
+		t.Errorf("maxJitter=0: got %s, want 0", got)
+	}
+	if got := config.DeterministicJitter("node-a", -5*time.Minute); got != 0 {
+		t.Errorf("maxJitter<0: got %s, want 0", got)
+	}
+
+	maxJ := 30 * time.Minute
+	a1 := config.DeterministicJitter("dns-node-1", maxJ)
+	a2 := config.DeterministicJitter("dns-node-1", maxJ)
+	if a1 != a2 {
+		t.Fatalf("DeterministicJitter not stable: %s != %s", a1, a2)
+	}
+
+	seen := make(map[time.Duration]struct{})
+	hosts := []string{"dns-node-1", "dns-node-2", "dns-node-3", "dns-node-4", "dns-edge-a", "dns-edge-b"}
+	for _, h := range hosts {
+		d := config.DeterministicJitter(h, maxJ)
+		if d < 0 || d >= maxJ {
+			t.Errorf("DeterministicJitter(%q, %s) = %s out of [0, %s)", h, maxJ, d, maxJ)
+		}
+		seen[d] = struct{}{}
+	}
+	if len(seen) < 2 {
+		t.Errorf("expected distinct jitter offsets across distinct hostnames, got %v", seen)
+	}
+}
+
+func TestUpdateScheduleNextRunWithOffset(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load Asia/Shanghai: %v", err)
+	}
+
+	if got, ok := config.UpdateNo.NextRunWithOffset(time.Date(2026, 6, 3, 4, 20, 0, 0, shanghai), 20*time.Minute); ok || !got.IsZero() {
+		t.Fatalf("UpdateNo.NextRunWithOffset = (%v, %v), want (zero, false)", got, ok)
+	}
+
+	cases := []struct {
+		name   string
+		sched  config.UpdateSchedule
+		now    time.Time
+		offset time.Duration
+		want   time.Time
+	}{
+		{
+			name:   "daily_fires_today_within_jitter_window",
+			sched:  config.UpdateDaily,
+			now:    time.Date(2026, 6, 3, 4, 20, 0, 0, shanghai),
+			offset: 20 * time.Minute,
+			want:   time.Date(2026, 6, 3, 4, 35, 0, 0, shanghai),
+		},
+		{
+			name:   "daily_exact_jittered_time_advances_day",
+			sched:  config.UpdateDaily,
+			now:    time.Date(2026, 6, 3, 4, 35, 0, 0, shanghai),
+			offset: 20 * time.Minute,
+			want:   time.Date(2026, 6, 4, 4, 35, 0, 0, shanghai),
+		},
+		{
+			name:   "weekly_wednesday_fires_today_within_jitter_window",
+			sched:  config.UpdateWeekly,
+			now:    time.Date(2026, 6, 3, 4, 20, 0, 0, shanghai),
+			offset: 20 * time.Minute,
+			want:   time.Date(2026, 6, 3, 4, 35, 0, 0, shanghai),
+		},
+		{
+			name:   "weekly_wednesday_after_jittered_time_advances_7_days",
+			sched:  config.UpdateWeekly,
+			now:    time.Date(2026, 6, 3, 4, 35, 1, 0, shanghai),
+			offset: 20 * time.Minute,
+			want:   time.Date(2026, 6, 10, 4, 35, 0, 0, shanghai),
+		},
+		{
+			name:   "monthly_first_fires_today_within_jitter_window",
+			sched:  config.UpdateMonthly,
+			now:    time.Date(2026, 6, 1, 4, 20, 0, 0, shanghai),
+			offset: 20 * time.Minute,
+			want:   time.Date(2026, 6, 1, 4, 35, 0, 0, shanghai),
+		},
+		{
+			name:   "monthly_first_after_jittered_time_advances_month",
+			sched:  config.UpdateMonthly,
+			now:    time.Date(2026, 6, 1, 4, 35, 0, 0, shanghai),
+			offset: 20 * time.Minute,
+			want:   time.Date(2026, 7, 1, 4, 35, 0, 0, shanghai),
+		},
+		{
+			name:   "negative_offset_clamped_to_zero",
+			sched:  config.UpdateDaily,
+			now:    time.Date(2026, 6, 3, 4, 10, 0, 0, shanghai),
+			offset: -10 * time.Minute,
+			want:   time.Date(2026, 6, 3, 4, 15, 0, 0, shanghai),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := tc.sched.NextRunWithOffset(tc.now, tc.offset)
+			if !ok {
+				t.Fatalf("expected ok=true")
+			}
+			if !got.Equal(tc.want) || got.Location() != tc.want.Location() {
+				t.Errorf("NextRunWithOffset(%v, %s) = %v, want %v", tc.now, tc.offset, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectConfigWarningsDNSSECCNFall(t *testing.T) {
+	hasDNSSECWarning := func(warnings []string) bool {
+		for _, w := range warnings {
+			if strings.Contains(w, "DNSSEC=yes") && strings.Contains(w, "CN_FALLBACK_UPSTREAMS") && strings.Contains(w, "CNFALL=no") {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tc := range []struct {
+		name     string
+		env      map[string]string
+		wantWarn bool
+	}{
+		{
+			name:     "dnssec_cnauto_cnfall_all_yes_warns",
+			env:      map[string]string{"DNSSEC": "yes", "CNAUTO": "yes", "CNFALL": "yes"},
+			wantWarn: true,
+		},
+		{
+			name:     "dnssec_no_does_not_warn",
+			env:      map[string]string{"DNSSEC": "no", "CNAUTO": "yes", "CNFALL": "yes"},
+			wantWarn: false,
+		},
+		{
+			name:     "cnfall_no_does_not_warn",
+			env:      map[string]string{"DNSSEC": "yes", "CNAUTO": "yes", "CNFALL": "no"},
+			wantWarn: false,
+		},
+		{
+			name:     "cnauto_no_does_not_warn",
+			env:      map[string]string{"DNSSEC": "yes", "CNAUTO": "no", "CNFALL": "yes"},
+			wantWarn: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.LoadFromEnv(envMap(tc.env), defaultLinuxRes)
+			if err != nil {
+				t.Fatalf("LoadFromEnv failed: %v", err)
+			}
+			warnings := config.DetectConfigWarnings(cfg)
+			if got := hasDNSSECWarning(warnings); got != tc.wantWarn {
+				t.Errorf("hasDNSSECWarning = %v, want %v (warnings=%v)", got, tc.wantWarn, warnings)
+			}
+		})
+	}
+}

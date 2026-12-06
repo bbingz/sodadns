@@ -108,6 +108,15 @@ func flushActiveOxiDNSCaches(ctx context.Context, client *http.Client, cfg confi
 
 func sendControlReq(ctx context.Context, ch chan<- controlReq, rollback bool) error {
 	req := controlReq{rollback: rollback, reply: make(chan error, 1)}
+	return sendControl(ctx, ch, req)
+}
+
+func sendControlReqWithRollback(ctx context.Context, ch chan<- controlReq, rollbackFn func() error) error {
+	req := controlReq{rollbackFn: rollbackFn, reply: make(chan error, 1)}
+	return sendControl(ctx, ch, req)
+}
+
+func sendControl(ctx context.Context, ch chan<- controlReq, req controlReq) error {
 	select {
 	case ch <- req:
 	case <-ctx.Done():

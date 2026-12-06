@@ -1244,12 +1244,12 @@ EOF
 cp -a "${SEED_CUSTOM_DIR}/." "${DATA_DIR}/custom/"
 
 unset SOCKS5 API_USER API_PASS API_WEBUI CACHE_PERSIST DNSSEC CACHE_SIZE \
-      NEG_CACHE_TTL MIN_TTL LAZY_CACHE_TTL QUERY_TIMEOUT LOG_LEVEL \
+      NEG_CACHE_TTL MIN_TTL MAX_TTL LAZY_CACHE_TTL QUERY_TIMEOUT LOG_LEVEL \
       UNBOUND_THREADS UNBOUND_OUTGOING_RANGE UNBOUND_NUM_QUERIES \
       CN_FALLBACK_UPSTREAMS SERVE_EXPIRED_TTL SERVE_EXPIRED_REPLY_TTL \
       ALLOW_CLIENTS UNBOUND_IPV6 CUSTOM_FORWARD CUSTOM_FORWARD_TTL SERVER_IP \
       AUTO_FORWARD EXPIRED_FLUSH USE_MARK_DATA CN_TRACKER RULES_TTL SHUFFLE \
-      WATCH_CUSTOM GEOIP_URL GEOSITE_URL
+      WATCH_CUSTOM GEOIP_URL GEOSITE_URL UPDATE_JITTER RULES_REQUIRE_CHECKSUM
 
 export DATA_DIR RUN_DIR DEFAULTS_DIR UNBOUND_BIN UNBOUND_CHECK_BIN UNBOUND_ANCHOR_BIN OXIDNS_BIN
 export CNAUTO=yes
@@ -1265,7 +1265,7 @@ export DNSPORT="${DNS_PORT}"
 export UNBOUND_PORT="${UB_PORT}"
 export OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}"
 
-step "1/23 Verifying sodadns render --validate, custom file preservation, and legacy warning"
+step "1/24 Verifying sodadns render --validate, custom file preservation, and legacy warning"
 "${SODADNS_BIN}" render --validate
 for f in hosts.txt force_nocn.txt force_cn.txt unbound_custom.conf; do
   cmp -s "${SEED_CUSTOM_DIR}/${f}" "${DATA_DIR}/custom/${f}" \
@@ -1278,7 +1278,7 @@ grep -qF "SERVER_IP" <<< "${legacy_err}" \
   || die "expected SERVER_IP in legacy warning, got: ${legacy_err}"
 echo "Render validation, custom file preservation, and legacy env warning passed."
 
-step "2/23 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
+step "2/24 Verifying corrupt geoip.dat detection, ValidateAndHeal recovery, and HTTP API"
 printf 'corrupt-geoip-dat-payload-for-e2e\n' > "${DATA_DIR}/rules/geoip.dat"
 python3 - "${DATA_DIR}/rules/geoip.dat" <<'PY'
 import os, sys, time
@@ -1314,14 +1314,14 @@ grep -qF "sodadns" <<< "${metrics_body}" \
   || die "/api/metrics missing sodadns metric prefix"
 echo "Corrupt geoip.dat rejected by render --validate, self-healed by sodadns run, and API/metrics verified."
 
-step "3/23 Running sodadns test --quick (LISTEN_ADDR + DNSPORT + localhost. A)"
+step "3/24 Running sodadns test --quick (LISTEN_ADDR + DNSPORT + localhost. A)"
 quick_out="$("${SODADNS_BIN}" test --quick --cn-domain cn-local-test.example)"
 printf '%s\n' "${quick_out}"
 grep -qF "[PASS] unbound_alive" <<< "${quick_out}" || die "quick test missing [PASS] unbound_alive"
 grep -qF "qname=localhost." <<< "${quick_out}" || die "quick test unbound_alive did not query localhost."
 grep -qF "[PASS] dns_alive" <<< "${quick_out}" || die "quick test missing [PASS] dns_alive"
 
-step "4/23 Verifying USE_HOSTS=yes (local.sodadns.test -> 192.0.2.10)"
+step "4/24 Verifying USE_HOSTS=yes (local.sodadns.test -> 192.0.2.10)"
 hosts_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" local.sodadns.test A)"
 echo "local.sodadns.test A => ${hosts_res}"
 python3 - "${hosts_res}" <<'PY'
@@ -1331,7 +1331,7 @@ assert res["rcode"] == 0, f"expected NOERROR, got {res}"
 assert "192.0.2.10" in res["ips"], f"expected 192.0.2.10 in {res}"
 PY
 
-step "5/23 Verifying P1-1 forced overseas TXT and A cold/warm cache hit"
+step "5/24 Verifying P1-1 forced overseas TXT and A cold/warm cache hit"
 txt_before="$(mock_stat_qname_qtype "${MOCK_OVERSEAS_STATS}" "overseas-test.example:TXT")"
 ov_txt="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" overseas-test.example TXT)"
 txt_after="$(mock_stat_qname_qtype "${MOCK_OVERSEAS_STATS}" "overseas-test.example:TXT")"
@@ -1359,7 +1359,7 @@ assert cold["latency_ms"] >= 30.0, f"expected cold query to hit 40ms mock upstre
 assert warm["latency_ms"] < 5.0, f"expected warm query <5ms cache hit, got {warm}"
 PY
 
-step "6/23 Verifying P1-2 unclassified split-horizon and local-domain isolation"
+step "6/24 Verifying P1-2 unclassified split-horizon and local-domain isolation"
 tot_before="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 uc_cn="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" unclassified-cn.example A)"
 tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
@@ -1413,7 +1413,7 @@ tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 echo "local queries => lan=${loc_lan} home.arpa=${loc_home} ptr=${loc_ptr} (mock_delta=$((tot_after - tot_before)))"
 [[ $((tot_after - tot_before)) -eq 0 ]] || die "local/private queries leaked to mock overseas"
 
-step "7/23 Running full sodadns test (7 checks PASS)"
+step "7/24 Running full sodadns test (7 checks PASS)"
 selftest_out="$("${SODADNS_BIN}" test \
   --cn-domain cn-local-test.example \
   --overseas-domain overseas-test.example \
@@ -1425,7 +1425,7 @@ for check_name in unbound_alive cn_resolution overseas_resolution negative_cache
     || die "expected [PASS] ${check_name} in self-test output"
 done
 
-step "8/23 Running sodadns bench smoke and clean SIGTERM shutdown"
+step "8/24 Running sodadns bench smoke and clean SIGTERM shutdown"
 warm_bench_json="$("${SODADNS_BIN}" bench \
   --workload warm \
   --concurrency 16 \
@@ -1474,7 +1474,7 @@ PY
 stop_clean_and_verify "${SODADNS_PID}" "${RUN_DIR}" "main sodadns" 1
 echo "Clean SIGTERM shutdown (exit 0) and zero leftover children verified."
 
-step "9/23 Verifying P1-4 ACL (ALLOW_CLIENTS rejects 127.0.0.1 with REFUSED while keeping localhost. A healthcheck alive)"
+step "9/24 Verifying P1-4 ACL (ALLOW_CLIENTS rejects 127.0.0.1 with REFUSED while keeping localhost. A healthcheck alive)"
 read -r ACL_DNS_PORT ACL_UB_PORT ACL_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 ACL_DATA_DIR="${WORK_DIR}/acl-data"
 ACL_RUN_DIR="${WORK_DIR}/acl-run"
@@ -1505,7 +1505,7 @@ grep -qF "[PASS] dns_alive" <<< "${acl_quick}" \
   || die "expected loopback localhost. A healthcheck to pass under LAN-only ALLOW_CLIENTS: ${acl_quick}"
 stop_clean_and_verify "${ACL_PID}" "${ACL_RUN_DIR}" "sodadns ACL instance" 1
 
-step "10/23 Verifying P1-5 fallback on Unbound stall/timeout (fallback_unclassified + CNFALL=yes)"
+step "10/24 Verifying P1-5 fallback on Unbound stall/timeout (fallback_unclassified + CNFALL=yes)"
 read -r FB_DNS_PORT BLACKHOLE_PORT FB_API_PORT < <(alloc_ports tcpudp tcp tcp)
 BLACKHOLE_READY="${WORK_DIR}/blackhole.ready"
 python3 "${WORK_DIR}/blackhole_tcp.py" "${BLACKHOLE_PORT}" "${BLACKHOLE_READY}" >"${WORK_DIR}/blackhole.log" 2>&1 &
@@ -1558,7 +1558,7 @@ PY
 stop_clean_and_verify "${FB_PID}" "${FB_RUN_DIR}" "oxidns fallback instance" 0
 stop_pid "${BLACKHOLE_PID}"
 
-step "11/23 Verifying P3 IPv6 modes (IPV6=cn_only and IPV6=cn_prefer_v4)"
+step "11/24 Verifying P3 IPv6 modes (IPV6=cn_only and IPV6=cn_prefer_v4)"
 read -r V6A_DNS_PORT V6A_UB_PORT V6A_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 V6A_DATA_DIR="${WORK_DIR}/v6-cn-only-data"
 V6A_RUN_DIR="${WORK_DIR}/v6-cn-only-run"
@@ -1620,7 +1620,7 @@ assert v6only["rcode"] == 0 and "2001:db8:6::6" in v6only["ips"], f"expected IPv
 PY
 stop_clean_and_verify "${V6B_PID}" "${V6B_RUN_DIR}" "sodadns IPV6=cn_prefer_v4" 1
 
-step "12/23 Verifying P1-3 DNSSEC=yes offline bad-signature SERVFAIL fail-closed and sodadns test --json"
+step "12/24 Verifying P1-3 DNSSEC=yes offline bad-signature SERVFAIL fail-closed and sodadns test --json"
 read -r DS_DNS_PORT DS_UB_PORT DS_API_PORT DS_MOCK_PORT < <(alloc_ports tcpudp tcpudp tcp udp)
 DS_MOCK_STATS="${WORK_DIR}/mock-ds-stats.json"
 DS_MOCK_READY="${WORK_DIR}/mock-ds.ready"
@@ -1781,7 +1781,7 @@ stop_clean_and_verify "${DS_PID}" "${DS_RUN_DIR}" "sodadns DNSSEC=yes" 1
 stop_pid "${DS_MOCK_PID}"
 echo "DNSSEC=yes offline bad-signature SERVFAIL fail-closed, sodadns test --json (CNAUTO=yes/no), and clean shutdown verified."
 
-step "13/23 Verifying CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry"
+step "13/24 Verifying CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry"
 read -r CF_DNS_PORT CF_UB_PORT CF_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 CF_DATA_DIR="${WORK_DIR}/cf-data"
 CF_RUN_DIR="${WORK_DIR}/cf-run"
@@ -1912,7 +1912,7 @@ PY
 stop_clean_and_verify "${CFE_PID}" "${CFE_RUN_DIR}" "sodadns CUSTOM_FORWARD non-lazy" 1
 echo "CUSTOM_FORWARD, CUSTOM_FORWARD_TTL=120, AUTO_FORWARD=yes, force_forward.txt, and non-lazy FakeIP expiry verified."
 
-step "14/23 Verifying MIN_TTL=30 floor lifting, RULES_TTL=7, and force_ttl_rules.txt shorthand forms"
+step "14/24 Verifying MIN_TTL=30 floor lifting, RULES_TTL=7, and force_ttl_rules.txt shorthand forms"
 read -r TTL_DNS_PORT TTL_UB_PORT TTL_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 TTL_DATA_DIR="${WORK_DIR}/ttl-data"
 TTL_RUN_DIR="${WORK_DIR}/ttl-run"
@@ -2006,7 +2006,7 @@ assert "223.5.5.5" in alias["ips"], f"expected 223.5.5.5 in alias response: {ali
 PY
 echo "RULES_TTL=7 and all force_ttl_rules.txt shorthand forms verified."
 
-step "15/23 Verifying WATCH_CUSTOM=yes live hot-reload (API on: provider, TTL rules, runtime-bad hosts/force_cn rejection, Unbound SIGHUP)"
+step "15/24 Verifying WATCH_CUSTOM=yes live hot-reload (API on: provider, TTL rules, runtime-bad hosts/force_cn rejection, Unbound SIGHUP)"
 ORIG_OXI_PID="$(find_pid_by_needle "start -c ${TTL_RUN_DIR}/oxidns.yaml" "oxidns (Step 15)")"
 ORIG_UB_PID="$(find_pid_by_needle "-d -p -c ${TTL_RUN_DIR}/unbound.conf" "unbound (Step 15)")"
 echo "Recorded child PIDs before hot-reload: oxidns=${ORIG_OXI_PID} unbound=${ORIG_UB_PID}"
@@ -2154,7 +2154,7 @@ echo "(d) unbound_custom.conf hot-reloaded via SIGHUP: ${hot_ub} (unbound pid un
 stop_clean_and_verify "${TTL_PID}" "${TTL_RUN_DIR}" "sodadns RULES_TTL + WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes (API on) live hot-reload and clean shutdown verified."
 
-step "16/23 Verifying WATCH_CUSTOM=yes under default API_ENABLE=no (touch noop, bad-edit rejection, clean restart)"
+step "16/24 Verifying WATCH_CUSTOM=yes under default API_ENABLE=no (touch noop, bad-edit rejection, clean restart)"
 read -r NOAPI_DNS_PORT NOAPI_UB_PORT < <(alloc_ports tcpudp tcpudp)
 NOAPI_DATA_DIR="${WORK_DIR}/noapi-data"
 NOAPI_RUN_DIR="${WORK_DIR}/noapi-run"
@@ -2253,7 +2253,7 @@ echo "(c) valid force_ttl_rules.txt restarted oxidns cleanly (${NOAPI_OXI_PID} -
 stop_clean_and_verify "${NOAPI_PID}" "${NOAPI_RUN_DIR}" "sodadns API_ENABLE=no WATCH_CUSTOM" 1
 echo "WATCH_CUSTOM=yes under default API_ENABLE=no verified."
 
-step "17/23 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
+step "17/24 Verifying RR-P1-1 LKG reboot recovery, live render --validate non-clobber, private-IP & pure-blocking local-zone, and CGNAT reverse isolation"
 read -r LKG_DNS_PORT LKG_UB_PORT < <(alloc_ports tcpudp tcpudp)
 LKG_DATA_DIR="${WORK_DIR}/lkg-data"
 LKG_RUN_DIR="${WORK_DIR}/lkg-run"
@@ -2412,7 +2412,7 @@ PY
 stop_clean_and_verify "${LKG2_PID}" "${LKG_RUN_DIR}" "sodadns Stage 17 reboot LKG" 1
 echo "(c) reboot with broken /data/custom/hosts.txt booted cleanly from persisted LKG snapshot and served DNS."
 
-step "18/23 Verifying PR-2 GEOIP_URL/GEOSITE_URL mirror update, corrupt rejection, provider reload, and cache flush"
+step "18/24 Verifying PR-2 GEOIP_URL/GEOSITE_URL mirror update, corrupt rejection, provider reload, and cache flush"
 read -r RU_DNS_PORT RU_UB_PORT RU_API_PORT RU_HTTP_PORT < <(alloc_ports tcpudp tcpudp tcp tcp)
 RU_DATA_DIR="${WORK_DIR}/ru-data"
 RU_RUN_DIR="${WORK_DIR}/ru-run"
@@ -2674,7 +2674,7 @@ stop_clean_and_verify "${RU_PID}" "${RU_RUN_DIR}" "sodadns Stage 18 rule updater
 stop_pid "${RU_HTTP_PID}"
 echo "PR-2 mirror download, corrupt rejection, verified promotion, provider reload, and active cache flush verified."
 
-step "19/23 Verifying PR-3 multi-address LISTEN_ADDR binding (127.0.0.1,::1)"
+step "19/24 Verifying PR-3 multi-address LISTEN_ADDR binding (127.0.0.1,::1)"
 read -r ML_SECOND_IP ML_DNS_PORT < <(alloc_dual_loopback_port)
 ML_UB_PORT=""
 ML_API_PORT=""
@@ -2784,7 +2784,7 @@ echo "(e) sodadns test --quick verified explicit targets and LISTEN_ADDR=${ML_LI
 stop_clean_and_verify "${ML_PID}" "${ML_RUN_DIR}" "sodadns Stage 19 multi-listen" 1
 echo "PR-3 multi-address LISTEN_ADDR binding (${ML_LISTEN_ADDR}) verified."
 
-step "20/23 Verifying PR-4 status.json, sodadns status --json, and SIGHUP reload under WATCH_CUSTOM=no"
+step "20/24 Verifying PR-4 status.json, sodadns status --json, and SIGHUP reload under WATCH_CUSTOM=no"
 read -r ST_DNS_PORT ST_UB_PORT ST_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 ST_DATA_DIR="${WORK_DIR}/st-data"
 ST_RUN_DIR="${WORK_DIR}/st-run"
@@ -3003,7 +3003,7 @@ PY
 stop_clean_and_verify "${ST2_PID}" "${ST_RUN_DIR}" "sodadns Stage 20 LKG reboot" 1
 echo "(d) dead-PID detection, LKG fallback degraded status (exit 1), and SIGHUP recovery (exit 0) verified."
 
-step "21/23 Verifying CACHE_PERSIST=yes clean shutdown dump and restart restore"
+step "21/24 Verifying CACHE_PERSIST=yes clean shutdown dump and restart restore"
 read -r CP_DNS_PORT CP_UB_PORT CP_API_PORT CP_DEAD_PORT < <(alloc_ports tcpudp tcpudp tcp udp)
 CP_DATA_DIR="${WORK_DIR}/cp-data"
 CP_RUN_DIR="${WORK_DIR}/cp-run"
@@ -3069,7 +3069,7 @@ PY
 stop_clean_and_verify "${CP2_PID}" "${CP_RUN_DIR}" "sodadns Stage 21 boot 2" 1
 echo "CACHE_PERSIST=yes shutdown dump and restart restore verified."
 
-step "22/23 Verifying RFC 1928/1929 authenticated SOCKS5 proxy and TCP overseas upstream"
+step "22/24 Verifying RFC 1928/1929 authenticated SOCKS5 proxy and TCP overseas upstream"
 read -r S5_DNS_PORT S5_UB_PORT S5_API_PORT S5_PROXY_PORT S5_TCP_DNS_PORT < <(alloc_ports tcpudp tcpudp tcp tcp tcp)
 S5_DATA_DIR="${WORK_DIR}/s5-data"
 S5_RUN_DIR="${WORK_DIR}/s5-run"
@@ -3159,7 +3159,7 @@ stop_pid "${S5_PROXY_PID}"
 stop_pid "${S5_TCP_DNS_PID}"
 echo "Authenticated SOCKS5 proxy + TCP overseas upstream and secret redaction verified."
 
-step "23/23 Verifying API_USER/API_PASS Basic Auth enforcement and authenticated WATCH_CUSTOM=yes hot-reload"
+step "23/24 Verifying API_USER/API_PASS Basic Auth enforcement and authenticated WATCH_CUSTOM=yes hot-reload"
 read -r AUTH_DNS_PORT AUTH_UB_PORT AUTH_API_PORT < <(alloc_ports tcpudp tcpudp tcp)
 AUTH_DATA_DIR="${WORK_DIR}/auth-data"
 AUTH_RUN_DIR="${WORK_DIR}/auth-run"
@@ -3296,5 +3296,219 @@ if grep -qF "e2e-api-secret" "${WORK_DIR}/auth.log"; then
 fi
 echo "API_USER/API_PASS Basic Auth enforcement and authenticated WATCH_CUSTOM=yes hot-reload verified."
 
+step "24/24 Verifying v0.2.1 HA hardening (API_ENABLE=no + SIGUSR1 rule update, checksum/corrupt fail-closed, RULES_REQUIRE_CHECKSUM, boot-window SIGHUP)"
+read -r HA_DNS_PORT HA_UB_PORT HA_HTTP_PORT < <(alloc_ports tcpudp tcpudp tcp)
+HA_DATA_DIR="${WORK_DIR}/ha-data"
+HA_RUN_DIR="${WORK_DIR}/ha-run"
+HA_MIRROR_DIR="${WORK_DIR}/ha-mirror"
+mkdir -p "${HA_DATA_DIR}/custom" "${HA_RUN_DIR}" "${HA_MIRROR_DIR}"
+cp -a "${SEED_CUSTOM_DIR}/." "${HA_DATA_DIR}/custom/"
+cat >> "${HA_DATA_DIR}/custom/unbound_custom.conf" <<'EOF'
+  local-zone: "rule-update-e2e.example." static
+  local-data: "rule-update-e2e.example. 120 IN A 93.184.216.34"
+EOF
+cp "${RU_MIRROR_DIR}/geoip.dat" "${RU_MIRROR_DIR}/geoip.dat.sha256sum" \
+   "${RU_MIRROR_DIR}/geosite.dat" "${RU_MIRROR_DIR}/geosite.dat.sha256sum" \
+   "${HA_MIRROR_DIR}/"
+
+HA_HTTP_READY="${WORK_DIR}/ha-http.ready"
+python3 "${WORK_DIR}/rule_mirror_http.py" "${HA_HTTP_PORT}" "${HA_MIRROR_DIR}" "${HA_HTTP_READY}" >"${WORK_DIR}/ha-http.log" 2>&1 &
+HA_HTTP_PID="$!"
+track_pid "${HA_HTTP_PID}"
+wait_file "${HA_HTTP_PID}" "${HA_HTTP_READY}" "mock Stage 24 rule mirror HTTP server"
+
+DATA_DIR="${HA_DATA_DIR}" \
+RUN_DIR="${HA_RUN_DIR}" \
+DNSPORT="${HA_DNS_PORT}" \
+UNBOUND_PORT="${HA_UB_PORT}" \
+API_ENABLE=no \
+CNAUTO=yes \
+USE_HOSTS=yes \
+WATCH_CUSTOM=no \
+UPDATE=no \
+UPDATE_JITTER=0 \
+RULES_REQUIRE_CHECKSUM=yes \
+GEOIP_URL="http://127.0.0.1:${HA_HTTP_PORT}/geoip.dat" \
+GEOSITE_URL="http://127.0.0.1:${HA_HTTP_PORT}/geosite.dat" \
+OVERSEAS_UPSTREAMS="udp://127.0.0.1:${MOCK_OVERSEAS_PORT}" \
+"${SODADNS_BIN}" run >"${WORK_DIR}/ha.log" 2>&1 &
+HA_PID="$!"
+track_pid "${HA_PID}"
+
+ha_boot_sighup_sent=0
+for _ in $(seq 1 200); do
+  kill -0 "${HA_PID}" 2>/dev/null || die "Stage 24 sodadns exited during boot before SIGHUP"
+  if [[ -n "$(ls -A "${HA_RUN_DIR}" 2>/dev/null)" ]]; then
+    [[ ! -f "${HA_RUN_DIR}/status.json" ]] || die "Stage 24 missed boot window: status.json already existed before SIGHUP"
+    kill -HUP "${HA_PID}"
+    ha_boot_sighup_sent=1
+    break
+  fi
+  sleep 0.02
+done
+[[ "${ha_boot_sighup_sent}" -eq 1 ]] || die "Stage 24 HA_RUN_DIR stayed empty during boot"
+
+ha_ready=0
+ha_hosts=""
+for _ in $(seq 1 60); do
+  kill -0 "${HA_PID}" 2>/dev/null || die "Stage 24 sodadns exited after boot-window SIGHUP (log: $(tail -n 20 "${WORK_DIR}/ha.log"))"
+  if [[ -f "${HA_RUN_DIR}/status.json" ]]; then
+    ha_hosts="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${HA_DNS_PORT}" local.sodadns.test A 1.0 2>/dev/null || true)"
+    if [[ -n "${ha_hosts}" ]] && python3 - "${ha_hosts}" <<'PY' >/dev/null 2>&1
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "192.0.2.10" in res["ips"]
+PY
+    then
+      ha_ready=1
+      break
+    fi
+  fi
+  sleep 0.25
+done
+[[ "${ha_ready}" -eq 1 ]] || die "Stage 24 did not become healthy after boot-window SIGHUP (last=${ha_hosts})"
+
+HA_ORIG_OXI_PID="$(find_pid_by_needle "start -c ${HA_RUN_DIR}/oxidns.yaml" "oxidns initial (Stage 24)")"
+ha_pre_rule="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${HA_DNS_PORT}" rule-update-e2e.example A)"
+python3 - "${HA_RUN_DIR}/status.json" "${HA_ORIG_OXI_PID}" "${ha_pre_rule}" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+orig_pid = int(sys.argv[2])
+pre = json.loads(sys.argv[3])
+assert st["healthy"] is True and st["state"] == "healthy", f"expected healthy status after boot SIGHUP: {st}"
+assert st["oxidns_pid"] == orig_pid, f"status oxidns_pid {st['oxidns_pid']} != {orig_pid}"
+assert pre["rcode"] == 0 and "198.51.100.42" in pre["ips"], f"expected overseas 198.51.100.42 before rule update: {pre}"
+PY
+ha_sighup_processed=0
+for _ in $(seq 1 40); do
+  if grep -qF "[watch] received sighup reload trigger" "${WORK_DIR}/ha.log"; then
+    ha_sighup_processed=1
+    break
+  fi
+  sleep 0.1
+done
+[[ "${ha_sighup_processed}" -eq 1 ]] || die "Stage 24 queued boot-window SIGHUP was not processed after boot (log: $(tail -n 30 "${WORK_DIR}/ha.log"))"
+echo "(a) boot-window SIGHUP survived and processed after boot; local.sodadns.test -> 192.0.2.10, pre-update rule-update-e2e.example -> 198.51.100.42 (oxidns pid=${HA_ORIG_OXI_PID})"
+
+kill -USR1 "${HA_PID}"
+ha_v2_ok=0
+for _ in $(seq 1 60); do
+  kill -0 "${HA_PID}" 2>/dev/null || die "Stage 24 sodadns exited during API_ENABLE=no SIGUSR1 rule update"
+  if [[ -f "${HA_RUN_DIR}/status.json" ]] && python3 - "${HA_RUN_DIR}/status.json" "${HA_ORIG_OXI_PID}" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+orig_pid = int(sys.argv[2])
+assert st.get("healthy") is True
+assert st.get("last_rule_success_at")
+assert st.get("consecutive_rule_failures", 0) == 0
+assert not st.get("last_rule_error")
+assert st.get("oxidns_pid", 0) > 0 and st.get("oxidns_pid") != orig_pid
+PY
+  then
+    ha_v2_ok=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${ha_v2_ok}" -eq 1 ]] || die "Stage 24 API_ENABLE=no SIGUSR1 valid rule update did not complete within 15s (log: $(tail -n 30 "${WORK_DIR}/ha.log"))"
+
+HA_NEW_OXI_PID="$(find_pid_by_needle "start -c ${HA_RUN_DIR}/oxidns.yaml" "oxidns after v2 update (Stage 24)")"
+[[ "${HA_NEW_OXI_PID}" != "${HA_ORIG_OXI_PID}" ]] || die "expected oxidns PID change after API_ENABLE=no rule update (${HA_ORIG_OXI_PID})"
+[[ -s "${HA_DATA_DIR}/rules/geoip.dat.prev" ]] || die "expected non-empty ${HA_DATA_DIR}/rules/geoip.dat.prev"
+[[ -s "${HA_DATA_DIR}/rules/geosite.dat.prev" ]] || die "expected non-empty ${HA_DATA_DIR}/rules/geosite.dat.prev"
+
+ha_post_rule="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${HA_DNS_PORT}" rule-update-e2e.example A)"
+HA_SAVED_SUCCESS_AT="$(python3 - "${HA_RUN_DIR}/status.json" "${HA_NEW_OXI_PID}" "${ha_post_rule}" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+new_pid = int(sys.argv[2])
+post = json.loads(sys.argv[3])
+assert st["healthy"] is True and st["state"] == "healthy", f"unexpected status: {st}"
+assert st["oxidns_pid"] == new_pid, f"status oxidns_pid {st['oxidns_pid']} != {new_pid}"
+assert st.get("last_rule_success_at"), f"missing last_rule_success_at: {st}"
+assert st.get("consecutive_rule_failures", 0) == 0, f"expected 0 rule failures: {st}"
+assert not st.get("last_rule_error"), f"expected empty last_rule_error: {st}"
+assert post["rcode"] == 0 and "93.184.216.34" in post["ips"], f"expected CN Unbound 93.184.216.34 after v2 restart: {post}"
+print(st["last_rule_success_at"])
+PY
+)"
+echo "(b) API_ENABLE=no + RULES_REQUIRE_CHECKSUM=yes + SIGUSR1 promoted v2 rules, backed up .prev, and restarted oxidns (${HA_ORIG_OXI_PID} -> ${HA_NEW_OXI_PID})"
+
+printf 'not-a-valid-protobuf-ha-corrupt\n' > "${HA_MIRROR_DIR}/geosite.dat"
+ha_corrupt_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${HA_MIRROR_DIR}/geosite.dat")"
+printf '%s  geosite.dat\n' "${ha_corrupt_sha}" > "${HA_MIRROR_DIR}/geosite.dat.sha256sum"
+
+kill -USR1 "${HA_PID}"
+ha_corrupt_ok=0
+for _ in $(seq 1 60); do
+  kill -0 "${HA_PID}" 2>/dev/null || die "Stage 24 sodadns exited during corrupt .dat SIGUSR1"
+  if python3 - "${HA_RUN_DIR}/status.json" "${HA_SAVED_SUCCESS_AT}" "${HA_NEW_OXI_PID}" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+assert st.get("healthy") is True and st.get("state") == "healthy"
+assert st.get("consecutive_rule_failures", 0) == 1
+assert "export-dat" in st.get("last_rule_error", "")
+assert st.get("last_rule_success_at") == sys.argv[2]
+assert st.get("oxidns_pid") == int(sys.argv[3])
+PY
+  then
+    ha_corrupt_ok=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${ha_corrupt_ok}" -eq 1 ]] || die "Stage 24 corrupt .dat rejection not recorded in status.json within 15s"
+HA_AFTER_CORRUPT_PID="$(find_pid_by_needle "start -c ${HA_RUN_DIR}/oxidns.yaml" "oxidns after corrupt .dat (Stage 24)")"
+[[ "${HA_AFTER_CORRUPT_PID}" == "${HA_NEW_OXI_PID}" ]] || die "oxidns PID changed on corrupt .dat rejection: ${HA_NEW_OXI_PID} -> ${HA_AFTER_CORRUPT_PID}"
+ha_still_v2="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${HA_DNS_PORT}" rule-update-e2e.example A)"
+python3 - "${ha_still_v2}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "93.184.216.34" in res["ips"], f"expected v2 CN answer preserved after corrupt reject: {res}"
+PY
+echo "(c) corrupt geosite.dat rejected by export-dat (consecutive_rule_failures=1, healthy=true, oxidns pid unchanged=${HA_AFTER_CORRUPT_PID})"
+
+cp "${RULES_SOURCE}/geosite.dat" "${HA_MIRROR_DIR}/geosite.dat"
+rm -f "${HA_MIRROR_DIR}/geosite.dat.sha256sum"
+
+kill -USR1 "${HA_PID}"
+ha_nochecksum_ok=0
+for _ in $(seq 1 60); do
+  kill -0 "${HA_PID}" 2>/dev/null || die "Stage 24 sodadns exited during 404 checksum SIGUSR1"
+  if python3 - "${HA_RUN_DIR}/status.json" "${HA_SAVED_SUCCESS_AT}" "${HA_NEW_OXI_PID}" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+assert st.get("healthy") is True and st.get("state") == "healthy"
+assert st.get("consecutive_rule_failures", 0) == 2
+assert "checksum required" in st.get("last_rule_error", "") and "404" in st.get("last_rule_error", "")
+assert st.get("last_rule_success_at") == sys.argv[2]
+assert st.get("oxidns_pid") == int(sys.argv[3])
+PY
+  then
+    ha_nochecksum_ok=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${ha_nochecksum_ok}" -eq 1 ]] || die "Stage 24 RULES_REQUIRE_CHECKSUM=yes 404 rejection not recorded in status.json within 15s"
+HA_AFTER_404_PID="$(find_pid_by_needle "start -c ${HA_RUN_DIR}/oxidns.yaml" "oxidns after 404 checksum (Stage 24)")"
+[[ "${HA_AFTER_404_PID}" == "${HA_NEW_OXI_PID}" ]] || die "oxidns PID changed on 404 checksum rejection: ${HA_NEW_OXI_PID} -> ${HA_AFTER_404_PID}"
+ha_after_404="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${HA_DNS_PORT}" rule-update-e2e.example A)"
+python3 - "${ha_after_404}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "93.184.216.34" in res["ips"], f"expected v2 CN answer preserved after 404 checksum reject: {res}"
+PY
+echo "(d) RULES_REQUIRE_CHECKSUM=yes rejected HTTP 404 checksum sidecar (consecutive_rule_failures=2, healthy=true, oxidns pid unchanged=${HA_AFTER_404_PID})"
+
+stop_clean_and_verify "${HA_PID}" "${HA_RUN_DIR}" "sodadns Stage 24 HA hardening" 1
+stop_pid "${HA_HTTP_PID}"
+echo "v0.2.1 HA hardening (boot-window SIGHUP, API_ENABLE=no SIGUSR1 update + .prev backup, corrupt/404 fail-closed, status rule freshness) verified."
+
 E2E_FAILED=0
-printf '\nALL LIVE E2E CHECKS PASSED (23/23)\n'
+printf '\nALL LIVE E2E CHECKS PASSED (24/24)\n'

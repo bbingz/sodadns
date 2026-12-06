@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bbingz/sodadns/internal/config"
@@ -26,6 +27,7 @@ import (
 
 const (
 	ruleDownloadTimeout  = 60 * time.Second
+	ruleChecksumTimeout  = 15 * time.Second
 	ruleValidateTimeout  = 30 * time.Second
 	socks5DialTimeout    = 30 * time.Second
 	maxRuleRedirects     = 10
@@ -33,16 +35,33 @@ const (
 	maxChecksumBodyBytes = 64 << 10
 )
 
+var defaultRuleRetryDelays = []time.Duration{
+	15 * time.Minute,
+	60 * time.Minute,
+}
+
 type ruleDownloadTarget struct {
 	name         string
 	url          string
 	providerTags []string
 }
 
+type stagedRuleCandidate struct {
+	target     ruleDownloadTarget
+	stagedPath string
+	actualHex  string
+}
+
+type promotedRuleItem struct {
+	target   ruleDownloadTarget
+	backedUp bool
+}
+
 type ruleUpdater struct {
 	cfg           config.Config
 	logOut        io.Writer
 	apiMu         *sync.Mutex
+	rulesGen      *atomic.Uint64
 	reloadTimeout time.Duration
 	httpClient    *http.Client
 	apiClient     *http.Client
@@ -51,6 +70,9 @@ type ruleUpdater struct {
 	manualTrigger <-chan struct{}
 	status        *statusStore
 	now           func() time.Time
+	jitterOffset  time.Duration
+	retryDelays   []time.Duration
+	pendingReload map[string][]string
 }
 
 func newRuleUpdater(
@@ -68,10 +90,12 @@ func newRuleUpdater(
 	if reloadTimeout <= 0 {
 		reloadTimeout = defaultReloadTimeout
 	}
+	hostname, _ := os.Hostname()
 	return &ruleUpdater{
 		cfg:           cfg,
 		logOut:        logOut,
 		apiMu:         apiMu,
+		rulesGen:      new(atomic.Uint64),
 		reloadTimeout: reloadTimeout,
 		httpClient:    newRuleDownloadHTTPClient(cfg),
 		apiClient:     newOxiDNSAPIClient(),
@@ -79,6 +103,9 @@ func newRuleUpdater(
 		sigTrigger:    sigTrigger,
 		manualTrigger: manualTrigger,
 		now:           time.Now,
+		jitterOffset:  config.DeterministicJitter(hostname, cfg.UpdateJitter),
+		retryDelays:   append([]time.Duration(nil), defaultRuleRetryDelays...),
+		pendingReload: make(map[string][]string),
 	}
 }
 
@@ -113,10 +140,11 @@ func (u *ruleUpdater) run(ctx context.Context) {
 	}
 
 	var (
-		timer   *time.Timer
-		timerCh <-chan time.Time
+		timer        *time.Timer
+		timerCh      <-chan time.Time
+		retryAttempt int
 	)
-	armTimer := func() {
+	armTimer := func(afterFailure bool) {
 		if timer != nil {
 			if !timer.Stop() {
 				select {
@@ -126,12 +154,25 @@ func (u *ruleUpdater) run(ctx context.Context) {
 			}
 		}
 		now := u.now().In(loc)
-		next, ok := u.cfg.Update.NextRun(now)
+		next, ok := u.cfg.Update.NextRunWithOffset(now, u.jitterOffset)
 		if !ok {
 			timerCh = nil
+			retryAttempt = 0
 			return
 		}
 		delay := next.Sub(now)
+		if afterFailure && retryAttempt < len(u.retryDelays) {
+			retryDelay := u.retryDelays[retryAttempt]
+			retryAttempt++
+			if retryDelay > 0 && retryDelay < delay {
+				delay = retryDelay
+				u.logf("scheduling rule update retry %d/%d in %s", retryAttempt, len(u.retryDelays), delay)
+			} else {
+				retryAttempt = 0
+			}
+		} else {
+			retryAttempt = 0
+		}
 		if delay < time.Millisecond {
 			delay = time.Millisecond
 		}
@@ -142,49 +183,77 @@ func (u *ruleUpdater) run(ctx context.Context) {
 		}
 		timerCh = timer.C
 	}
-	armTimer()
+	armTimer(false)
 	defer func() {
 		if timer != nil {
 			timer.Stop()
 		}
 	}()
 
+	sigCh := u.sigTrigger
 	manualCh := u.manualTrigger
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timerCh:
-			u.runOnce(ctx)
-			armTimer()
-		case <-u.sigTrigger:
-			u.runOnce(ctx)
+			hadErr := u.runOnce(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			armTimer(hadErr)
+		case _, ok := <-sigCh:
+			if !ok {
+				sigCh = nil
+				continue
+			}
+			retryAttempt = 0
+			hadErr := u.runOnce(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			armTimer(hadErr)
 		case _, ok := <-manualCh:
 			if !ok {
 				manualCh = nil
 				continue
 			}
-			u.runOnce(ctx)
+			retryAttempt = 0
+			hadErr := u.runOnce(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			armTimer(hadErr)
 		}
 	}
 }
 
-func (u *ruleUpdater) runOnce(ctx context.Context) {
+func (u *ruleUpdater) runOnce(ctx context.Context) bool {
 	var (
-		reloadedTags []string
-		errs         []string
+		stagedBatch []stagedRuleCandidate
+		cleanupDirs []string
+		errs        []string
 	)
+	defer func() {
+		for _, dir := range cleanupDirs {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+
 	for _, target := range u.targets() {
 		if ctx.Err() != nil {
-			return
+			return true
 		}
 		if strings.TrimSpace(target.url) == "" {
 			continue
 		}
-		promoted, err := u.updateTarget(ctx, target)
+		cand, tmpDir, changed, err := u.stageTarget(ctx, target)
+		if tmpDir != "" {
+			cleanupDirs = append(cleanupDirs, tmpDir)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return
+				return true
 			}
 			redactedErr := config.RedactSecretsInText(err.Error())
 			errs = append(errs, fmt.Sprintf("%s: %s", target.name, redactedErr))
@@ -195,56 +264,69 @@ func (u *ruleUpdater) runOnce(ctx context.Context) {
 			)
 			continue
 		}
-		if promoted {
-			reloadedTags = append(reloadedTags, target.providerTags...)
+		if changed {
+			stagedBatch = append(stagedBatch, cand)
 		}
 	}
 
 	if ctx.Err() != nil {
-		return
+		return true
 	}
-	if len(reloadedTags) > 0 {
-		if err := u.applyUpdatedRules(ctx, reloadedTags); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			errs = append(errs, config.RedactSecretsInText(err.Error()))
-		}
+
+	applyErrs := u.promoteAndApplyLocked(ctx, stagedBatch)
+	if ctx.Err() != nil {
+		return true
 	}
+	errs = append(errs, applyErrs...)
+
 	_ = u.status.RecordRuleUpdate(u.now().UTC(), strings.Join(errs, "; "))
+	return len(errs) > 0
 }
 
-func (u *ruleUpdater) updateTarget(ctx context.Context, target ruleDownloadTarget) (bool, error) {
-	tmpDir, err := os.MkdirTemp("", "sodadns-ruleupdate-*")
-	if err != nil {
-		return false, fmt.Errorf("create staging dir: %w", err)
+func (u *ruleUpdater) createStagingDir() (string, error) {
+	if u.cfg.Paths.RunDir != "" && os.MkdirAll(u.cfg.Paths.RunDir, 0o755) == nil {
+		return os.MkdirTemp(u.cfg.Paths.RunDir, ".tmp-ruleupdate-*")
 	}
-	defer os.RemoveAll(tmpDir)
+	return os.MkdirTemp("", "sodadns-ruleupdate-*")
+}
+
+func (u *ruleUpdater) stageTarget(ctx context.Context, target ruleDownloadTarget) (stagedRuleCandidate, string, bool, error) {
+	tmpDir, err := u.createStagingDir()
+	if err != nil {
+		return stagedRuleCandidate{}, "", false, fmt.Errorf("create staging dir: %w", err)
+	}
 
 	stagedPath := filepath.Join(tmpDir, target.name)
 	dlCtx, dlCancel := context.WithTimeout(ctx, ruleDownloadTimeout)
 	defer dlCancel()
 
 	actualHex, err := u.downloadFileToPath(dlCtx, target.url, stagedPath, maxDatRuleBytes)
+	dlCancel()
 	if err != nil {
-		return false, err
+		return stagedRuleCandidate{}, tmpDir, false, err
 	}
 
-	if err := u.verifyOptionalChecksum(dlCtx, target, actualHex); err != nil {
-		return false, err
+	csCtx, csCancel := context.WithTimeout(ctx, ruleChecksumTimeout)
+	defer csCancel()
+	if err := u.verifyOptionalChecksum(csCtx, target, actualHex); err != nil {
+		return stagedRuleCandidate{}, tmpDir, false, err
 	}
 
 	valCtx, valCancel := context.WithTimeout(ctx, ruleValidateTimeout)
 	defer valCancel()
 
-	promoted, err := render.ValidateAndPromoteDatRule(valCtx, u.cfg, target.name, stagedPath)
+	changed, err := render.ValidateStagedDatRule(valCtx, u.cfg, target.name, stagedPath)
 	if err != nil {
-		return false, err
+		return stagedRuleCandidate{}, tmpDir, false, err
 	}
-	if promoted {
-		u.logf("updated %s (sha256=%s)", target.name, actualHex)
+	if !changed {
+		return stagedRuleCandidate{}, tmpDir, false, nil
 	}
-	return promoted, nil
+	return stagedRuleCandidate{
+		target:     target,
+		stagedPath: stagedPath,
+		actualHex:  actualHex,
+	}, tmpDir, true, nil
 }
 
 func (u *ruleUpdater) downloadFileToPath(ctx context.Context, rawURL, dstPath string, maxBytes int64) (string, error) {
@@ -287,46 +369,47 @@ func (u *ruleUpdater) downloadFileToPath(ctx context.Context, rawURL, dstPath st
 func (u *ruleUpdater) verifyOptionalChecksum(ctx context.Context, target ruleDownloadTarget, actualHex string) error {
 	checksumURL, err := deriveChecksumURL(target.url)
 	if err != nil {
-		u.logf("note: %s checksum URL invalid; proceeding with export-dat verification", target.name)
-		return nil
+		return fmt.Errorf("derive checksum url: %s", config.RedactSecretsInText(err.Error()))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumURL, nil)
 	if err != nil {
-		u.logf("note: %s checksum request skipped; proceeding with export-dat verification", target.name)
-		return nil
+		return fmt.Errorf("create checksum request: %s", config.RedactSecretsInText(err.Error()))
 	}
 	resp, err := u.httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return fmt.Errorf("fetch checksum: %w", ctx.Err())
 		}
-		u.logf("note: %s checksum unavailable (%s); proceeding with export-dat verification",
-			target.name, config.RedactSecretsInText(err.Error()))
-		return nil
+		return fmt.Errorf("fetch checksum: %s", config.RedactSecretsInText(err.Error()))
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusGone:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if u.cfg.RulesRequireChecksum {
+			return fmt.Errorf("checksum required but unavailable (HTTP %d)", resp.StatusCode)
+		}
 		u.logf("note: %s checksum unavailable (HTTP %d); proceeding with export-dat verification", target.name, resp.StatusCode)
 		return nil
+	case http.StatusOK:
+	default:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("checksum endpoint returned HTTP %d", resp.StatusCode)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBodyBytes+1))
 	if err != nil {
-		u.logf("note: %s checksum read failed (%v); proceeding with export-dat verification", target.name, err)
-		return nil
+		return fmt.Errorf("read checksum response: %w", err)
 	}
 	if int64(len(raw)) > maxChecksumBodyBytes {
-		u.logf("note: %s checksum body oversized; proceeding with export-dat verification", target.name)
-		return nil
+		return fmt.Errorf("checksum response exceeds %d byte limit", maxChecksumBodyBytes)
 	}
 
 	expectedHex, ok := parseSHA256Checksum(string(raw), target.name)
 	if !ok {
-		u.logf("note: %s checksum response contained no valid sha256 entry; proceeding with export-dat verification", target.name)
-		return nil
+		return errors.New("checksum response contained no valid sha256 entry")
 	}
 	if !strings.EqualFold(expectedHex, actualHex) {
 		return fmt.Errorf("sha256 mismatch: got %s, want %s", actualHex, expectedHex)
@@ -334,21 +417,144 @@ func (u *ruleUpdater) verifyOptionalChecksum(ctx context.Context, target ruleDow
 	return nil
 }
 
-func (u *ruleUpdater) applyUpdatedRules(ctx context.Context, reloadedTags []string) error {
+func (u *ruleUpdater) markPendingReloadLocked(name string, tags []string) {
+	if u.pendingReload == nil {
+		u.pendingReload = make(map[string][]string)
+	}
+	u.pendingReload[name] = append([]string(nil), tags...)
+}
+
+func (u *ruleUpdater) promoteAndApplyLocked(ctx context.Context, stagedBatch []stagedRuleCandidate) []string {
 	u.apiMu.Lock()
 	defer u.apiMu.Unlock()
 
+	if len(stagedBatch) == 0 && len(u.pendingReload) == 0 {
+		return nil
+	}
+
+	promoted := make([]promotedRuleItem, 0, len(stagedBatch))
+	for _, cand := range stagedBatch {
+		backedUp, err := render.BackupAndPromoteDatRule(u.cfg, cand.target.name, cand.stagedPath)
+		if err != nil {
+			var rbErrs []string
+			for i := len(promoted) - 1; i >= 0; i-- {
+				if promoted[i].backedUp {
+					if rbErr := render.RollbackDatRule(u.cfg, promoted[i].target.name); rbErr != nil {
+						u.markPendingReloadLocked(promoted[i].target.name, promoted[i].target.providerTags)
+						rbErrs = append(rbErrs, fmt.Sprintf("rollback %s: %s", promoted[i].target.name, config.RedactSecretsInText(rbErr.Error())))
+					}
+				} else {
+					u.markPendingReloadLocked(promoted[i].target.name, promoted[i].target.providerTags)
+				}
+			}
+			if len(promoted) > 0 {
+				bumpRulesGen(u.rulesGen)
+			}
+			redacted := config.RedactSecretsInText(err.Error())
+			if len(rbErrs) > 0 {
+				u.logf("warning: promote %s failed (rollback errors: %s): %s", cand.target.name, strings.Join(rbErrs, "; "), redacted)
+				return append([]string{fmt.Sprintf("%s: %s", cand.target.name, redacted)}, rbErrs...)
+			}
+			u.logf("warning: promote %s failed (rolled back batch): %s", cand.target.name, redacted)
+			return []string{fmt.Sprintf("%s: %s", cand.target.name, redacted)}
+		}
+		promoted = append(promoted, promotedRuleItem{
+			target:   cand.target,
+			backedUp: backedUp,
+		})
+		u.logf("updated %s (sha256=%s)", cand.target.name, cand.actualHex)
+	}
+	if len(promoted) > 0 {
+		bumpRulesGen(u.rulesGen)
+	}
+
+	return u.applyUpdatedRulesLocked(ctx, promoted)
+}
+
+func (u *ruleUpdater) applyUpdatedRulesLocked(ctx context.Context, promoted []promotedRuleItem) []string {
+	items := make([]promotedRuleItem, 0, len(promoted)+len(u.pendingReload))
+	seen := make(map[string]struct{}, len(promoted))
+	for _, item := range promoted {
+		items = append(items, item)
+		seen[item.target.name] = struct{}{}
+	}
+	for _, target := range u.targets() {
+		if _, ok := seen[target.name]; ok {
+			continue
+		}
+		if tags, pending := u.pendingReload[target.name]; pending {
+			items = append(items, promotedRuleItem{
+				target: ruleDownloadTarget{
+					name:         target.name,
+					url:          target.url,
+					providerTags: append([]string(nil), tags...),
+				},
+			})
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+
 	if !u.cfg.APIEnable {
+		var tags []string
+		for _, item := range items {
+			tags = append(tags, item.target.providerTags...)
+		}
 		if u.restartOxiCh == nil {
+			clear(u.pendingReload)
 			return nil
 		}
-		if err := sendControlReq(ctx, u.restartOxiCh, false); err != nil {
-			if ctx.Err() == nil {
-				u.logf("warning: failed to restart oxidns after rule update: %v", err)
+
+		hasBackup := false
+		for _, item := range promoted {
+			if item.backedUp {
+				hasBackup = true
+				break
 			}
-			return fmt.Errorf("restart oxidns: %w", err)
 		}
-		u.logf("updated rules and restarted oxidns (%s)", strings.Join(reloadedTags, ", "))
+
+		var (
+			rollbackFn func() error
+			rolledBack atomic.Bool
+		)
+		if hasBackup {
+			rollbackFn = func() error {
+				var rbErrs []string
+				for i := len(promoted) - 1; i >= 0; i-- {
+					if !promoted[i].backedUp {
+						continue
+					}
+					if err := render.RollbackDatRule(u.cfg, promoted[i].target.name); err != nil {
+						rbErrs = append(rbErrs, fmt.Sprintf("%s: %v", promoted[i].target.name, err))
+					}
+				}
+				bumpRulesGen(u.rulesGen)
+				if len(rbErrs) > 0 {
+					return errors.New(strings.Join(rbErrs, "; "))
+				}
+				rolledBack.Store(true)
+				return nil
+			}
+		}
+
+		if err := sendControlReqWithRollback(ctx, u.restartOxiCh, rollbackFn); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			for _, item := range promoted {
+				if rolledBack.Load() && item.backedUp {
+					delete(u.pendingReload, item.target.name)
+					continue
+				}
+				u.markPendingReloadLocked(item.target.name, item.target.providerTags)
+			}
+			redacted := config.RedactSecretsInText(err.Error())
+			u.logf("warning: failed to restart oxidns after rule update: %s", redacted)
+			return []string{fmt.Sprintf("restart oxidns: %s", redacted)}
+		}
+		clear(u.pendingReload)
+		u.logf("updated rules and restarted oxidns (%s)", strings.Join(tags, ", "))
 		return nil
 	}
 
@@ -357,47 +563,96 @@ func (u *ruleUpdater) applyUpdatedRules(ctx context.Context, reloadedTags []stri
 
 	baseURL, err := oxiDNSAPIBaseURL(u.cfg.APIListen)
 	if err != nil {
+		for i := len(promoted) - 1; i >= 0; i-- {
+			if promoted[i].backedUp {
+				if rbErr := render.RollbackDatRule(u.cfg, promoted[i].target.name); rbErr == nil {
+					delete(u.pendingReload, promoted[i].target.name)
+				} else {
+					u.markPendingReloadLocked(promoted[i].target.name, promoted[i].target.providerTags)
+				}
+			} else {
+				u.markPendingReloadLocked(promoted[i].target.name, promoted[i].target.providerTags)
+			}
+		}
+		if len(promoted) > 0 {
+			bumpRulesGen(u.rulesGen)
+		}
 		u.logf("warning: provider reload skipped (%v)", err)
-		return fmt.Errorf("api url: %w", err)
+		return []string{fmt.Sprintf("api url: %s", config.RedactSecretsInText(err.Error()))}
 	}
 
 	var (
 		succeeded []string
 		errs      []string
 	)
-	for _, tag := range reloadedTags {
-		if _, err := reloadOxiDNSProvider(reloadCtx, u.apiClient, u.cfg, baseURL, tag); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+	for _, item := range items {
+		itemFailed := false
+		for _, tag := range item.target.providerTags {
+			if _, err := reloadOxiDNSProvider(reloadCtx, u.apiClient, u.cfg, baseURL, tag); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				itemFailed = true
+				u.logf("warning: reload provider %s failed: %v", tag, err)
+				errs = append(errs, fmt.Sprintf("reload provider %s: %s", tag, config.RedactSecretsInText(err.Error())))
+				break
 			}
-			u.logf("warning: reload provider %s failed: %v", tag, err)
-			errs = append(errs, fmt.Sprintf("reload provider %s: %v", tag, err))
+		}
+		if itemFailed {
+			if item.backedUp {
+				rbErr := render.RollbackDatRule(u.cfg, item.target.name)
+				bumpRulesGen(u.rulesGen)
+				if rbErr != nil {
+					u.logf("warning: rollback %s after provider reload failure failed: %v", item.target.name, rbErr)
+					errs = append(errs, fmt.Sprintf("rollback %s: %s", item.target.name, config.RedactSecretsInText(rbErr.Error())))
+					u.markPendingReloadLocked(item.target.name, item.target.providerTags)
+				} else {
+					rbCtx, rbCancel := context.WithTimeout(ctx, u.reloadTimeout)
+					rbReloadFailed := false
+					for _, tag := range item.target.providerTags {
+						if _, rbReloadErr := reloadOxiDNSProvider(rbCtx, u.apiClient, u.cfg, baseURL, tag); rbReloadErr != nil {
+							if ctx.Err() != nil {
+								rbCancel()
+								return nil
+							}
+							rbReloadFailed = true
+							u.logf("warning: rollback reload provider %s failed: %v", tag, rbReloadErr)
+							errs = append(errs, fmt.Sprintf("rollback reload provider %s: %s", tag, config.RedactSecretsInText(rbReloadErr.Error())))
+						}
+					}
+					rbCancel()
+					if rbReloadFailed {
+						u.markPendingReloadLocked(item.target.name, item.target.providerTags)
+					} else {
+						delete(u.pendingReload, item.target.name)
+					}
+				}
+			} else {
+				u.markPendingReloadLocked(item.target.name, item.target.providerTags)
+			}
 			continue
 		}
-		succeeded = append(succeeded, tag)
-	}
-	if len(succeeded) == 0 {
-		if len(errs) > 0 {
-			return errors.New(strings.Join(errs, "; "))
-		}
-		return nil
+		delete(u.pendingReload, item.target.name)
+		succeeded = append(succeeded, item.target.providerTags...)
 	}
 
-	flushed, err := flushActiveOxiDNSCaches(reloadCtx, u.apiClient, u.cfg, baseURL)
+	if len(succeeded) == 0 {
+		return errs
+	}
+
+	flushCtx, flushCancel := context.WithTimeout(ctx, u.reloadTimeout)
+	flushed, err := flushActiveOxiDNSCaches(flushCtx, u.apiClient, u.cfg, baseURL)
+	flushCancel()
 	if err != nil {
 		if ctx.Err() == nil {
-			u.logf("reloaded providers (%s) (cache flush failed: %v)", strings.Join(succeeded, ", "), err)
+			redacted := config.RedactSecretsInText(err.Error())
+			u.logf("reloaded providers (%s) (cache flush failed: %s)", strings.Join(succeeded, ", "), redacted)
+			errs = append(errs, fmt.Sprintf("flush caches: %s", redacted))
 		}
-		if len(errs) > 0 {
-			return errors.New(strings.Join(errs, "; "))
-		}
-		return nil
+		return errs
 	}
 	u.logf("reloaded providers (%s) and flushed caches (%s)", strings.Join(succeeded, ", "), strings.Join(flushed, ", "))
-	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "; "))
-	}
-	return nil
+	return errs
 }
 
 func (u *ruleUpdater) logf(format string, args ...any) {
@@ -480,6 +735,11 @@ func newRuleDownloadHTTPClient(cfg config.Config) *http.Client {
 			scheme := strings.ToLower(req.URL.Scheme)
 			if scheme != "http" && scheme != "https" {
 				return fmt.Errorf("redirect to disallowed scheme %q", req.URL.Scheme)
+			}
+			for _, prev := range via {
+				if strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
+					return fmt.Errorf("redirect downgraded from https to %q", req.URL.Scheme)
+				}
 			}
 			return nil
 		},

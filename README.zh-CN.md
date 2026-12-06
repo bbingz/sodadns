@@ -157,7 +157,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
   # CNAME 重定向
   alias.example@@target.example
   ```
-- **`unbound_custom.conf`**（经 Unbound `include-toplevel:` 引入，每个块需自带节头；其中的 `forward-zone`/`stub-zone`/`auth-zone`、纯拦截 `local-zone`（`deny`/`refuse`/`inform_deny`/`always_*`）及私网 `local-data` 区域会自动提取进 OxiDNS `local_domains`，避免外泄）：
+- **`unbound_custom.conf`**（经 Unbound `include-toplevel:` 引入，每个块需自带节头；其中的 `forward-zone`/`stub-zone`/`auth-zone`、纯拦截 `local-zone`（`deny`/`refuse`/`inform_deny`/`always_*`）及私网 `local-data` 区域会自动提取进 OxiDNS `local_domains`，避免外泄；使用公网 IP 的 `static`/`redirect`/`inform_redirect` 区域默认不自动提取，如需将公网域名覆盖强制留在本地 Unbound，请将其域名显式加入 `force_cn.txt`）：
   ```conf
   server:
     private-domain: "corp.internal"
@@ -186,8 +186,9 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 | `OVERSEAS_UPSTREAMS` | Cloudflare / Google / AdGuard 固定 IP DoH | 境外上游列表（`addr[@dial_ip]`，`@IP` 用于固定拨号 IP；配置 `SOCKS5` 时须显式指定 TCP/TLS/DoH 协议头）。 |
 | `CUSTOM_FORWARD` / `AUTO_FORWARD` / `CUSTOM_FORWARD_TTL` | 空 / `no` / `0` | 第三转发分支（旁路由 / FakeIP / 企业 DNS），使用独立非惰性、不持久化缓存。 |
 | `RULES_TTL` / `USE_HOSTS` / `WATCH_CUSTOM` | `0` / `no` / `yes` | `force_ttl_rules.txt` 固定 TTL、启用 `hosts.txt`、自动校验并热重载 `/data/custom/*`（向 `sodadns` 发送 `SIGHUP` 如 `docker kill -s HUP sodadns` 可随时立即触发校验重载，即使 `WATCH_CUSTOM=no`）。 |
-| `DNSSEC` / `UPDATE` | `no` / `weekly` | Unbound DNSSEC 校验开关；Go 控制器托管的 GeoIP/GeoSite 校验更新周期（`no`/`daily`/`weekly`/`monthly`，按 `TZ` 04:15 执行，校验 `.sha256sum` 与 `oxidns export-dat` 后原子替换、热重载并清缓存；发送 `SIGUSR1` 可随时按需触发，即使 `UPDATE=no`）。 |
-| `GEOIP_URL` / `GEOSITE_URL` | Loyalsoldier `v2ray-rules-dat` 官方地址 | 可选 `http://` 或 `https://` 规则镜像源地址（经 `SOCKS5` 代理下载，存在同源 `.sha256sum` 时强制比对，报错与日志自动脱敏路径/查询/凭据令牌）。 |
+| `DNSSEC` / `UPDATE` | `no` / `weekly` | Unbound DNSSEC 校验开关（仅校验 Unbound 路径，与 `CNAUTO=yes` + `CNFALL=yes` 同时开启时会发出告警提示冷校验可能与 `CN_FALLBACK_UPSTREAMS` 竞态，严格 DNSSEC 场景建议设 `CNFALL=no`）；Go 控制器托管的 GeoIP/GeoSite 校验更新周期（`no`/`daily`/`weekly`/`monthly`，按 `TZ` 04:15 叠加主机确定性抖动执行，拒绝 `https` -> `http` 降级重定向，校验 `.sha256sum` 与 `oxidns export-dat`，晋升前备份 `.dat.prev` 并在重载/重启失败时自动回滚，在 `UPDATE != no` 时失败后按 `+15m`/`+60m` 有界重试；发送 `SIGUSR1` 可随时按需触发，即使 `UPDATE=no`）。 |
+| `UPDATE_JITTER` / `RULES_REQUIRE_CHECKSUM` | `30m` / `no` | 基于主机名的确定性计划更新错峰偏移上限（`0`~`6h`，设 `0` 关闭），避免 HA 多节点同时拉取重载；设为 `yes` 时要求必须存在有效 `.sha256sum` 校验文件（连同 `HTTP 404`/`410` 一并失败封闭）。 |
+| `GEOIP_URL` / `GEOSITE_URL` | Loyalsoldier `v2ray-rules-dat` 官方地址 | 可选 `http://` 或 `https://` 规则镜像源地址（经 `SOCKS5` 代理下载，同源 `.sha256sum` 非 `404`/`410` 异常、超限、格式错误或哈希不匹配一律失败封闭，报错与日志自动脱敏路径/查询/凭据令牌）。 |
 | `CACHE_SIZE` / `LAZY_CACHE_TTL` / `CACHE_PERSIST` | `0`（自动）/ `86400` / `no` | OxiDNS 缓存条目数、惰性刷新窗口（前置 AdGuardHome 建议调低至 `300`）、缓存持久化。 |
 | `MIN_TTL` / `MAX_TTL` / `NEG_CACHE_TTL` | `30` / `3600` / `300` | 标准路径正缓存 TTL 下限/上限（高并发预设为 `600`）与负缓存上限。 |
 | `QUERY_TIMEOUT` / `SERVE_EXPIRED_TTL` / `SERVE_EXPIRED_REPLY_TTL` | `3s` / `259200` / `30` | 上游超时与 Unbound 3 天过期缓存参数。 |
@@ -198,6 +199,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 ## 与 AdGuardHome 联动及迁移提示
 
+- **高可用（HA）与监控探针建议**：多节点部署在 Keepalived / 负载均衡后端时，建议在 `network_mode: host` 下开启环回 `API_ENABLE=yes`（`127.0.0.1:9199`）并配置 `API_USER`/`API_PASS`，实现零停机规则与自定义配置热重载；保持 `UPDATE_JITTER`（默认 `30m`）使各主机自动错峰更新；Keepalived/LB 探活请按每个监听 IP 探测真实可缓存域名的数据面解析（如 `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` 或内网业务域名；`localhost.` 仅覆盖容器存活短路径），将 `sodadns status --json`（含 `last_rule_success_at` 与 `consecutive_rule_failures`）用于运维监控告警，避免因规则镜像短暂故障或自定义文件告警误将正常解析节点摘除流量。
 - **搭配 AdGuardHome**：建议直接使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`），避免双层缓存长时间钉死旧 CDN IP；同时借助合成 RFC 2308 `SOA` 让 AGH 直接缓存被拦截的 `AAAA`/`HTTPS`。
 - **从原版 PaoPaoDNS 迁移**：
   - `force_cn_list.txt` / `force_recurse_list.txt` -> `/data/custom/force_cn.txt`
@@ -222,10 +224,10 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 - `sodadns render [--validate]`：将配置渲染到空 `RUN_DIR`；加 `--validate` 在独立系统临时目录做只读全量校验（含临时环回 `oxidns start` 干跑），绝不触碰运行中的 `RUN_DIR`。
 - `sodadns run [--skip-validate]`：完整启动、校验/自愈、LKG 持久化、原子写入 `${RUN_DIR}/status.json`、响应 `SIGHUP`（立即重载自定义规则，含 `WATCH_CUSTOM=no`）与 `SIGUSR1`（规则更新），并托管双进程。
-- `sodadns status [--json] [--run-dir <dir>]`：读取 `${RUN_DIR}/status.json`（默认 `RUN_DIR` 环境变量或 `/run/sodadns`）并检查主控 PID 存活，输出文本或 JSON；处于 LKG 回退、自定义规则校验被拒/重试中、本地域同步挂起或主控已退出等降级状态时返回退出码 `1`。
+- `sodadns status [--json] [--run-dir <dir>]`：读取 `${RUN_DIR}/status.json`（默认 `RUN_DIR` 环境变量或 `/run/sodadns`）并检查主控 PID 存活，输出文本或 JSON（含规则新鲜度 `last_rule_success_at` 与 `consecutive_rule_failures`，规则镜像瞬态故障不影响服务态 `healthy`）；处于 LKG 回退、自定义规则校验被拒/重试中、本地域同步挂起或主控已退出等降级状态时返回退出码 `1`。
 - `sodadns test [--quick] [--json] [--overseas-domain ...] [--dnssec-bad-domain ...]`：执行自检，自动继承 `LISTEN_ADDR`、`DNSPORT`、`UNBOUND_PORT`、`CNAUTO`、`IPV6`、`BLOCK_HTTPS` 与 `DNSSEC`（`CNAUTO=no` 时默认跳过 `overseas_resolution`，显式传入 `--overseas-domain` 可覆盖；开启 `DNSSEC=yes` 时同时校验端到端 `dnssec_validation`（`--target`）与直连 `unbound_dnssec`（当 `--unbound` 非空且与 `--target` 不同时）；`--json` 输出含 `passed`/`passed_count`/`total_count`/`checks` 的 JSON 报告；容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
 - `sodadns bench --workload warm|nxdomain|nodata|mixed`：内置多并发 UDP 压测工具。
-- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（23 阶段真实二进制端到端测试，含离线 `DNSSEC=yes` 失败封闭 + `test --json`、`CACHE_PERSIST=yes` 持久化恢复、认证 `SOCKS5` + TCP 上游以及 `API_USER`/`API_PASS` 认证热重载）。
+- 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（24 阶段真实二进制端到端测试，含离线 `DNSSEC=yes` 失败封闭 + `test --json`、`CACHE_PERSIST=yes` 持久化恢复、认证 `SOCKS5` + TCP 上游、`API_USER`/`API_PASS` 认证热重载，以及 `v0.2.1` HA 加固：启动窗口 `SIGHUP`、`API_ENABLE=no` `SIGUSR1` `.dat.prev` 备份重启与 `RULES_REQUIRE_CHECKSUM=yes` 失败封闭）。
 
 ### 实测性能（Linux ARM64 容器，32 并发 UDP，217 万请求 0 错误）
 

@@ -204,7 +204,7 @@ Templates are seeded automatically from [`defaults/`](defaults/). All files supp
     name: "corp.example"
     forward-addr: 192.168.1.53
   ```
-  > Declared `forward-zone`, `stub-zone`, `auth-zone`, pure-blocking `local-zone` (`deny`, `refuse`, `inform_deny`, `always_*`), and private-IP `local-data` domains (promoted to `domain:<zone>` under `static`, `redirect`, or `inform_redirect`) in `unbound_custom.conf` are automatically extracted into OxiDNS `local_domains` ahead of `force_forward`/`force_cn`/`force_nocn` so intranet and locally blocked domains never leak overseas.
+  > Declared `forward-zone`, `stub-zone`, `auth-zone`, pure-blocking `local-zone` (`deny`, `refuse`, `inform_deny`, `always_*`), and private-IP `local-data` domains (promoted to `domain:<zone>` under `static`, `redirect`, or `inform_redirect`) in `unbound_custom.conf` are automatically extracted into OxiDNS `local_domains` ahead of `force_forward`/`force_cn`/`force_nocn` so intranet and locally blocked domains never leak overseas. Public-IP `local-data` under `static`/`redirect`/`inform_redirect` is intentionally excluded from auto-extraction; if you override a public domain with a public IP in `unbound_custom.conf`, list that domain explicitly in `force_cn.txt` so OxiDNS routes it to Unbound.
 
 ---
 
@@ -234,8 +234,10 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 | `BLOCK_HTTPS` | `yes` | Return empty `NOERROR` (with a synthetic RFC 2308 SOA when `NEG_CACHE_TTL > 0`) for `SVCB` (64) and `HTTPS` (65) queries. |
 | `SOCKS5` | empty | Optional SOCKS5 proxy for overseas DoH/DoT and rule downloads. Accepts `host:port`, `user:pass@host:port`, `socks5://...`, or legacy `@host:port`. |
 | `OVERSEAS_UPSTREAMS` | `https://cloudflare-dns.com/dns-query@1.1.1.1`, `https://dns.google/dns-query@8.8.8.8`, `https://unfiltered.adguard-dns.com/dns-query@94.140.14.140` | Comma-separated `addr[@dial_ip]` list (`scheme://host[:port]@IP` pins `dial_addr` to `IP`; DNS upstreams do not support URL userinfo auth). When `SOCKS5` is set, UDP/QUIC (`udp://`, `quic://`, `doq://`, `h3://`) and schemeless upstreams are rejected so traffic uses explicit TCP-based schemes (`https://`, `doh://`, `tls://`, `tcp://`, `tcp+pipeline://`). |
-| `DNSSEC` | `no` | Enable Unbound DNSSEC validation (`validator iterator` + `auto-trust-anchor-file` seeded from baked `root.key` or bootstrapped via `unbound-anchor`). Fails closed on Unbound `SERVFAIL` across CN, non-A/AAAA, and unclassified paths instead of downgrading to non-validating fallbacks. |
-| `UPDATE` | `weekly` | Go-supervised verified GeoIP/GeoSite update schedule at `04:15` in `TZ`: `no`, `daily`, `weekly` (Wednesday), or `monthly` (1st of month). Downloads into a temp dir (through `SOCKS5` when set), checks companion `.sha256sum` when available (failing closed on mismatch), validates via `oxidns export-dat`, promotes atomically, reloads affected OxiDNS providers, and flushes active caches (or restarts OxiDNS cleanly when `API_ENABLE=no`). Send `SIGUSR1` to `sodadns` (`docker kill -s USR1 sodadns`) to trigger a verified update on demand even when `UPDATE=no`. |
+| `DNSSEC` | `no` | Enable Unbound DNSSEC validation (`validator iterator` + `auto-trust-anchor-file` seeded from baked `root.key` or bootstrapped via `unbound-anchor`). Validates the Unbound path only and fails closed on Unbound `SERVFAIL` across CN, non-A/AAAA, and unclassified paths; when `CNFALL=yes` and `CNAUTO=yes`, `sodadns` warns that slow cold validations may race `CN_FALLBACK_UPSTREAMS` (set `CNFALL=no` when strict DNSSEC validation is required). |
+| `UPDATE` | `weekly` | Go-supervised verified GeoIP/GeoSite update schedule at `04:15` in `TZ` (plus deterministic per-host `UPDATE_JITTER`): `no`, `daily`, `weekly` (Wednesday), or `monthly` (1st of month). Downloads into a temp dir under `RUN_DIR` (through `SOCKS5` when set, rejecting `https` -> `http` redirect downgrades), verifies companion `.sha256sum` (failing closed on mismatch, malformed `200`, oversized body, non-404/410 HTTP error, or network error), validates via `oxidns export-dat`, backs up `.dat.prev` before atomic promotion, reloads affected OxiDNS providers and flushes active caches (rolling back `.dat.prev` on reload/restart failure; when `UPDATE != no`, retries failed updates at `+15m` and `+60m`). Send `SIGUSR1` to `sodadns` (`docker kill -s USR1 sodadns`) to trigger a verified update on demand even when `UPDATE=no`. |
+| `UPDATE_JITTER` | `30m` | Deterministic per-hostname stagger (`0` to `6h`; `0` or `0s` disables) added to the `04:15` scheduled rule-update window so HA nodes do not download and reload simultaneously. |
+| `RULES_REQUIRE_CHECKSUM` | `no` | Require companion `.sha256sum` sidecars for rule updates. When `yes`, missing `HTTP 404`/`410` checksum files also fail closed instead of falling back to `oxidns export-dat` verification alone. |
 | `GEOIP_URL` | `https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat` | Custom `http://` or `https://` mirror URL for `geoip.dat` (companion `<url>.sha256sum` is verified when served; secret path/query/userinfo tokens are redacted in errors and logs). |
 | `GEOSITE_URL` | `https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat` | Custom `http://` or `https://` mirror URL for `geosite.dat` (companion `<url>.sha256sum` is verified when served; secret path/query/userinfo tokens are redacted in errors and logs). |
 
@@ -297,7 +299,7 @@ When `API_ENABLE=yes` (default `127.0.0.1:9199`), OxiDNS exposes:
 
 ### Runtime Status File & Signal Controls (`status.json` / `SIGHUP`)
 
-`sodadns run` atomically persists redacted runtime state (mode `0644`, zero secrets) to `${RUN_DIR}/status.json` (default `/run/sodadns/status.json`), tracking boot mode (`normal` vs `lkg_fallback`), active LKG state, controller/Unbound/OxiDNS PIDs, per-file custom reload outcomes (`ok`, `rejected`, `retry_pending`), and the last rule update timestamp/error without steady-state disk churn on idle ticks:
+`sodadns run` registers `SIGHUP` and `SIGUSR1` before boot validation (preventing boot-window signal termination) and atomically persists redacted runtime state (mode `0644`, zero secrets) to `${RUN_DIR}/status.json` (default `/run/sodadns/status.json`), tracking boot mode (`normal` vs `lkg_fallback`), active LKG state, controller/Unbound/OxiDNS PIDs, per-file custom reload outcomes (`ok`, `rejected`, `retry_pending`), and rule freshness (`last_rule_update_at`, `last_rule_success_at`, `consecutive_rule_failures`, `last_rule_error`) without steady-state disk churn on idle ticks:
 
 ```sh
 docker exec sodadns sodadns status --json
@@ -305,7 +307,15 @@ docker kill -s HUP sodadns    # trigger an immediate staged custom-file reload (
 docker kill -s USR1 sodadns   # trigger an immediate verified GeoIP/GeoSite update (works even when UPDATE=no)
 ```
 
-`sodadns status [--json] [--run-dir <dir>]` exits `0` when healthy and `1` when degraded (LKG fallback still active, rejected/retrying custom edits, pending OxiDNS local-domain sync, missing/corrupt `status.json`, or a dead controller PID).
+`sodadns status [--json] [--run-dir <dir>]` exits `0` when healthy and `1` when degraded (LKG fallback still active, rejected/retrying custom edits, pending OxiDNS local-domain sync, missing/corrupt `status.json`, or a dead controller PID). Transient rule-mirror failures increment `consecutive_rule_failures` while keeping `healthy: true` so serving health stays decoupled from upstream rule mirrors.
+
+### High-Availability (HA) Deployment Notes
+
+When running multiple SodaDNS nodes behind Keepalived, ECMP, or a load balancer:
+
+- Enable loopback `API_ENABLE=yes` (`API_LISTEN=127.0.0.1:9199`) together with `API_USER` and `API_PASS` on `network_mode: host` so scheduled rule updates and custom-file edits execute zero-downtime provider reloads without exposing an unauthenticated host-loopback API.
+- Keep `UPDATE_JITTER` enabled (default `30m`) so nodes with distinct hostnames stagger scheduled `04:15` rule updates and avoid synchronized reloads.
+- Probe each node's DNS data plane per bound listen IP using a real cacheable domain (for example `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` or an internal zone domain; note that `--cn-domain localhost.` only exercises the container liveness short-circuit) for Keepalived/LB VIP health checks, and reserve `sodadns status --json` (including `last_rule_success_at` and `consecutive_rule_failures`) for operational monitoring and alerting so a rejected custom file or rule-mirror outage alerts operators without pulling a healthy DNS server out of rotation.
 
 ### Pairing with AdGuardHome
 
@@ -401,7 +411,7 @@ Run the full local CI gate (zero Docker required — `gofmt`, native + `linux/am
 ./scripts/ci-check.sh
 ```
 
-Run the 23-stage live end-to-end verification suite against real Unbound and OxiDNS binaries (covering split-horizon routing, ACL, fallbacks, IPv6 modes, offline `DNSSEC=yes` bad-signature `SERVFAIL` fail-closed + `sodadns test --json`, custom forward/TTL rules, hot-reload, LKG reboot recovery, verified rule mirror updates, multi-address `LISTEN_ADDR`, `status.json`/`SIGHUP`, `CACHE_PERSIST=yes` dump & restore, authenticated `SOCKS5` + TCP upstream, and `API_USER`/`API_PASS` Basic Auth hot-reload):
+Run the 24-stage live end-to-end verification suite against real Unbound and OxiDNS binaries (covering split-horizon routing, ACL, fallbacks, IPv6 modes, offline `DNSSEC=yes` bad-signature `SERVFAIL` fail-closed + `sodadns test --json`, custom forward/TTL rules, hot-reload, LKG reboot recovery, verified rule mirror updates, multi-address `LISTEN_ADDR`, `status.json`/`SIGHUP`, `CACHE_PERSIST=yes` dump & restore, authenticated `SOCKS5` + TCP upstream, `API_USER`/`API_PASS` Basic Auth hot-reload, and `v0.2.1` HA hardening including boot-window `SIGHUP`, `API_ENABLE=no` `SIGUSR1` `.dat.prev` backup/restart, and `RULES_REQUIRE_CHECKSUM=yes` fail-closed enforcement):
 
 ```sh
 ./scripts/live-e2e.sh
