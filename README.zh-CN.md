@@ -49,7 +49,7 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 | `cache_main` 与 `lazy_refresh` | 命中 `80.17%`（5,828 条）/ 刷新 `100.00%` | 后台刷新 `271,362 / 271,362` 全部成功（`failed=0`） |
 | `forward_unbound` / `forward_overseas` | `99.97%`（均 `13.29 ms`）/ `99.96%`（均 `139.8 ms`） | 本地根递归 + 经 `SOCKS5` 加密 DoH |
 | 过期重复 `A` 查询延迟（`p50`） | `1.03 ms`（`p95 25.07 ms`，`max 49.16 ms`） | 较旧默认 `1200 ms` 下的 `59.45 ms` 降低 `58×`（累计 >1,000 万查询） |
-| 资源占用与防 Swap | CPU `3.65%` · RSS `388.8 MiB` · Swap `0 kB` | cgroup v2 `memory.swap.max=0` / `swap.current=0` |
+| 资源占用与防 Swap | CPU `3.65%` · RSS `388.8 MiB` · Swap `0 kB` | `VmSwap=0 kB` / `swap.current=0`（`runc < 1.6.0` + `systemd` 详见下方防 Swap 说明） |
 | 实网 `SIGUSR1` 经 `SOCKS5` 热更新 | `9s` 完成，OxiDNS PID 全程不变 | `geoip.dat` SHA-256 命中跳过；`geosite.dat` 校验留 `.prev` 热重载清缓存 |
 | `v0.2.2` 只读预检与 `t=0` 状态 | `test --json` `7/7` PASS · `/data/rules` 零改动 | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` 与启动 `custom_files` |
 
@@ -78,7 +78,7 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 | 隐私与分流 | 非 `A`/`AAAA` 与负应答可能外泄 | 完整内网/CGNAT/ULA 反向区与 `unbound_custom.conf` 自动提取优先；`NXDOMAIN`/`NODATA` 绝不外泄；`geoip_cn` 严格仅 `["cn"]` |
 | 容错回退 | 转发超时中断序列 | Unbound 路径统一由 `fallback` 包裹，卡死/不可达平滑兜底 |
 | 安全默认 | `root` + host 开放解析 + 无认证 API | 非 root `10001:10001`、`cap_drop: ALL` + `NET_BIND_SERVICE`、内网 ACL、非环回 API 强制 Basic Auth、日志脱敏 |
-| 并发与防 Swap | 硬编码 `ulimit` 易静默失败；无 cgroup v2 防 Swap | 按真实 `RLIMIT_NOFILE` 与 cgroup v1/v2 精准计算；高并发预设 `memswap_limit: 8g`（`VmSwap=0 kB`） |
+| 并发与防 Swap | 硬编码 `ulimit` 易静默失败；无 cgroup v2 防 Swap | 按真实 `RLIMIT_NOFILE` 与 cgroup v1/v2 精准计算；高并发预设提供 `memswap_limit: 8g` + 可选 `sodadns.slice`（`VmSwap=0 kB`） |
 | 热重载与 LKG 自愈 | 升级可能覆盖 `/data/*`；改规则直接杀进程；损坏 `.dat` 崩溃循环 | 严格只读 `/data:ro` 预检；`/data/custom/*` 永不覆写；环回干跑校验 + `.dat.prev` + `UPDATE_JITTER` + LKG 重启兜底 |
 | 进程托管与可观测 | `tail -f /dev/null` 掩盖死进程；无结构化状态 CLI | 离线就绪门禁、兄弟进程联动清理、启动 `t=0` `status.json`（`sodadns status --json`）与 `sodadns test --json` |
 
@@ -238,7 +238,26 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 ## 与 AdGuardHome 联动及迁移提示
 
-- **高可用（HA）、滚动升级与防 Swap 建议**：多节点部署在 Keepalived / 负载均衡后端时，建议在 `network_mode: host` 下开启环回 `API_ENABLE=yes`（`127.0.0.1:9199`）并配置 `API_USER`/`API_PASS`，实现零停机规则与自定义配置热重载；保持 `UPDATE_JITTER`（默认 `30m`）使各主机自动错峰更新；Keepalived/LB 探活请按每个监听 IP 探测真实可缓存域名的数据面解析（如 `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` 或内网业务域名；`localhost.` 仅覆盖容器存活短路径），将 `sodadns status --json`（启动 `t=0` 即写入初始 `custom_files`，含 `last_rule_success_at` 与 `consecutive_rule_failures`）用于运维监控告警，避免因规则镜像短暂故障或自定义文件告警误将正常解析节点摘除流量。滚动升级重建容器时 `SIGTERM` 停止 OxiDNS 可能让单节点瞬间少量在途 UDP 查询超时，HA 升级前请先摘流，并可用 `docker run --rm -v sodadns_data:/data:ro ... sodadns:<tag> render --validate` 做严格只读预检；共享 Linux cgroup v2 宿主机建议将 `memswap_limit` 设为与 `mem_limit` 相等（如 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 的 `8g`，`cgroup v2` 会忽略 `mem_swappiness`），以禁用容器 Swap 防止缓存被换出（权衡：超限时触发 OOM-kill 并由 `restart: unless-stopped` 拉起，而非落盘换页）。
+- **高可用（HA）、滚动升级与防 Swap 建议**：多节点部署在 Keepalived / 负载均衡后端时，建议在 `network_mode: host` 下开启环回 `API_ENABLE=yes`（`127.0.0.1:9199`）并配置 `API_USER`/`API_PASS`，实现零停机规则与自定义配置热重载；保持 `UPDATE_JITTER`（默认 `30m`）使各主机自动错峰更新；Keepalived/LB 探活请按每个监听 IP 探测真实可缓存域名的数据面解析（如 `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` 或内网业务域名；`localhost.` 仅覆盖容器存活短路径），将 `sodadns status --json`（启动 `t=0` 即写入初始 `custom_files`，含 `last_rule_success_at` 与 `consecutive_rule_failures`）用于运维监控告警，避免因规则镜像短暂故障或自定义文件告警误将正常解析节点摘除流量。滚动升级重建容器时 `SIGTERM` 停止 OxiDNS 可能让单节点瞬间少量在途 UDP 查询超时，HA 升级前请先摘流，并可用 `docker run --rm --read-only --tmpfs /tmp -v sodadns_data:/data:ro ... sodadns:<tag> render --validate` 做严格只读预检。
+- **共享 Linux cgroup v2 宿主机防 Swap（含 `runc < 1.6.0` + `systemd` 踩坑说明）**：
+  - cgroup v2 会忽略 `mem_swappiness`，仅配 `mem_limit` 仍允许换出，建议保持 `memswap_limit` 与 `mem_limit` 相等（如 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 的 `8g`；权衡：超限时触发 OOM-kill 并由 `restart: unless-stopped` 拉起，而非落盘换页）。
+  - **已知上游问题（[`opencontainers/cgroups#74`](https://github.com/opencontainers/cgroups/issues/74)）**：在 Docker 使用 `systemd` cgroup 驱动 + cgroup v2 且 `runc < 1.6.0`（含 `1.5.x`、`1.4.x`、`1.3.x`）的宿主机上，容器启动时 `memory.swap.max` 虽为 `0`，但不会导出 `MemorySwapMax=0` 到 `docker-<CID>.scope`；Ubuntu/Debian 上常规 `apt` / `unattended-upgrades` 或其他服务触发一次 `systemctl daemon-reload` 就会把 `memory.swap.max` 静默重置为 `max`（而 `docker inspect` 仍显示 `MemorySwap == Memory`）。
+  - **推荐处置顺序**：
+    1. **首选**：将宿主机 `runc` 升级至 `>= 1.6.0`（合入 [`opencontainers/cgroups#78`](https://github.com/opencontainers/cgroups/pull/78)，Docker CE 随 `containerd.io` 发布；通过 `docker info` 或 `runc --version` 核对，升级后 `systemctl show docker-<CID>.scope -p MemorySwapMax` 应为 `0`）。
+    2. **`runc < 1.6.0` 持久规避方案**：安装仓库自带的 [`deploy/systemd/sodadns.slice`](deploy/systemd/sodadns.slice)（在父 slice 层级设置 `MemorySwapMax=0`，不设 `MemoryMax`），取消 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 中 `cgroup_parent: sodadns.slice` 注释并重建容器（注意：`cgroup_parent` 仅在创建容器时生效，若未先安装 slice 单元或在 `cgroupfs` 驱动下会静默不生效，必须按下方命令在宿主机核验；切勿改用绑死单次 CID 的 `systemctl set-property --runtime docker-<CID>.scope`）：
+       ```sh
+       sudo install -m 0644 deploy/systemd/sodadns.slice /etc/systemd/system/
+       sudo systemctl daemon-reload
+       docker compose -f deploy/docker-compose.campus.yaml up -d --force-recreate
+       ```
+  - **宿主机核验命令**（注意：采用父 slice 规避后，容器命名空间内看到的 `/sys/fs/cgroup/memory.swap.max` 仍为 `max`，这属于正常现象，请核验父 slice 与实际 `VmSwap`）：
+    ```sh
+    docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}'               # 输出 "systemd 2" 且 runc < 1.6.0 时受影响
+    systemctl show sodadns.slice -p MemorySwapMax                             # 期望 MemorySwapMax=0
+    cat /sys/fs/cgroup/sodadns.slice/memory.swap.max                          # 期望 0
+    sudo systemctl daemon-reload                                              # 实测触发 reload 后复查上述两项仍为 0
+    grep VmSwap /proc/$(docker inspect -f '{{.State.Pid}}' sodadns)/status    # 期望 0 kB
+    ```
 - **搭配 AdGuardHome**：建议直接使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`），避免双层缓存长时间钉死旧 CDN IP 并消除过期重复查询长尾延迟；同时借助合成 RFC 2308 `SOA` 让 AGH 直接缓存被拦截的 `AAAA`/`HTTPS`。
 - **从原版 PaoPaoDNS 迁移**：
   - `force_cn_list.txt` / `force_recurse_list.txt` -> `/data/custom/force_cn.txt`

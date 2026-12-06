@@ -10,9 +10,16 @@ services:
     cap_add:
       - NET_BIND_SERVICE
     mem_limit: 8g
-    # Keep equal to mem_limit so cgroup v2 sets memory.swap.max=0 (cgroup v2 ignores mem_swappiness).
+    # Keep equal to mem_limit so cgroup v2 disables container swap (cgroup v2 ignores mem_swappiness).
+    # Durable on cgroupfs and on systemd cgroup v2 with runc >= 1.6.0 (opencontainers/cgroups#78).
     # Tradeoff: exceeding mem_limit triggers OOM-kill and restart: unless-stopped instead of swapping caches.
     memswap_limit: 8g
+    # Workaround for runc < 1.6.0 + systemd cgroup driver + cgroup v2 (opencontainers/cgroups#74):
+    # host `systemctl daemon-reload` silently resets docker-<CID>.scope memory.swap.max back to max.
+    # Install deploy/systemd/sodadns.slice into /etc/systemd/system/, run `sudo systemctl daemon-reload`,
+    # uncomment cgroup_parent below, and apply with `docker compose up -d --force-recreate`.
+    # Note: uncommenting without installing sodadns.slice (or on cgroupfs) silently leaves swap uncapped; verify on host.
+    # cgroup_parent: sodadns.slice
     ulimits:
       nofile:
         soft: 65536
