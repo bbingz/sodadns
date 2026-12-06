@@ -2,6 +2,19 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-06 (systemd cgroup v2 swap-cap durability workaround and docs for runc < 1.6.0, Closes #17)
+
+- **Dedicated Systemd Parent Slice & Compose Option (`deploy/systemd/sodadns.slice`, `deploy/docker-compose.campus.yaml`)**:
+  - Added minimal `deploy/systemd/sodadns.slice` (`[Unit]` + `[Slice]` `MemorySwapMax=0`, omitting `MemoryMax` so per-container `mem_limit` stays authoritative) to enforce hierarchical swap disabling across both `systemctl daemon-reload` and container recreation on Linux `systemd` cgroup v2 hosts running `runc < 1.6.0` (`opencontainers/cgroups#74`, fixed upstream in `opencontainers/cgroups#78` / `runc v1.6.0`).
+  - Kept `memswap_limit: 8g` in `deploy/docker-compose.campus.yaml` (durable on `cgroupfs` and `runc >= 1.6.0`) and added a commented `# cgroup_parent: sodadns.slice` entry noting the silent no-op if the slice unit is uninstalled (or on `cgroupfs`) and the `--force-recreate` requirement.
+- **Documentation Corrections & Host Verification Guidance (`README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Clarified prior `v0.2.2` `memswap_limit` wording that implied unconditional `memory.swap.max=0` durability across `daemon-reload` on all cgroup v2 hosts.
+  - Documented the remedy order (`runc >= 1.6.0` preferred, `deploy/systemd/sodadns.slice` + `cgroup_parent` persistent workaround for `runc < 1.6.0`, avoiding ephemeral `systemctl set-property --runtime docker-<CID>.scope`), routine `apt`/`unattended-upgrades` reload triggers, exact host-side verification commands, and why container-internal `/sys/fs/cgroup/memory.swap.max` reading `max` under a parent slice is expected.
+  - Kept Go controller code unchanged (no container-side `memory.swap.max` check that would false-alarm under a parent slice).
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (including YAML validation of `deploy/docker-compose.campus.yaml` and repo hygiene across `deploy/systemd/sodadns.slice`); Markdown links/anchors, table-width overflow check, and GitHub templates schema check PASS.
+  - `CHECKS_NOT_RUN`: Live `systemd`/`daemon-reload` cgroup v2 behaviour is not testable in CI or on macOS (requires a root Linux systemd host); evidence comes from the live Ubuntu 24.04 / `runc 1.5.2` soak and upstream verification of `opencontainers/cgroups#74` / `#78` and `opencontainers/runc` `v1.5.2`/`v1.5.3`/`v1.4.4`/`v1.3.7`/`v1.6.0` `go.mod`.
+
 ## 2026-12-06 (README refresh: v0.2.2 descriptions, sanitized live soak telemetry, and EN/zh-CN visual architecture & benchmark diagrams)
 
 - **Visual Diagrams (`docs/assets/*.{svg,png}`)**:

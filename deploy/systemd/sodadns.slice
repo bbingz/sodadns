@@ -1,0 +1,9 @@
+[Unit]
+Description=SodaDNS container slice (swap disabled)
+
+[Slice]
+# Enforces hierarchical memory.swap.max=0 across child docker-<CID>.scope units,
+# surviving both host `systemctl daemon-reload` and container recreation on
+# Linux systemd cgroup v2 hosts running runc < 1.6.0 (opencontainers/cgroups#74).
+# Do not add MemoryMax here; per-container mem_limit already persists via 50-MemoryMax.conf.
+MemorySwapMax=0

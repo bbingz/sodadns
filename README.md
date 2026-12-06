@@ -64,7 +64,7 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 | `cache_main` & `lazy_refresh` | `80.17%` hit (`5,828` entries) / `100.00%` refresh | `271,362 / 271,362` background refreshes succeeded (`failed=0`) |
 | `forward_unbound` / `forward_overseas` | `99.97%` (`13.29 ms` avg) / `99.96%` (`139.8 ms` avg) | Local root recursion + `SOCKS5` encrypted DoH |
 | Expired-repeat `A` latency (`p50`) | `1.03 ms` (`p95 25.07 ms`, `max 49.16 ms`) | Down `58x` from `59.45 ms` at legacy `1200 ms` (`>10M` cumulative queries) |
-| Resource footprint & swap | `3.65%` CPU · `388.8 MiB` RSS · `0 kB` swap | `memory.swap.max=0` / `swap.current=0` even under heavy host swap |
+| Resource footprint & swap | `3.65%` CPU · `388.8 MiB` RSS · `0 kB` swap | `VmSwap=0 kB` / `swap.current=0` (see HA notes for `runc < 1.6.0` `daemon-reload` caveat) |
 | Live `SIGUSR1` `.dat` update via `SOCKS5` | `9s` total, zero OxiDNS PID change | `geoip.dat` SHA-256 skip; `geosite.dat` `.sha256sum` + `export-dat` + `.prev` + reload |
 | `v0.2.2` read-only preflight & `t=0` status | `7/7` `test --json` PASS · `0` `/data/rules` mutations | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` + `t=0` `custom_files` |
 
@@ -103,7 +103,7 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 | Split-horizon privacy | Non-`A`/`AAAA` queries and negative replies can leak overseas | `local_domains` (all RFC1918/CGNAT/ULA/link-local reverse zones + auto-extracted `unbound_custom.conf` zones), `NXDOMAIN`, and `NODATA` stay strictly local; `geoip_cn` checks `["cn"]` only |
 | Fallback resilience | Forward timeout aborts the sequence or fails open | OxiDNS `fallback` wraps Unbound paths (`fallback_unclassified`, `fallback_non_a_aaaa`, `fallback_cn`) so stalled Unbound fails over cleanly |
 | Security posture | Runs as `root` open resolver in host network with unauthenticated API | Non-root `10001:10001`, `cap_drop: ALL` + `NET_BIND_SERVICE`, private/loopback `ALLOW_CLIENTS` default, Basic Auth on non-loopback API, redacted errors |
-| Resource & swap sizing | `ulimit -SHn 1048576` fails silently; concurrency divided twice; no cgroup v2 swap cap | Reads real `RLIMIT_NOFILE` + cgroup v1/v2 CPU/RAM once; campus preset sets `memswap_limit: 8g` (`VmSwap=0 kB`) |
+| Resource & swap sizing | `ulimit -SHn 1048576` fails silently; concurrency divided twice; no cgroup v2 swap cap | Reads real `RLIMIT_NOFILE` + cgroup v1/v2 CPU/RAM once; campus preset adds `memswap_limit: 8g` + optional `sodadns.slice` (`VmSwap=0 kB`) |
 | Hot-reload, rules & LKG | Upgrades can wipe `/data/*`; `watch_list.sh` kills `mosdns`; corrupt `.dat` crash-loops | Strictly read-only `/data:ro` `render --validate`; `/data/custom/*` never overwritten; loopback dry-run + `.dat.prev` + `UPDATE_JITTER` + `/data/.sodadns-lkg/custom/` reboot fallback |
 | Process supervision & telemetry | `tail -f /dev/null` hides dead child processes; no structured health CLI | Offline `localhost. A` readiness gate, sibling crash teardown, ordered `SIGTERM`, boot-time `t=0` `status.json` (`sodadns status --json`), and `sodadns test --json` |
 
@@ -371,7 +371,26 @@ When running multiple SodaDNS nodes behind Keepalived, ECMP, or a load balancer:
 - Keep `UPDATE_JITTER` enabled (default `30m`) so nodes with distinct hostnames stagger scheduled `04:15` rule updates and avoid synchronized reloads.
 - Probe each node's DNS data plane per bound listen IP using a real cacheable domain (for example `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` or an internal zone domain; note that `--cn-domain localhost.` only exercises the container liveness short-circuit) for Keepalived/LB VIP health checks, and reserve `sodadns status --json` (including `last_rule_success_at` and `consecutive_rule_failures`) for operational monitoring and alerting so a rejected custom file or rule-mirror outage alerts operators without pulling a healthy DNS server out of rotation.
 - **Rolling upgrades (`SIGTERM` in-flight UDP)**: Recreating a container stops OxiDNS on `SIGTERM`, which can leave a small burst of in-flight UDP queries timing out on an upstream frontend during a single-node upgrade. In multi-node HA setups, drain VIP/load-balancer traffic from a node before recreating its container for zero-drop upgrades, and preflight the new image read-only with `docker run --rm -v sodadns_data:/data:ro ... sodadns:<tag> render --validate`.
-- **Shared Linux cgroup v2 hosts (`memswap_limit`)**: On cgroup v2, setting `mem_limit` alone still permits container swap and `mem_swappiness` is ignored. Keep `memswap_limit` equal to `mem_limit` (as in [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)) to set `memory.swap.max=0` and keep DNS caches out of swap. Tradeoff: hitting `mem_limit` triggers an OOM-kill (recovered by `restart: unless-stopped`) rather than swapping.
+- **Shared Linux cgroup v2 hosts (`memswap_limit` & `systemd` `daemon-reload` caveat)**:
+  - On cgroup v2, setting `mem_limit` alone still permits container swap and `mem_swappiness` is ignored. Setting `memswap_limit` equal to `mem_limit` (as in [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)) disables container swap at startup (`memory.swap.max=0`). Tradeoff: hitting `mem_limit` triggers an OOM-kill (recovered by `restart: unless-stopped`) rather than swapping DNS caches.
+  - **Known `runc < 1.6.0` + `systemd` caveat ([`opencontainers/cgroups#74`](https://github.com/opencontainers/cgroups/issues/74))**: On hosts using Docker's `systemd` cgroup driver with cgroup v2 and `runc < 1.6.0` (including `1.5.x`, `1.4.x`, and `1.3.x`), `runc` writes `memory.swap.max=0` via cgroupfs without exporting `MemorySwapMax=0` to `docker-<CID>.scope`. Any routine host `systemctl daemon-reload` (such as Ubuntu/Debian `apt` or `unattended-upgrades` package installs) silently resets the container scope's `memory.swap.max` back to `max`, even though `docker inspect` still reports `MemorySwap == Memory`.
+  - **Recommended remedies (in order)**:
+    1. **Preferred**: Upgrade host `runc` to `>= 1.6.0` (includes [`opencontainers/cgroups#78`](https://github.com/opencontainers/cgroups/pull/78) via `v0.1.2`; delivered via `containerd.io` on Docker CE; check `docker info` or `runc --version`). On `runc >= 1.6.0`, verify `systemctl show docker-<CID>.scope -p MemorySwapMax` reports `MemorySwapMax=0`.
+    2. **Persistent workaround on `runc < 1.6.0`**: Install [`deploy/systemd/sodadns.slice`](deploy/systemd/sodadns.slice) (sets hierarchical `MemorySwapMax=0` on the parent slice without setting `MemoryMax`), uncomment `cgroup_parent: sodadns.slice` in [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml), and recreate the container (`cgroup_parent` only applies at container creation; without installing the unit file or on `cgroupfs`, `cgroup_parent` silently leaves swap uncapped):
+       ```sh
+       sudo install -m 0644 deploy/systemd/sodadns.slice /etc/systemd/system/
+       sudo systemctl daemon-reload
+       docker compose -f deploy/docker-compose.campus.yaml up -d --force-recreate
+       ```
+    3. Avoid `systemctl set-property --runtime docker-<CID>.scope MemorySwapMax=0`: it is bound to a single container ID and is lost on every container recreation.
+  - **Host-side verification** (note: inside the container's cgroup namespace, `/sys/fs/cgroup/memory.swap.max` still reads `max` under the parent `sodadns.slice` workaround; that reading is expected and is not a failure):
+    ```sh
+    docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}'               # "systemd 2" => affected if runc < 1.6.0
+    systemctl show sodadns.slice -p MemorySwapMax                             # expect MemorySwapMax=0
+    cat /sys/fs/cgroup/sodadns.slice/memory.swap.max                          # expect 0
+    sudo systemctl daemon-reload                                              # verify durability across reload, then re-check both
+    grep VmSwap /proc/$(docker inspect -f '{{.State.Pid}}' sodadns)/status    # expect 0 kB
+    ```
 
 ### Pairing with AdGuardHome
 
