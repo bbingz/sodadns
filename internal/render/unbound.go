@@ -86,6 +86,9 @@ func RenderUnboundConfigWithCustomDir(cfg config.Config, customDir string) strin
 			replyTTL = 30
 		}
 		clientTimeoutMs := max(200, fallbackThresholdMs(cfg.QueryTimeout)-300)
+		if cfg.ServeExpiredClientTimeout != nil && *cfg.ServeExpiredClientTimeout >= 0 {
+			clientTimeoutMs = *cfg.ServeExpiredClientTimeout
+		}
 		b.WriteString("  serve-expired: yes\n")
 		fmt.Fprintf(&b, "  serve-expired-ttl: %d\n", cfg.ServeExpiredTTL)
 		fmt.Fprintf(&b, "  serve-expired-reply-ttl: %d\n", replyTTL)

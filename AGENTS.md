@@ -32,7 +32,7 @@ SodaDNS (`github.com/bbingz/sodadns`, `ghcr.io/bbingz/sodadns`) is a container-r
 5. **User data safety and resilience**:
    - Never overwrite files in `/data/custom/`.
    - Live hot-reload and boot MUST stage `/data/custom/*` snapshots into a temporary directory and validate (`unbound-checkconf`, `oxidns check`, plus ephemeral loopback `oxidns start` dry-run) before promoting into `RunDir/custom`; invalid edits must leave the running config intact, roll back on early exit, and fall back to persisted `/data/.sodadns-lkg/custom/` on reboot.
-   - Keep `sodadns render --validate` strictly read-only on an existing `RunDir` (`RenderAndValidateReadOnly` runs in an isolated OS temp dir and never sweeps or writes `RunDir`), and refuse plain `sodadns render` when `RunDir/oxidns.yaml` already exists (`MaterializeIfNotLive`); persist LKG snapshots per validated file only after reload confirmation; keep self-healing, temp-dir sweeping, and LKG fallback (`PrepareForRun`) in `sodadns run`.
+   - Keep `sodadns render --validate` strictly read-only on both `DataDir` and `RunDir` (`RenderAndValidateReadOnly` resolves rules and custom templates inside an isolated OS temp dir and never sweeps, seeds, or writes `DataDir` or `RunDir`), and refuse plain `sodadns render` when `RunDir/oxidns.yaml` already exists (`MaterializeIfNotLive`); persist LKG snapshots per validated file only after reload confirmation; keep self-healing, temp-dir sweeping, and LKG fallback (`PrepareForRun`) in `sodadns run`.
 6. **Repository hygiene**: Never commit personal paths, local machine hostnames, internal network IPs, or secrets into any file.
 
 ## Verification Commands

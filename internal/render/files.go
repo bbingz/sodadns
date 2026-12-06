@@ -156,8 +156,16 @@ func MaterializeIfNotLive(cfg config.Config) (RenderedPaths, error) {
 }
 
 func RenderAndValidateReadOnly(ctx context.Context, cfg config.Config) (RenderedPaths, error) {
-	if err := prepareDataAndRules(cfg); err != nil {
-		return RenderedPaths{}, err
+	for _, dir := range []string{
+		cfg.Paths.DataDir,
+		cfg.Paths.CustomDir,
+		cfg.Paths.RulesDir,
+		cfg.Paths.CacheDir,
+		cfg.Paths.RunDir,
+	} {
+		if dir == "" {
+			return RenderedPaths{}, errors.New("render: required directory path is empty")
+		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "sodadns-render-*")
@@ -166,24 +174,168 @@ func RenderAndValidateReadOnly(ctx context.Context, cfg config.Config) (Rendered
 	}
 	defer os.RemoveAll(tmpDir)
 
-	stageCustom := filepath.Join(tmpDir, "custom")
-	tmpPaths, ttlRules, extraLocal, err := renderIntoDir(cfg, cfg.Paths.CustomDir, tmpDir, stageCustom)
-	if err != nil {
-		return RenderedPaths{}, err
-	}
-	if err := validateRenderedInTempDir(ctx, cfg, tmpPaths, tmpDir); err != nil {
+	customSrc := filepath.Join(tmpDir, "custom-src")
+	if err := stageReadOnlyCustomSource(cfg, customSrc); err != nil {
 		return RenderedPaths{}, err
 	}
 
-	livePaths := RenderedPaths{
+	stageRules := filepath.Join(tmpDir, "rules")
+	if err := stageReadOnlyRules(ctx, cfg, stageRules); err != nil {
+		return RenderedPaths{}, err
+	}
+
+	stageCfg := cfg
+	stageCfg.Paths.RulesDir = stageRules
+	if info, statErr := os.Stat(cfg.Paths.RunDir); statErr != nil {
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return RenderedPaths{}, fmt.Errorf("render: stat run dir %q: %w", cfg.Paths.RunDir, statErr)
+		}
+		stageCfg.Paths.RunDir = tmpDir
+	} else if !info.IsDir() {
+		return RenderedPaths{}, fmt.Errorf("render: expected directory at %q, found file", cfg.Paths.RunDir)
+	}
+	if cfg.CachePersist {
+		if info, statErr := os.Stat(cfg.Paths.CacheDir); statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) {
+				return RenderedPaths{}, fmt.Errorf("render: stat cache dir %q: %w", cfg.Paths.CacheDir, statErr)
+			}
+		} else if !info.IsDir() {
+			return RenderedPaths{}, fmt.Errorf("render: expected directory at %q, found file", cfg.Paths.CacheDir)
+		}
+		tmpCache := filepath.Join(tmpDir, "cache")
+		if err := os.MkdirAll(tmpCache, 0o755); err != nil {
+			return RenderedPaths{}, fmt.Errorf("render: create temp cache dir: %w", err)
+		}
+		stageCfg.Paths.CacheDir = tmpCache
+	}
+
+	stageCustom := filepath.Join(tmpDir, "custom")
+	tmpPaths, _, _, err := renderIntoDir(stageCfg, customSrc, tmpDir, stageCustom)
+	if err != nil {
+		return RenderedPaths{}, err
+	}
+	if err := validateRenderedInTempDir(ctx, stageCfg, tmpPaths, tmpDir); err != nil {
+		return RenderedPaths{}, err
+	}
+
+	return RenderedPaths{
 		UnboundConf: filepath.Join(cfg.Paths.RunDir, "unbound.conf"),
 		OxiDNSYAML:  filepath.Join(cfg.Paths.RunDir, "oxidns.yaml"),
 		StagedDir:   OxiDNSCustomDir(cfg),
+	}, nil
+}
+
+func stageReadOnlyCustomSource(cfg config.Config, dstDir string) error {
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return fmt.Errorf("render: create read-only custom staging dir %q: %w", dstDir, err)
 	}
-	if _, err := os.Stat(livePaths.OxiDNSYAML); errors.Is(err, os.ErrNotExist) {
-		return promoteStagedRun(cfg, stageCustom, ttlRules, extraLocal)
+	for _, name := range stagedAllCustomFiles {
+		dst := filepath.Join(dstDir, name)
+		src := filepath.Join(cfg.Paths.CustomDir, name)
+		info, err := os.Lstat(src)
+		if err == nil {
+			if info.IsDir() {
+				return fmt.Errorf("render: expected file at %q, found directory", src)
+			}
+			if err := copyOptionalFileAtomic(src, dst, 0o644); err != nil {
+				return err
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("render: stat %q: %w", src, err)
+		}
+
+		if cfg.Paths.DefaultsDir != "" {
+			defSrc := filepath.Join(cfg.Paths.DefaultsDir, name)
+			defInfo, defErr := os.Stat(defSrc)
+			if defErr == nil && !defInfo.IsDir() {
+				if err := copyFileAtomic(defSrc, dst, 0o644); err != nil {
+					return fmt.Errorf("render: stage default %q: %w", defSrc, err)
+				}
+				continue
+			}
+			if defErr != nil && !errors.Is(defErr, os.ErrNotExist) {
+				return fmt.Errorf("render: stat default %q: %w", defSrc, defErr)
+			}
+		}
+
+		if err := writeFileAtomic(dst, nil, 0o644); err != nil {
+			return fmt.Errorf("render: create empty staged custom file %q: %w", dst, err)
+		}
 	}
-	return livePaths, nil
+	return nil
+}
+
+func stageReadOnlyRules(ctx context.Context, cfg config.Config, dstDir string) error {
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return fmt.Errorf("render: create read-only rules staging dir %q: %w", dstDir, err)
+	}
+
+	requiredRules := []string{"root.hints"}
+	if cfg.CNAuto {
+		requiredRules = append(requiredRules, "geoip.dat", "geosite.dat")
+	}
+	for _, name := range requiredRules {
+		liveDst := filepath.Join(cfg.Paths.RulesDir, name)
+		src, _, err := effectiveRuleSource(cfg.Paths.DefaultsDir, name, liveDst)
+		if err != nil {
+			return err
+		}
+		if src == "" {
+			return fmt.Errorf("render: required rule file missing: %q (defaults dir: %q)", liveDst, cfg.Paths.DefaultsDir)
+		}
+		info, err := os.Stat(src)
+		if err != nil {
+			return fmt.Errorf("render: stat rule file %q: %w", src, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("render: required rule file %q is a directory", src)
+		}
+		if info.Size() == 0 {
+			return fmt.Errorf("render: required rule file %q is empty", src)
+		}
+
+		stagePath := filepath.Join(dstDir, name)
+		if strings.HasSuffix(name, ".dat") {
+			if err := symlinkOrCopyReadOnly(src, stagePath); err != nil {
+				return fmt.Errorf("render: stage rule %q: %w", name, err)
+			}
+		} else {
+			if err := copyFileAtomic(src, stagePath, 0o644); err != nil {
+				return fmt.Errorf("render: stage rule %q: %w", name, err)
+			}
+		}
+	}
+
+	if cfg.DNSSEC {
+		src, _, err := resolveRootKeySource(cfg)
+		if err != nil {
+			return err
+		}
+		stageKey := filepath.Join(dstDir, "root.key")
+		if src != "" {
+			if err := copyFileAtomic(src, stageKey, 0o644); err != nil {
+				return fmt.Errorf("render: stage root.key from %q: %w", src, err)
+			}
+		} else {
+			if err := bootstrapRootKeyTo(ctx, cfg, stageKey); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func symlinkOrCopyReadOnly(src, dst string) error {
+	absSrc, err := filepath.Abs(src)
+	if err == nil {
+		if err := os.Symlink(absSrc, dst); err == nil {
+			return nil
+		}
+	}
+	return copyFileAtomic(src, dst, 0o644)
 }
 
 func PrepareForRun(ctx context.Context, cfg config.Config, skipValidate bool, log io.Writer) (RenderedPaths, error) {
@@ -1237,36 +1389,40 @@ func hasDefaultFile(defaultsDir, name string) bool {
 	return err == nil && !st.IsDir() && st.Size() > 0
 }
 
-func ensureRootKey(cfg config.Config) error {
+func resolveRootKeySource(cfg config.Config) (src string, fromDefaults bool, err error) {
 	dst := filepath.Join(cfg.Paths.RulesDir, "root.key")
 	if isValidRootKeyFile(dst) {
-		return nil
+		return dst, false, nil
 	}
-	if info, err := os.Stat(dst); err == nil && info.IsDir() {
-		return fmt.Errorf("render: expected file at %q, found directory", dst)
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("render: stat %q: %w", dst, err)
+	if info, statErr := os.Stat(dst); statErr == nil && info.IsDir() {
+		return "", false, fmt.Errorf("render: expected file at %q, found directory", dst)
+	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return "", false, fmt.Errorf("render: stat %q: %w", dst, statErr)
 	}
 
 	if cfg.Paths.DefaultsDir != "" {
-		src := filepath.Join(cfg.Paths.DefaultsDir, "root.key")
-		if isValidRootKeyFile(src) {
-			if err := copyFileAtomic(src, dst, 0o644); err != nil {
-				return fmt.Errorf("render: seed %q from %q: %w", dst, src, err)
-			}
-			return nil
+		def := filepath.Join(cfg.Paths.DefaultsDir, "root.key")
+		if isValidRootKeyFile(def) {
+			return def, true, nil
 		}
-		if _, statErr := os.Stat(src); statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("render: stat default %q: %w", src, statErr)
+		if _, statErr := os.Stat(def); statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return "", false, fmt.Errorf("render: stat default %q: %w", def, statErr)
 		}
 	}
 
+	return "", false, nil
+}
+
+func bootstrapRootKeyTo(parentCtx context.Context, cfg config.Config, dst string) error {
 	anchorBin := cfg.Paths.UnboundAnchorBin
 	if anchorBin == "" {
 		return fmt.Errorf("render: DNSSEC enabled but root.key is missing at %q and UNBOUND_ANCHOR_BIN is empty", dst)
 	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), anchorBootstrapTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, anchorBootstrapTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, anchorBin, "-a", dst)
@@ -1297,6 +1453,24 @@ func ensureRootKey(cfg config.Config) error {
 		return fmt.Errorf("render: bootstrap root.key via %q: %w", anchorBin, runErr)
 	}
 	return fmt.Errorf("render: %q completed without creating valid DNSKEY %q", anchorBin, dst)
+}
+
+func ensureRootKey(cfg config.Config) error {
+	dst := filepath.Join(cfg.Paths.RulesDir, "root.key")
+	src, fromDefaults, err := resolveRootKeySource(cfg)
+	if err != nil {
+		return err
+	}
+	if src != "" {
+		if !fromDefaults {
+			return nil
+		}
+		if err := copyFileAtomic(src, dst, 0o644); err != nil {
+			return fmt.Errorf("render: seed %q from %q: %w", dst, src, err)
+		}
+		return nil
+	}
+	return bootstrapRootKeyTo(context.Background(), cfg, dst)
 }
 
 func isValidRootKeyFile(path string) bool {
@@ -1380,41 +1554,48 @@ func copyOptionalFileAtomic(src, dst string, perm os.FileMode) error {
 	return nil
 }
 
-func seedOrRefreshRuleFile(defaultsDir, name, dst string) error {
+func effectiveRuleSource(defaultsDir, name, dst string) (src string, fromDefaults bool, err error) {
 	var dstInfo os.FileInfo
 	dstExists := false
-	info, err := os.Stat(dst)
-	if err == nil {
+	info, statErr := os.Stat(dst)
+	if statErr == nil {
 		if info.IsDir() {
-			return fmt.Errorf("render: expected file at %q, found directory", dst)
+			return "", false, fmt.Errorf("render: expected file at %q, found directory", dst)
 		}
 		dstInfo = info
 		dstExists = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("render: stat %q: %w", dst, err)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", false, fmt.Errorf("render: stat %q: %w", dst, statErr)
 	}
 
-	if defaultsDir == "" {
-		return nil
-	}
-
-	src := filepath.Join(defaultsDir, name)
-	srcInfo, err := os.Stat(src)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	if defaultsDir != "" {
+		defPath := filepath.Join(defaultsDir, name)
+		defInfo, defErr := os.Stat(defPath)
+		if defErr != nil {
+			if !errors.Is(defErr, os.ErrNotExist) {
+				return "", false, fmt.Errorf("render: stat default %q: %w", defPath, defErr)
+			}
+		} else if !defInfo.IsDir() && defInfo.Size() > 0 {
+			if !dstExists || dstInfo.Size() == 0 || defInfo.ModTime().After(dstInfo.ModTime()) {
+				return defPath, true, nil
+			}
 		}
-		return fmt.Errorf("render: stat default %q: %w", src, err)
-	}
-	if srcInfo.IsDir() || srcInfo.Size() == 0 {
-		return nil
 	}
 
-	needsCopy := !dstExists || dstInfo.Size() == 0 || srcInfo.ModTime().After(dstInfo.ModTime())
-	if !needsCopy {
+	if dstExists {
+		return dst, false, nil
+	}
+	return "", false, nil
+}
+
+func seedOrRefreshRuleFile(defaultsDir, name, dst string) error {
+	src, fromDefaults, err := effectiveRuleSource(defaultsDir, name, dst)
+	if err != nil {
+		return err
+	}
+	if !fromDefaults {
 		return nil
 	}
-
 	if err := copyFileAtomic(src, dst, 0o644); err != nil {
 		return fmt.Errorf("render: seed %q from %q: %w", dst, src, err)
 	}

@@ -83,7 +83,7 @@ docker exec sodadns sodadns test
 
 ### 方式二：Docker Compose（高并发 / 校园网 / AdGuardHome 上游预设）
 
-使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（预设 `nofile=65536`、`mem_limit: 8g`、`stop_grace_period: 20s`、`CNFALL=no`、`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`，并开启环回 Prometheus `/api/metrics`）：
+使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（预设 `nofile=65536`、`mem_limit: 8g`、`memswap_limit: 8g`、`stop_grace_period: 20s`、`CNFALL=no`、`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`，并开启环回 Prometheus `/api/metrics`）：
 
 ```sh
 LISTEN_ADDR=192.168.1.2 API_USER=admin API_PASS=change-me \
@@ -191,7 +191,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 | `GEOIP_URL` / `GEOSITE_URL` | Loyalsoldier `v2ray-rules-dat` 官方地址 | 可选 `http://` 或 `https://` 规则镜像源地址（经 `SOCKS5` 代理下载，同源 `.sha256sum` 非 `404`/`410` 异常、超限、格式错误或哈希不匹配一律失败封闭，报错与日志自动脱敏路径/查询/凭据令牌）。 |
 | `CACHE_SIZE` / `LAZY_CACHE_TTL` / `CACHE_PERSIST` | `0`（自动）/ `86400` / `no` | OxiDNS 缓存条目数、惰性刷新窗口（前置 AdGuardHome 建议调低至 `300`）、缓存持久化。 |
 | `MIN_TTL` / `MAX_TTL` / `NEG_CACHE_TTL` | `30` / `3600` / `300` | 标准路径正缓存 TTL 下限/上限（高并发预设为 `600`）与负缓存上限。 |
-| `QUERY_TIMEOUT` / `SERVE_EXPIRED_TTL` / `SERVE_EXPIRED_REPLY_TTL` | `3s` / `259200` / `30` | 上游超时与 Unbound 3 天过期缓存参数。 |
+| `QUERY_TIMEOUT` / `SERVE_EXPIRED_TTL` / `SERVE_EXPIRED_REPLY_TTL` / `SERVE_EXPIRED_CLIENT_TIMEOUT` | `3s` / `259200` / `30` / `auto` | 上游超时与 Unbound 过期缓存参数；`SERVE_EXPIRED_CLIENT_TIMEOUT` 支持 `auto`（默认 `max(200, fallbackThreshold-300)`，即 `1200ms`）或 `0..60000` ms（设 `0` 立即返回过期记录并异步刷新；高并发预设默认 `SERVE_EXPIRED_TTL=86400` + `0ms`；若在 `SERVE_EXPIRED_TTL=0` 时设置或 `>=` OxiDNS 回落阈值将输出启动告警）。 |
 | `API_ENABLE` / `API_LISTEN` / `API_WEBUI` / `API_USER` / `API_PASS` | `no` / `127.0.0.1:9199` / `no` / 空 | OxiDNS HTTP API（`/api/health`、`/api/readyz`、`/api/metrics`、`/api/reload` 及热重载控制端点）与可选 WebUI；非环回监听强制要求认证。 |
 | `LOG_LEVEL` | `warn` | `off`、`trace`、`debug`、`info`、`warn`、`error`。 |
 
@@ -199,8 +199,8 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 ## 与 AdGuardHome 联动及迁移提示
 
-- **高可用（HA）与监控探针建议**：多节点部署在 Keepalived / 负载均衡后端时，建议在 `network_mode: host` 下开启环回 `API_ENABLE=yes`（`127.0.0.1:9199`）并配置 `API_USER`/`API_PASS`，实现零停机规则与自定义配置热重载；保持 `UPDATE_JITTER`（默认 `30m`）使各主机自动错峰更新；Keepalived/LB 探活请按每个监听 IP 探测真实可缓存域名的数据面解析（如 `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` 或内网业务域名；`localhost.` 仅覆盖容器存活短路径），将 `sodadns status --json`（含 `last_rule_success_at` 与 `consecutive_rule_failures`）用于运维监控告警，避免因规则镜像短暂故障或自定义文件告警误将正常解析节点摘除流量。
-- **搭配 AdGuardHome**：建议直接使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`），避免双层缓存长时间钉死旧 CDN IP；同时借助合成 RFC 2308 `SOA` 让 AGH 直接缓存被拦截的 `AAAA`/`HTTPS`。
+- **高可用（HA）、滚动升级与防 Swap 建议**：多节点部署在 Keepalived / 负载均衡后端时，建议在 `network_mode: host` 下开启环回 `API_ENABLE=yes`（`127.0.0.1:9199`）并配置 `API_USER`/`API_PASS`，实现零停机规则与自定义配置热重载；保持 `UPDATE_JITTER`（默认 `30m`）使各主机自动错峰更新；Keepalived/LB 探活请按每个监听 IP 探测真实可缓存域名的数据面解析（如 `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` 或内网业务域名；`localhost.` 仅覆盖容器存活短路径），将 `sodadns status --json`（启动 `t=0` 即写入初始 `custom_files`，含 `last_rule_success_at` 与 `consecutive_rule_failures`）用于运维监控告警，避免因规则镜像短暂故障或自定义文件告警误将正常解析节点摘除流量。滚动升级重建容器时 `SIGTERM` 停止 OxiDNS 可能让单节点瞬间少量在途 UDP 查询超时，HA 升级前请先摘流，并可用 `docker run --rm -v sodadns_data:/data:ro ... sodadns:<tag> render --validate` 做严格只读预检；共享 Linux cgroup v2 宿主机建议将 `memswap_limit` 设为与 `mem_limit` 相等（如 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 的 `8g`，`cgroup v2` 会忽略 `mem_swappiness`），以禁用容器 Swap 防止缓存被换出（权衡：超限时触发 OOM-kill 并由 `restart: unless-stopped` 拉起，而非落盘换页）。
+- **搭配 AdGuardHome**：建议直接使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`），避免双层缓存长时间钉死旧 CDN IP 并消除过期重复查询长尾延迟；同时借助合成 RFC 2308 `SOA` 让 AGH 直接缓存被拦截的 `AAAA`/`HTTPS`。
 - **从原版 PaoPaoDNS 迁移**：
   - `force_cn_list.txt` / `force_recurse_list.txt` -> `/data/custom/force_cn.txt`
   - `force_nocn_list.txt` / `force_dnscrypt_list.txt` -> `/data/custom/force_nocn.txt`
@@ -222,7 +222,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 ## CLI 与本地验证
 
-- `sodadns render [--validate]`：将配置渲染到空 `RUN_DIR`；加 `--validate` 在独立系统临时目录做只读全量校验（含临时环回 `oxidns start` 干跑），绝不触碰运行中的 `RUN_DIR`。
+- `sodadns render [--validate]`：将配置渲染到空 `RUN_DIR`；加 `--validate` 在独立系统临时目录对 `DATA_DIR` 与 `RUN_DIR` 均执行严格只读全量校验（含临时环回 `oxidns start` 干跑），绝不写入 `/data` 或 `RUN_DIR`，可直接用于 `/data:ro` 升级前预检。
 - `sodadns run [--skip-validate]`：完整启动、校验/自愈、LKG 持久化、原子写入 `${RUN_DIR}/status.json`、响应 `SIGHUP`（立即重载自定义规则，含 `WATCH_CUSTOM=no`）与 `SIGUSR1`（规则更新），并托管双进程。
 - `sodadns status [--json] [--run-dir <dir>]`：读取 `${RUN_DIR}/status.json`（默认 `RUN_DIR` 环境变量或 `/run/sodadns`）并检查主控 PID 存活，输出文本或 JSON（含规则新鲜度 `last_rule_success_at` 与 `consecutive_rule_failures`，规则镜像瞬态故障不影响服务态 `healthy`）；处于 LKG 回退、自定义规则校验被拒/重试中、本地域同步挂起或主控已退出等降级状态时返回退出码 `1`。
 - `sodadns test [--quick] [--json] [--overseas-domain ...] [--dnssec-bad-domain ...]`：执行自检，自动继承 `LISTEN_ADDR`、`DNSPORT`、`UNBOUND_PORT`、`CNAUTO`、`IPV6`、`BLOCK_HTTPS` 与 `DNSSEC`（`CNAUTO=no` 时默认跳过 `overseas_resolution`，显式传入 `--overseas-domain` 可覆盖；开启 `DNSSEC=yes` 时同时校验端到端 `dnssec_validation`（`--target`）与直连 `unbound_dnssec`（当 `--unbound` 非空且与 `--target` 不同时）；`--json` 输出含 `passed`/`passed_count`/`total_count`/`checks` 的 JSON 报告；容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。

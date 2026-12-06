@@ -464,3 +464,170 @@ func TestStatusStoreRuleFreshnessAndConsecutiveFailures(t *testing.T) {
 		t.Fatalf("after recovery: got success=%q failures=%d err=%q", st.LastRuleSuccessAt, st.ConsecutiveRuleFailures, st.LastRuleError)
 	}
 }
+
+func TestInitialStatusSeedsCustomFilesNormalAndLKG(t *testing.T) {
+	t.Run("normal_boot_seeds_all_active_targets_ok_with_zero_idle_writes", func(t *testing.T) {
+		tmp := t.TempDir()
+		customDir := filepath.Join(tmp, "custom")
+		runDir := filepath.Join(tmp, "run")
+		stagedDir := filepath.Join(runDir, "custom")
+		if err := os.MkdirAll(customDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stagedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"force_cn.txt", "force_nocn.txt", "hosts.txt", "force_ttl_rules.txt", "unbound_custom.conf"} {
+			body := []byte("# " + name + "\n")
+			if err := os.WriteFile(filepath.Join(customDir, name), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stagedDir, name), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cfg := config.Config{
+			CNAuto:      true,
+			UseHosts:    true,
+			WatchCustom: true,
+			Paths: config.Paths{
+				CustomDir: customDir,
+				RunDir:    runDir,
+			},
+		}
+		paths := render.RenderedPaths{
+			StagedDir: stagedDir,
+			BootMode:  BootModeNormal,
+		}
+		store := newStatusStore(runDir, paths, os.Getpid(), true, io.Discard)
+		sup := New(cfg, paths, io.Discard)
+		sup.WatchDebounce = time.Millisecond
+		w := newCustomWatcher(sup, io.Discard, nil, "127.0.0.1:5301", nil, nil, nil, true, nil, nil, store)
+
+		t0 := time.Date(2026, 12, 6, 6, 0, 0, 0, time.UTC)
+		if err := store.InitAndWriteWithFiles(t0, 100, 101, w.initialFileStates(t0)); err != nil {
+			t.Fatalf("InitAndWriteWithFiles failed: %v", err)
+		}
+
+		st, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Healthy || st.State != StateHealthy || len(st.DegradedReasons) != 0 {
+			t.Fatalf("expected healthy initial status, got %+v", st)
+		}
+		wantTS := t0.Format(time.RFC3339Nano)
+		for _, name := range []string{"force_cn.txt", "force_nocn.txt", "hosts.txt", "force_ttl_rules.txt", "unbound_custom.conf"} {
+			fs, ok := st.CustomFiles[name]
+			if !ok {
+				t.Fatalf("missing initial custom_files[%q] in %+v", name, st.CustomFiles)
+			}
+			if fs.State != FileStateOK || fs.Error != "" || fs.UpdatedAt != wantTS {
+				t.Fatalf("custom_files[%q] = %+v, want state=ok error='' updated_at=%q", name, fs, wantTS)
+			}
+		}
+
+		w.runPass(context.Background(), "watch", false)
+		w.runPass(context.Background(), "watch", false)
+		stAfter, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.UpdatedAt != st.UpdatedAt {
+			t.Fatalf("idle watch passes rewrote status.json: before=%q after=%q", st.UpdatedAt, stAfter.UpdatedAt)
+		}
+	})
+
+	t.Run("lkg_boot_marks_mismatched_disk_file_rejected_at_t0_and_recovers_on_revert", func(t *testing.T) {
+		tmp := t.TempDir()
+		customDir := filepath.Join(tmp, "custom")
+		runDir := filepath.Join(tmp, "run")
+		stagedDir := filepath.Join(runDir, "custom")
+		if err := os.MkdirAll(customDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stagedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		goodHosts := []byte("192.0.2.10 ok.lan\n")
+		badHosts := []byte("not-an-ip broken.lan\n")
+		goodUnbound := []byte("# ok\n")
+		goodTTL := []byte("# ok\n")
+		if err := os.WriteFile(filepath.Join(stagedDir, "hosts.txt"), goodHosts, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), badHosts, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string][]byte{
+			"unbound_custom.conf": goodUnbound,
+			"force_ttl_rules.txt": goodTTL,
+		} {
+			if err := os.WriteFile(filepath.Join(stagedDir, name), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(customDir, name), body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cfg := config.Config{
+			CNAuto:      false,
+			UseHosts:    true,
+			WatchCustom: false,
+			Paths: config.Paths{
+				CustomDir: customDir,
+				RunDir:    runDir,
+			},
+		}
+		paths := render.RenderedPaths{
+			StagedDir: stagedDir,
+			BootMode:  BootModeLKGFallback,
+			LKGReason: "oxidns start probe failed on hosts.txt",
+			LKGFiles:  []string{"hosts.txt", "force_ttl_rules.txt", "unbound_custom.conf"},
+		}
+		store := newStatusStore(runDir, paths, os.Getpid(), false, io.Discard)
+		sup := New(cfg, paths, io.Discard)
+		w := newCustomWatcher(sup, io.Discard, nil, "127.0.0.1:5301", nil, nil, nil, false, nil, nil, store)
+
+		t0 := time.Date(2026, 12, 6, 6, 5, 0, 0, time.UTC)
+		if err := store.InitAndWriteWithFiles(t0, 200, 201, w.initialFileStates(t0)); err != nil {
+			t.Fatalf("InitAndWriteWithFiles failed: %v", err)
+		}
+
+		st, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Healthy || !st.LKGActive {
+			t.Fatalf("expected degraded LKG boot status, got %+v", st)
+		}
+		if st.CustomFiles["hosts.txt"].State != FileStateRejected || !strings.Contains(st.CustomFiles["hosts.txt"].Error, "last-known-good") {
+			t.Fatalf("expected hosts.txt rejected at t=0 under LKG, got %+v", st.CustomFiles["hosts.txt"])
+		}
+		if st.CustomFiles["unbound_custom.conf"].State != FileStateOK || st.CustomFiles["force_ttl_rules.txt"].State != FileStateOK {
+			t.Fatalf("expected matching files ok at t=0 under LKG, got %+v", st.CustomFiles)
+		}
+		wantReasons := []string{"custom_file_rejected:hosts.txt", "lkg_fallback"}
+		if !slices.Equal(st.DegradedReasons, wantReasons) {
+			t.Fatalf("DegradedReasons = %v, want %v", st.DegradedReasons, wantReasons)
+		}
+
+		if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), goodHosts, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		w.runPass(context.Background(), "sighup", true)
+
+		stRec, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stRec.Healthy || stRec.LKGActive || len(stRec.DegradedReasons) != 0 {
+			t.Fatalf("expected clean LKG recovery after reverting hosts.txt, got %+v", stRec)
+		}
+		if stRec.CustomFiles["hosts.txt"].State != FileStateOK || stRec.CustomFiles["hosts.txt"].Error != "" {
+			t.Fatalf("expected hosts.txt ok after revert, got %+v", stRec.CustomFiles["hosts.txt"])
+		}
+	})
+}

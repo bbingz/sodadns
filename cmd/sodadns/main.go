@@ -151,8 +151,13 @@ func runRender(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 	}
 
-	fmt.Fprintf(stdout, "unbound.conf: %s\n", paths.UnboundConf)
-	fmt.Fprintf(stdout, "oxidns.yaml: %s\n", paths.OxiDNSYAML)
+	if validate {
+		fmt.Fprintf(stdout, "unbound.conf: %s (planned, not written)\n", paths.UnboundConf)
+		fmt.Fprintf(stdout, "oxidns.yaml: %s (planned, not written)\n", paths.OxiDNSYAML)
+	} else {
+		fmt.Fprintf(stdout, "unbound.conf: %s\n", paths.UnboundConf)
+		fmt.Fprintf(stdout, "oxidns.yaml: %s\n", paths.OxiDNSYAML)
+	}
 	fmt.Fprintf(
 		stdout,
 		"sizing: threads=%d slabs=%d outgoing-range=%d num-queries-per-thread=%d oxidns-cache=%d target-nofile=%d\n",

@@ -189,6 +189,14 @@ func newStatusStore(runDir string, paths render.RenderedPaths, controllerPID int
 }
 
 func (s *statusStore) InitAndWrite(now time.Time, unboundPID, oxidnsPID int) error {
+	return s.InitAndWriteWithFiles(now, unboundPID, oxidnsPID, nil)
+}
+
+func (s *statusStore) InitAndWriteWithFiles(
+	now time.Time,
+	unboundPID, oxidnsPID int,
+	fileStates map[string]FileReloadStatus,
+) error {
 	if s == nil {
 		return nil
 	}
@@ -200,6 +208,9 @@ func (s *statusStore) InitAndWrite(now time.Time, unboundPID, oxidnsPID int) err
 	s.state.UpdatedAt = ts
 	s.state.UnboundPID = unboundPID
 	s.state.OxiDNSPID = oxidnsPID
+	if len(fileStates) > 0 {
+		s.state.CustomFiles = cloneAndRedactFileStates(fileStates)
+	}
 	s.recomputeDerivedLocked()
 	return s.writeLocked()
 }
@@ -239,19 +250,7 @@ func (s *statusStore) UpdateCustomState(
 	}
 	s.oxiSyncPending = oxiSyncPending
 	if len(fileStates) > 0 {
-		copied := make(map[string]FileReloadStatus, len(fileStates))
-		for name, fs := range fileStates {
-			st := fs.State
-			if st == "" {
-				st = FileStateOK
-			}
-			copied[name] = FileReloadStatus{
-				State:     st,
-				Error:     config.RedactSecretsInText(strings.TrimSpace(fs.Error)),
-				UpdatedAt: fs.UpdatedAt,
-			}
-		}
-		s.state.CustomFiles = copied
+		s.state.CustomFiles = cloneAndRedactFileStates(fileStates)
 	}
 	if s.state.LKGActive && allAppliedMatchDisk && !s.oxiSyncPending && !hasDegradedCustomFiles(s.state.CustomFiles) {
 		s.state.LKGActive = false
@@ -334,6 +333,22 @@ func (s *statusStore) writeLocked() error {
 		return err
 	}
 	return nil
+}
+
+func cloneAndRedactFileStates(fileStates map[string]FileReloadStatus) map[string]FileReloadStatus {
+	copied := make(map[string]FileReloadStatus, len(fileStates))
+	for name, fs := range fileStates {
+		st := fs.State
+		if st == "" {
+			st = FileStateOK
+		}
+		copied[name] = FileReloadStatus{
+			State:     st,
+			Error:     config.RedactSecretsInText(strings.TrimSpace(fs.Error)),
+			UpdatedAt: fs.UpdatedAt,
+		}
+	}
+	return copied
 }
 
 func hasDegradedCustomFiles(files map[string]FileReloadStatus) bool {

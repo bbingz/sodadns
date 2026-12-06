@@ -2419,3 +2419,145 @@ func TestDetectConfigWarningsDNSSECCNFall(t *testing.T) {
 		})
 	}
 }
+
+func TestServeExpiredClientTimeoutAndWarnings(t *testing.T) {
+	t.Run("unset_defaults_to_auto_nil", func(t *testing.T) {
+		cfg, err := config.LoadFromEnv(envMap(nil), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		if cfg.ServeExpiredClientTimeout != nil {
+			t.Fatalf("ServeExpiredClientTimeout = %v, want nil", *cfg.ServeExpiredClientTimeout)
+		}
+	})
+
+	t.Run("auto_keyword_resolves_to_nil", func(t *testing.T) {
+		for _, raw := range []string{"auto", "AUTO", " Auto "} {
+			cfg, err := config.LoadFromEnv(envMap(map[string]string{
+				"SERVE_EXPIRED_CLIENT_TIMEOUT": raw,
+			}), defaultLinuxRes)
+			if err != nil {
+				t.Fatalf("LoadFromEnv(%q) failed: %v", raw, err)
+			}
+			if cfg.ServeExpiredClientTimeout != nil {
+				t.Fatalf("ServeExpiredClientTimeout(%q) = %v, want nil", raw, *cfg.ServeExpiredClientTimeout)
+			}
+		}
+	})
+
+	t.Run("valid_explicit_values", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want int
+		}{
+			{raw: "0", want: 0},
+			{raw: "250", want: 250},
+			{raw: "60000", want: 60000},
+		} {
+			cfg, err := config.LoadFromEnv(envMap(map[string]string{
+				"SERVE_EXPIRED_CLIENT_TIMEOUT": tc.raw,
+			}), defaultLinuxRes)
+			if err != nil {
+				t.Fatalf("LoadFromEnv(%q) failed: %v", tc.raw, err)
+			}
+			if cfg.ServeExpiredClientTimeout == nil || *cfg.ServeExpiredClientTimeout != tc.want {
+				t.Fatalf("ServeExpiredClientTimeout(%q) = %v, want %d", tc.raw, cfg.ServeExpiredClientTimeout, tc.want)
+			}
+		}
+	})
+
+	t.Run("invalid_values_rejected", func(t *testing.T) {
+		for _, bad := range []string{"-1", "60001", "abc", "1s"} {
+			_, err := config.LoadFromEnv(envMap(map[string]string{
+				"SERVE_EXPIRED_CLIENT_TIMEOUT": bad,
+			}), defaultLinuxRes)
+			assertValidationField(t, err, "SERVE_EXPIRED_CLIENT_TIMEOUT")
+		}
+	})
+
+	t.Run("warnings_for_disabled_ttl_and_fallback_race", func(t *testing.T) {
+		cfgDisabled, err := config.LoadFromEnv(envMap(map[string]string{
+			"SERVE_EXPIRED_TTL":            "0",
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "0",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		warnsDisabled := strings.Join(config.DetectConfigWarnings(cfgDisabled), "\n")
+		if !strings.Contains(warnsDisabled, "SERVE_EXPIRED_CLIENT_TIMEOUT") || !strings.Contains(warnsDisabled, "SERVE_EXPIRED_TTL=0") {
+			t.Fatalf("expected no-effect warning when SERVE_EXPIRED_TTL=0, got %q", warnsDisabled)
+		}
+
+		cfgRace, err := config.LoadFromEnv(envMap(map[string]string{
+			"QUERY_TIMEOUT":                "3s",
+			"SERVE_EXPIRED_TTL":            "86400",
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "1500",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		warnsRace := strings.Join(config.DetectConfigWarnings(cfgRace), "\n")
+		if !strings.Contains(warnsRace, "SERVE_EXPIRED_CLIENT_TIMEOUT=1500ms") || !strings.Contains(warnsRace, "fallback threshold (1500ms") {
+			t.Fatalf("expected fallback-race warning at threshold 1500ms, got %q", warnsRace)
+		}
+
+		cfgCNAutoOffOK, err := config.LoadFromEnv(envMap(map[string]string{
+			"CNAUTO":                       "no",
+			"QUERY_TIMEOUT":                "3s",
+			"SERVE_EXPIRED_TTL":            "86400",
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "1800",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		for _, w := range config.DetectConfigWarnings(cfgCNAutoOffOK) {
+			if strings.Contains(w, "SERVE_EXPIRED_CLIENT_TIMEOUT") {
+				t.Fatalf("unexpected warning when CNAUTO=no and timeout < QUERY_TIMEOUT: %q", w)
+			}
+		}
+
+		cfgCNAutoOffTooHigh, err := config.LoadFromEnv(envMap(map[string]string{
+			"CNAUTO":                       "no",
+			"QUERY_TIMEOUT":                "3s",
+			"SERVE_EXPIRED_TTL":            "86400",
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "3000",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		warnsQTOff := strings.Join(config.DetectConfigWarnings(cfgCNAutoOffTooHigh), "\n")
+		if !strings.Contains(warnsQTOff, "QUERY_TIMEOUT (3s)") {
+			t.Fatalf("expected QUERY_TIMEOUT warning when CNAUTO=no and ms >= QUERY_TIMEOUT, got %q", warnsQTOff)
+		}
+
+		cfgSubSecondQT, err := config.LoadFromEnv(envMap(map[string]string{
+			"CNAUTO":                       "yes",
+			"QUERY_TIMEOUT":                "300ms",
+			"SERVE_EXPIRED_TTL":            "86400",
+			"SERVE_EXPIRED_CLIENT_TIMEOUT": "300",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		warnsSubSec := strings.Join(config.DetectConfigWarnings(cfgSubSecondQT), "\n")
+		if !strings.Contains(warnsSubSec, "QUERY_TIMEOUT (300ms)") {
+			t.Fatalf("expected QUERY_TIMEOUT warning when QUERY_TIMEOUT < fallback threshold, got %q", warnsSubSec)
+		}
+
+		for _, env := range []map[string]string{
+			{"SERVE_EXPIRED_TTL": "86400", "SERVE_EXPIRED_CLIENT_TIMEOUT": "0"},
+			{"QUERY_TIMEOUT": "3s", "SERVE_EXPIRED_CLIENT_TIMEOUT": "1200"},
+			{"QUERY_TIMEOUT": "3s", "SERVE_EXPIRED_CLIENT_TIMEOUT": "auto"},
+		} {
+			cfgOK, err := config.LoadFromEnv(envMap(env), defaultLinuxRes)
+			if err != nil {
+				t.Fatalf("LoadFromEnv(%v) failed: %v", env, err)
+			}
+			for _, w := range config.DetectConfigWarnings(cfgOK) {
+				if strings.Contains(w, "SERVE_EXPIRED_CLIENT_TIMEOUT") {
+					t.Fatalf("unexpected warning for %v: %q", env, w)
+				}
+			}
+		}
+	})
+}
