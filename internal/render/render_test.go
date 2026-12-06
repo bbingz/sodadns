@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -2159,4 +2160,342 @@ exit 0
 			}
 		}
 	})
+}
+
+func TestStagedDatRuleBackupPromoteAndRollback(t *testing.T) {
+	res := config.SystemResources{CPUs: 2, MemoryMB: 1024, NofileSoft: 65536, NofileHard: 65536, GOOS: "darwin"}
+	ctx := context.Background()
+
+	binDir := t.TempDir()
+	outDirCapture := filepath.Join(binDir, "outdir.txt")
+	fakeOxi := filepath.Join(binDir, "fake-oxidns.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "export-dat" ]; then
+  file=""
+  outdir=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--file" ]; then
+      shift
+      file="$1"
+    elif [ "$1" = "--out-dir" ]; then
+      shift
+      outdir="$1"
+    fi
+    shift
+  done
+  printf '%%s\n' "$outdir" > %q
+  if grep -q "CORRUPT" "$file" 2>/dev/null; then
+    echo "bad protobuf" >&2
+    exit 1
+  fi
+fi
+exit 0
+`, outDirCapture)
+	if err := os.WriteFile(fakeOxi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := baseTestConfig(t, map[string]string{
+		"OXIDNS_BIN": fakeOxi,
+	}, res)
+	if err := os.MkdirAll(cfg.Paths.RulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfg.Paths.RunDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	liveDat := filepath.Join(cfg.Paths.RulesDir, "geoip.dat")
+	mustWrite(t, liveDat, "geoip-v1")
+
+	stagedDir := t.TempDir()
+	stagedV2 := filepath.Join(stagedDir, "geoip-v2.dat")
+	mustWrite(t, stagedV2, "geoip-v2")
+
+	changed, err := ValidateStagedDatRule(ctx, cfg, "geoip.dat", stagedV2)
+	if err != nil || !changed {
+		t.Fatalf("ValidateStagedDatRule(v2) = (%v, %v), want (true, nil)", changed, err)
+	}
+	if outDir := strings.TrimSpace(mustRead(t, outDirCapture)); !strings.HasPrefix(outDir, filepath.Join(cfg.Paths.RunDir, ".tmp-datcheck-")) {
+		t.Fatalf("expected export-dat --out-dir under RunDir/.tmp-datcheck-*, got %q", outDir)
+	}
+	if got := mustRead(t, liveDat); got != "geoip-v1" {
+		t.Fatalf("ValidateStagedDatRule mutated RulesDir/geoip.dat: got %q, want geoip-v1", got)
+	}
+	if _, err := os.Stat(liveDat + ".prev"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ValidateStagedDatRule unexpectedly created .prev: err=%v", err)
+	}
+
+	stagedBad := filepath.Join(stagedDir, "geoip-bad.dat")
+	mustWrite(t, stagedBad, "CORRUPT-payload")
+	changed, err = ValidateStagedDatRule(ctx, cfg, "geoip.dat", stagedBad)
+	if err == nil || changed || !IsValidationFailure(err) {
+		t.Fatalf("ValidateStagedDatRule(corrupt) = (%v, %v), want (false, ValidationFailureError)", changed, err)
+	}
+
+	backedUp, err := BackupAndPromoteDatRule(cfg, "geoip.dat", stagedV2)
+	if err != nil || !backedUp {
+		t.Fatalf("BackupAndPromoteDatRule(v2) = (%v, %v), want (true, nil)", backedUp, err)
+	}
+	if got := mustRead(t, liveDat); got != "geoip-v2" {
+		t.Fatalf("live geoip.dat after promote = %q, want geoip-v2", got)
+	}
+	if got := mustRead(t, liveDat+".prev"); got != "geoip-v1" {
+		t.Fatalf("backup geoip.dat.prev = %q, want geoip-v1", got)
+	}
+
+	changed, err = ValidateStagedDatRule(ctx, cfg, "geoip.dat", stagedV2)
+	if err != nil || changed {
+		t.Fatalf("ValidateStagedDatRule(unchanged v2) = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	if err := RollbackDatRule(cfg, "geoip.dat"); err != nil {
+		t.Fatalf("RollbackDatRule failed: %v", err)
+	}
+	if got := mustRead(t, liveDat); got != "geoip-v1" {
+		t.Fatalf("live geoip.dat after rollback = %q, want geoip-v1", got)
+	}
+
+	if err := RollbackDatRule(cfg, "geosite.dat"); err == nil {
+		t.Fatalf("expected error rolling back geosite.dat without .prev")
+	}
+}
+
+func TestPrepareStagedOxiDNSDefersPromotionUntilPromote(t *testing.T) {
+	res := config.SystemResources{CPUs: 2, MemoryMB: 1024, NofileSoft: 65536, NofileHard: 65536, GOOS: "darwin"}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	binDir := t.TempDir()
+	oxiBin := filepath.Join(binDir, "fake-oxidns.sh")
+	oxiScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "start" ]; then
+  shift
+  exec %q -test.run=^TestRenderHelperProcess$ -- "$@"
+fi
+exit 0
+`, os.Args[0])
+	if err := os.WriteFile(oxiBin, []byte(oxiScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SODADNS_RENDER_HELPER", "1")
+
+	cfg := baseTestConfig(t, map[string]string{
+		"CNAUTO":     "no",
+		"USE_HOSTS":  "yes",
+		"OXIDNS_BIN": oxiBin,
+	}, res)
+	if err := os.MkdirAll(cfg.Paths.DefaultsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(cfg.Paths.DefaultsDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+	if err := os.MkdirAll(cfg.Paths.CustomDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt"), "192.0.2.10 v1.lan\n")
+
+	paths, err := Materialize(cfg)
+	if err != nil {
+		t.Fatalf("Materialize failed: %v", err)
+	}
+	origYAML := mustRead(t, paths.OxiDNSYAML)
+
+	mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "hosts.txt"), "192.0.2.20 v2.lan\n")
+	mustWrite(t, filepath.Join(cfg.Paths.CustomDir, "force_ttl_rules.txt"), "staged.example@@192.0.2.55\n")
+
+	staged, err := PrepareStagedOxiDNS(ctx, cfg, paths.OxiDNSYAML)
+	if err != nil {
+		t.Fatalf("PrepareStagedOxiDNS failed: %v", err)
+	}
+
+	if got := mustRead(t, paths.OxiDNSYAML); got != origYAML {
+		t.Fatalf("PrepareStagedOxiDNS modified live oxidns.yaml before Promote")
+	}
+	if got := mustRead(t, filepath.Join(paths.StagedDir, "hosts.txt")); !strings.Contains(got, "v1.lan") {
+		t.Fatalf("PrepareStagedOxiDNS modified active hosts.txt before Promote: %q", got)
+	}
+
+	if err := staged.Promote(cfg); err != nil {
+		t.Fatalf("Promote failed: %v", err)
+	}
+	if got := mustRead(t, paths.OxiDNSYAML); !strings.Contains(got, "staged.example") {
+		t.Fatalf("live oxidns.yaml missing promoted staged.example")
+	}
+	if got := mustRead(t, filepath.Join(paths.StagedDir, "hosts.txt")); !strings.Contains(got, "v2.lan") {
+		t.Fatalf("active hosts.txt missing promoted v2.lan: %q", got)
+	}
+	if got := mustRead(t, paths.OxiDNSYAML+".prev"); got != origYAML {
+		t.Fatalf("oxidns.yaml.prev does not match original live yaml")
+	}
+
+	if err := staged.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := staged.Close(); err != nil {
+		t.Fatalf("second Close should be idempotent, got: %v", err)
+	}
+	entries, err := os.ReadDir(cfg.Paths.RunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tmp-stage-") {
+			t.Fatalf("leftover staging dir after Close: %s", entry.Name())
+		}
+	}
+}
+
+func TestSweepTempStagingDirsSweepsRuleUpdateDatCheckAndOrphanStatus(t *testing.T) {
+	runDir := t.TempDir()
+	sweepDirs := []string{
+		".tmp-datcheck-abc",
+		".tmp-ruleupdate-def",
+		".tmp-stage-ghi",
+	}
+	for _, d := range sweepDirs {
+		if err := os.MkdirAll(filepath.Join(runDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(runDir, d, "file"), "tmp")
+	}
+	orphanStatus := filepath.Join(runDir, ".tmp-status-9999")
+	mustWrite(t, orphanStatus, "{partial")
+
+	liveStatus := filepath.Join(runDir, "status.json")
+	liveYAML := filepath.Join(runDir, "oxidns.yaml")
+	liveCustom := filepath.Join(runDir, "custom")
+	mustWrite(t, liveStatus, `{"healthy":true}`)
+	mustWrite(t, liveYAML, "log:\n")
+	if err := os.MkdirAll(liveCustom, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sweepTempStagingDirs(runDir)
+
+	for _, d := range sweepDirs {
+		if _, err := os.Stat(filepath.Join(runDir, d)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %s to be swept, stat err=%v", d, err)
+		}
+	}
+	if _, err := os.Stat(orphanStatus); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected orphan .tmp-status-* file to be swept, stat err=%v", err)
+	}
+	for _, keep := range []string{liveStatus, liveYAML, liveCustom} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Errorf("expected live entry %s preserved, stat err=%v", keep, err)
+		}
+	}
+}
+
+func TestRenderAndValidateReadOnlyKeepsDatCheckOutsideRunDir(t *testing.T) {
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	rulesDir := filepath.Join(tmp, "rules")
+	customDir := filepath.Join(tmp, "custom")
+	defaultsDir := filepath.Join(tmp, "defaults")
+	for _, dir := range []string{runDir, rulesDir, customDir, defaultsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(t, filepath.Join(rulesDir, "geoip.dat"), "geoip-ro")
+	mustWrite(t, filepath.Join(rulesDir, "geosite.dat"), "geosite-ro")
+	mustWrite(t, filepath.Join(rulesDir, "root.hints"), ". 3600000 NS A.ROOT-SERVERS.NET.\n")
+	mustWrite(t, filepath.Join(runDir, "oxidns.yaml"), "live-untouched: true\n")
+
+	outDirLog := filepath.Join(tmp, "export-dat-outdirs.log")
+	fakeUnboundCheck := filepath.Join(tmp, "fake-ub-check.sh")
+	mustWrite(t, fakeUnboundCheck, "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(fakeUnboundCheck, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeOxi := filepath.Join(tmp, "fake-oxi.sh")
+	mustWrite(t, fakeOxi, fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "export-dat" ]; then
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--out-dir" ]; then
+      printf '%%s\n' "$2" >> %q
+      shift 2
+      continue
+    fi
+    shift
+  done
+  exit 0
+fi
+if [ "$1" = "check" ]; then
+  exit 0
+fi
+if [ "$1" = "start" ]; then
+  cfg=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-c" ]; then
+      cfg="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  addr="$(grep -E 'listen:' "$cfg" | head -n 1 | sed -E 's/.*listen:[[:space:]]*"?([^"]+)"?.*/\1/')"
+  if [ -n "$addr" ]; then
+    python3 -c '
+import http.server, sys
+host, port = sys.argv[1].rsplit(":", 1)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *a): pass
+http.server.HTTPServer((host, int(port)), H).serve_forever()
+' "$addr"
+  fi
+  sleep 30
+fi
+`, outDirLog))
+	if err := os.Chmod(fakeOxi, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		ListenAddr:        "127.0.0.1",
+		ListenAddrs:       []string{"127.0.0.1"},
+		DNSPort:           5353,
+		UnboundPort:       5301,
+		CNAuto:            true,
+		OverseasUpstreams: []config.UpstreamEndpoint{{Addr: "https://1.1.1.1/dns-query"}},
+		AllowClients:      []string{"127.0.0.0/8"},
+		APIEnable:         true,
+		APIListen:         "127.0.0.1:19199",
+		Paths: config.Paths{
+			DataDir:         tmp,
+			CustomDir:       customDir,
+			RulesDir:        rulesDir,
+			CacheDir:        filepath.Join(tmp, "cache"),
+			RunDir:          runDir,
+			DefaultsDir:     defaultsDir,
+			UnboundCheckBin: fakeUnboundCheck,
+			OxiDNSBin:       fakeOxi,
+		},
+	}
+
+	if _, err := RenderAndValidateReadOnly(context.Background(), cfg); err != nil {
+		t.Fatalf("RenderAndValidateReadOnly failed: %v", err)
+	}
+	logged := mustRead(t, outDirLog)
+	if strings.TrimSpace(logged) == "" {
+		t.Fatalf("expected export-dat --out-dir to be recorded")
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
+		if strings.HasPrefix(filepath.Clean(line), filepath.Clean(runDir)+string(os.PathSeparator)) {
+			t.Fatalf("RenderAndValidateReadOnly wrote export-dat out-dir inside live RunDir: %s", line)
+		}
+	}
+	entries, err := os.ReadDir(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "oxidns.yaml" {
+		t.Fatalf("live RunDir was modified during RenderAndValidateReadOnly: %v", entries)
+	}
+	if got := mustRead(t, filepath.Join(runDir, "oxidns.yaml")); got != "live-untouched: true\n" {
+		t.Fatalf("live RunDir/oxidns.yaml was overwritten: %q", got)
+	}
 }

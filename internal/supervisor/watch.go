@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bbingz/sodadns/internal/config"
@@ -29,8 +30,9 @@ const (
 )
 
 type controlReq struct {
-	rollback bool
-	reply    chan error
+	rollback   bool
+	rollbackFn func() error
+	reply      chan error
 }
 
 type reloadStatusResp struct {
@@ -111,6 +113,7 @@ type customWatcher struct {
 	fileErrors            map[string]string
 	fileUpdatedAt         map[string]string
 	apiMu                 *sync.Mutex
+	rulesGen              *atomic.Uint64
 	httpClient            *http.Client
 	sighupUnboundCh       chan<- controlReq
 	restartOxiCh          chan<- controlReq
@@ -164,6 +167,7 @@ func newCustomWatcher(
 		fileErrors:        make(map[string]string, len(targets)),
 		fileUpdatedAt:     make(map[string]string, len(targets)),
 		apiMu:             apiMu,
+		rulesGen:          new(atomic.Uint64),
 		httpClient:        newOxiDNSAPIClient(),
 		sighupUnboundCh:   sighupUnboundCh,
 		restartOxiCh:      restartOxiCh,
@@ -266,6 +270,7 @@ func (w *customWatcher) run(ctx context.Context) {
 		tickerCh = ticker.C
 	}
 
+	sigCh := w.sigReloadCh
 	manualCh := w.manualReloadCh
 	for {
 		var (
@@ -277,7 +282,11 @@ func (w *customWatcher) run(ctx context.Context) {
 			return
 		case <-tickerCh:
 			trigger = "watch"
-		case <-w.sigReloadCh:
+		case _, ok := <-sigCh:
+			if !ok {
+				sigCh = nil
+				continue
+			}
 			trigger = "sighup"
 			immediate = true
 		case _, ok := <-manualCh:
@@ -943,31 +952,6 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 	reloadCtx, cancel := context.WithTimeout(ctx, w.reloadTimeout)
 	defer cancel()
 
-	var stageErr error
-	if fromActive {
-		stageErr = render.StageAndValidateOxiDNSFromActive(reloadCtx, w.cfg, w.paths.OxiDNSYAML)
-	} else {
-		stageErr = render.StageAndValidateOxiDNS(reloadCtx, w.cfg, w.paths.OxiDNSYAML)
-	}
-	if stageErr != nil {
-		if ctx.Err() != nil {
-			return false
-		}
-		if fromActive {
-			w.scheduleOxiSyncRetry(groupHash)
-			w.logf("oxidns local-domain sync validation failed (will retry with backoff): %v", stageErr)
-			return false
-		}
-		if render.IsValidationFailure(stageErr) {
-			w.markFullGroupValidationFailed(items, groupHash, stageErr.Error())
-			w.logf("oxidns config validation failed (keeping active config): %v", stageErr)
-			return false
-		}
-		w.scheduleFullGroupRetry(items, groupHash, stageErr.Error())
-		w.logf("oxidns config validation transient error (will retry): %v", stageErr)
-		return false
-	}
-
 	retryFailure := func(errMsg string) {
 		if fromActive {
 			w.scheduleOxiSyncRetry(groupHash)
@@ -976,10 +960,88 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 		}
 	}
 
-	if w.cfg.APIEnable {
-		w.apiMu.Lock()
-		defer w.apiMu.Unlock()
+	for attempt := range 2 {
+		startGen := loadRulesGen(w.rulesGen)
 
+		var (
+			staged   *render.StagedOxiDNS
+			stageErr error
+		)
+		if fromActive {
+			staged, stageErr = render.PrepareStagedOxiDNSFromActive(reloadCtx, w.cfg, w.paths.OxiDNSYAML)
+		} else {
+			staged, stageErr = render.PrepareStagedOxiDNS(reloadCtx, w.cfg, w.paths.OxiDNSYAML)
+		}
+		if stageErr != nil {
+			if ctx.Err() != nil {
+				return false
+			}
+			if loadRulesGen(w.rulesGen) != startGen {
+				w.apiMu.Lock()
+				w.apiMu.Unlock()
+				if attempt == 0 {
+					w.logf("rules updated during oxidns config staging failure; re-staging against current rules")
+					continue
+				}
+				retryFailure("rules updated during config staging")
+				w.logf("oxidns config staging preempted by concurrent rule updates (will retry)")
+				return false
+			}
+			if fromActive {
+				w.scheduleOxiSyncRetry(groupHash)
+				w.logf("oxidns local-domain sync validation failed (will retry with backoff): %v", stageErr)
+				return false
+			}
+			if render.IsValidationFailure(stageErr) {
+				w.markFullGroupValidationFailed(items, groupHash, stageErr.Error())
+				w.logf("oxidns config validation failed (keeping active config): %v", stageErr)
+				return false
+			}
+			w.scheduleFullGroupRetry(items, groupHash, stageErr.Error())
+			w.logf("oxidns config validation transient error (will retry): %v", stageErr)
+			return false
+		}
+
+		w.apiMu.Lock()
+		if loadRulesGen(w.rulesGen) == startGen {
+			return w.applyStagedOxiDNSLocked(ctx, reloadCtx, staged, items, snaps, groupHash, fromActive, retryFailure)
+		}
+		w.apiMu.Unlock()
+		_ = staged.Close()
+		if attempt == 0 {
+			w.logf("rules updated during oxidns config staging; re-staging against updated rules")
+		}
+	}
+
+	retryFailure("rules updated during config staging")
+	w.logf("oxidns config staging preempted by concurrent rule updates (will retry)")
+	return false
+}
+
+func (w *customWatcher) applyStagedOxiDNSLocked(
+	ctx context.Context,
+	reloadCtx context.Context,
+	staged *render.StagedOxiDNS,
+	items []changedItem,
+	snaps map[string]contentSnap,
+	groupHash [sha256.Size]byte,
+	fromActive bool,
+	retryFailure func(string),
+) bool {
+	defer w.apiMu.Unlock()
+	defer staged.Close()
+
+	if err := staged.Promote(w.cfg); err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		retryFailure(err.Error())
+		w.logf("oxidns config promotion failed (will retry): %v", err)
+		return false
+	}
+	_ = staged.Close()
+
+	if w.cfg.APIEnable {
 		baseURL, err := oxiDNSAPIBaseURL(w.cfg.APIListen)
 		if err != nil {
 			_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
@@ -1034,9 +1096,10 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 		return true
 	}
 
-	w.apiMu.Lock()
-	restartErr := sendControlReq(ctx, w.restartOxiCh, true)
-	w.apiMu.Unlock()
+	rollbackOxi := func() error {
+		return render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
+	}
+	restartErr := sendControlReqWithRollback(ctx, w.restartOxiCh, rollbackOxi)
 	if restartErr != nil {
 		if ctx.Err() != nil {
 			return false
@@ -1067,6 +1130,19 @@ func (w *customWatcher) reloadOxiDNSFull(ctx context.Context, items []changedIte
 	}
 	w.logf("restarted oxidns with updated config")
 	return true
+}
+
+func loadRulesGen(g *atomic.Uint64) uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.Load()
+}
+
+func bumpRulesGen(g *atomic.Uint64) {
+	if g != nil {
+		g.Add(1)
+	}
 }
 
 func (w *customWatcher) fetchReloadStatus(ctx context.Context, baseURL string) (reloadStatusResp, bool) {

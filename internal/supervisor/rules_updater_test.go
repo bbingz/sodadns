@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -489,10 +490,13 @@ func TestRuleUpdaterIndependentTargetFailureAndChecksumFormats(t *testing.T) {
 		}
 	})
 
-	t.Run("non_checksum_200_html_falls_through_to_export_dat", func(t *testing.T) {
+	t.Run("non_checksum_200_html_fails_closed", func(t *testing.T) {
 		tmp := t.TempDir()
 		rulesDir := filepath.Join(tmp, "rules")
 		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("orig-geoip"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		newGeoIP := []byte("valid-geoip-html-fallback")
@@ -524,11 +528,11 @@ func TestRuleUpdaterIndependentTargetFailureAndChecksumFormats(t *testing.T) {
 		u := newRuleUpdater(cfg, &logBuf, &apiMu, 5*time.Second, nil, nil, nil)
 		u.runOnce(context.Background())
 
-		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != string(newGeoIP) {
-			t.Fatalf("geoip.dat = %q, want %q", got, newGeoIP)
+		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != "orig-geoip" {
+			t.Fatalf("geoip.dat overwritten despite non-checksum HTTP 200: %q", got)
 		}
 		if !strings.Contains(logBuf.String(), "no valid sha256 entry") {
-			t.Fatalf("expected non-checksum fallback note in log:\n%s", logBuf.String())
+			t.Fatalf("expected non-checksum rejection error in log:\n%s", logBuf.String())
 		}
 	})
 }
@@ -595,7 +599,7 @@ func TestRuleUpdaterUnchangedPayloadSkipsReloadAndFlush(t *testing.T) {
 	}
 }
 
-func TestRuleUpdaterAPIOffTriggersRestartWithoutRollback(t *testing.T) {
+func TestRuleUpdaterAPIOffTriggersRestartWithDatRollback(t *testing.T) {
 	tmp := t.TempDir()
 	rulesDir := filepath.Join(tmp, "rules")
 	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
@@ -648,14 +652,17 @@ func TestRuleUpdaterAPIOffTriggersRestartWithoutRollback(t *testing.T) {
 
 	select {
 	case req := <-doneCh:
-		if req.rollback {
-			t.Fatalf("expected rollback=false on rule-update restart")
+		if req.rollbackFn == nil {
+			t.Fatalf("expected rollbackFn on rule-update restart when backup exists")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for restartOxiCh request")
 	}
 	if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != "updated-geoip-noapi" {
 		t.Fatalf("geoip.dat = %q, want updated-geoip-noapi", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat.prev")); string(got) != "old-geoip" {
+		t.Fatalf("geoip.dat.prev = %q, want old-geoip", got)
 	}
 }
 
@@ -1022,6 +1029,965 @@ func TestSupervisorRuleUpdateTriggerIntegration(t *testing.T) {
 
 		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != "api-off-geoip-v2" {
 			t.Fatalf("geoip.dat = %q, want api-off-geoip-v2", got)
+		}
+	})
+}
+
+func TestRuleUpdaterRedirectPolicy(t *testing.T) {
+	t.Run("https_to_https_redirect_succeeds", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte("https-redirected-geoip")
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/geoip.dat":
+				http.Redirect(w, r, "/final/geoip.dat", http.StatusFound)
+			case "/final/geoip.dat":
+				_, _ = w.Write(payload)
+			case "/geoip.dat.sha256sum":
+				http.Redirect(w, r, "/final/geoip.dat.sha256sum", http.StatusFound)
+			case "/final/geoip.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(payload))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := config.Config{
+			CNAuto:   true,
+			GeoIPURL: srv.URL + "/geoip.dat",
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				RunDir:    filepath.Join(tmp, "run"),
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		u.httpClient.Transport = srv.Client().Transport
+		if hadErr := u.runOnce(context.Background()); hadErr {
+			t.Fatalf("expected https->https redirect to succeed, logs:\n%s", logBuf.String())
+		}
+		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != string(payload) {
+			t.Fatalf("geoip.dat = %q, want %q", got, payload)
+		}
+	})
+
+	t.Run("https_to_http_downgrade_rejected", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("orig-geoip"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		plainHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("downgraded-payload"))
+		}))
+		defer plainHTTP.Close()
+
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plainHTTP.URL+"/geoip.dat", http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:   true,
+			GeoIPURL: tlsSrv.URL + "/geoip.dat",
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				RunDir:    filepath.Join(tmp, "run"),
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		u.httpClient.Transport = tlsSrv.Client().Transport
+		if hadErr := u.runOnce(context.Background()); !hadErr {
+			t.Fatalf("expected https->http downgrade to fail")
+		}
+		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != "orig-geoip" {
+			t.Fatalf("geoip.dat overwritten on downgrade: %q", got)
+		}
+		if !strings.Contains(logBuf.String(), "downgraded from https") {
+			t.Fatalf("expected downgrade error in log:\n%s", logBuf.String())
+		}
+	})
+
+	t.Run("too_many_redirects_rejected", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("orig-geoip"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, r.URL.Path, http.StatusFound)
+		}))
+		defer srv.Close()
+
+		cfg := config.Config{
+			CNAuto:   true,
+			GeoIPURL: srv.URL + "/geoip.dat",
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				RunDir:    filepath.Join(tmp, "run"),
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		if hadErr := u.runOnce(context.Background()); !hadErr {
+			t.Fatalf("expected >10 redirects to fail")
+		}
+		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != "orig-geoip" {
+			t.Fatalf("geoip.dat overwritten after redirect loop: %q", got)
+		}
+		if !strings.Contains(logBuf.String(), "stopped after 10 redirects") {
+			t.Fatalf("expected redirect cap error in log:\n%s", logBuf.String())
+		}
+	})
+}
+
+func TestRuleUpdaterChecksumFailClosed(t *testing.T) {
+	payload := []byte("valid-geoip-checksum-cases")
+	cases := []struct {
+		name            string
+		requireChecksum bool
+		handler         func(w http.ResponseWriter, r *http.Request)
+		wantPromote     bool
+		wantLogSubstr   string
+	}{
+		{
+			name:            "404_allowed_when_optional",
+			requireChecksum: false,
+			handler:         func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) },
+			wantPromote:     true,
+		},
+		{
+			name:            "410_allowed_when_optional",
+			requireChecksum: false,
+			handler:         func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusGone) },
+			wantPromote:     true,
+		},
+		{
+			name:            "404_rejected_when_required",
+			requireChecksum: true,
+			handler:         func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) },
+			wantPromote:     false,
+			wantLogSubstr:   "checksum required but unavailable (HTTP 404)",
+		},
+		{
+			name:            "410_rejected_when_required",
+			requireChecksum: true,
+			handler:         func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusGone) },
+			wantPromote:     false,
+			wantLogSubstr:   "checksum required but unavailable (HTTP 410)",
+		},
+		{
+			name:            "500_fails_closed",
+			requireChecksum: false,
+			handler:         func(w http.ResponseWriter, r *http.Request) { http.Error(w, "boom", http.StatusInternalServerError) },
+			wantPromote:     false,
+			wantLogSubstr:   "HTTP 500",
+		},
+		{
+			name:            "403_fails_closed",
+			requireChecksum: false,
+			handler:         func(w http.ResponseWriter, r *http.Request) { http.Error(w, "denied", http.StatusForbidden) },
+			wantPromote:     false,
+			wantLogSubstr:   "HTTP 403",
+		},
+		{
+			name:            "200_wrong_filename_fails_closed",
+			requireChecksum: false,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, "%s  other.dat\n", sha256Hex(payload))
+			},
+			wantPromote:   false,
+			wantLogSubstr: "no valid sha256 entry",
+		},
+		{
+			name:            "200_oversized_body_fails_closed",
+			requireChecksum: false,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(strings.Repeat("a", maxChecksumBodyBytes+10)))
+			},
+			wantPromote:   false,
+			wantLogSubstr: "exceeds",
+		},
+		{
+			name:            "network_timeout_fails_closed",
+			requireChecksum: false,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+			},
+			wantPromote:   false,
+			wantLogSubstr: "fetch checksum",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			rulesDir := filepath.Join(tmp, "rules")
+			if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("orig-geoip"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/geoip.dat":
+					_, _ = w.Write(payload)
+				case "/geoip.dat.sha256sum":
+					tc.handler(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := config.Config{
+				CNAuto:               true,
+				RulesRequireChecksum: tc.requireChecksum,
+				GeoIPURL:             srv.URL + "/geoip.dat",
+				Paths: config.Paths{
+					RulesDir:  rulesDir,
+					RunDir:    filepath.Join(tmp, "run"),
+					OxiDNSBin: writeFakeExportDatBin(t, tmp),
+				},
+			}
+			var logBuf syncBuffer
+			u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+			if tc.name == "network_timeout_fails_closed" {
+				u.httpClient.Timeout = 80 * time.Millisecond
+			}
+			hadErr := u.runOnce(context.Background())
+			if tc.wantPromote {
+				if hadErr {
+					t.Fatalf("expected promotion to succeed, logs:\n%s", logBuf.String())
+				}
+				if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != string(payload) {
+					t.Fatalf("geoip.dat = %q, want %q", got, payload)
+				}
+			} else {
+				if !hadErr {
+					t.Fatalf("expected failure, logs:\n%s", logBuf.String())
+				}
+				if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != "orig-geoip" {
+					t.Fatalf("geoip.dat modified on fail-closed case: %q", got)
+				}
+				if tc.wantLogSubstr != "" && !strings.Contains(logBuf.String(), tc.wantLogSubstr) {
+					t.Fatalf("expected %q in logs:\n%s", tc.wantLogSubstr, logBuf.String())
+				}
+			}
+		})
+	}
+}
+
+func TestRuleUpdaterBoundedRetries(t *testing.T) {
+	tmp := t.TempDir()
+	rulesDir := filepath.Join(tmp, "rules")
+	runDir := filepath.Join(tmp, "run")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("v1-geoip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var attempts atomic.Int32
+	v2 := []byte("v2-geoip-after-retries")
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/geoip.dat":
+			if attempts.Add(1) <= 2 {
+				http.Error(w, "temporary outage", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write(v2)
+		case "/geoip.dat.sha256sum":
+			fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(v2))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apiSrv.Close()
+
+	cfg := config.Config{
+		CNAuto:    true,
+		Update:    config.UpdateDaily,
+		GeoIPURL:  mirror.URL + "/geoip.dat",
+		APIEnable: true,
+		APIListen: apiSrv.Listener.Addr().String(),
+		Paths: config.Paths{
+			RulesDir:  rulesDir,
+			RunDir:    runDir,
+			OxiDNSBin: writeFakeExportDatBin(t, tmp),
+		},
+	}
+
+	store := newStatusStore(runDir, render.RenderedPaths{BootMode: BootModeNormal}, os.Getpid(), false, io.Discard)
+	if err := store.InitAndWrite(time.Now().UTC(), 1, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	manualCh := make(chan struct{}, 1)
+	var logBuf syncBuffer
+	u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, manualCh)
+	u.status = store
+	u.retryDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		u.run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	manualCh <- struct{}{}
+
+	waitForCondition(t, 3*time.Second, "3rd attempt succeeds and resets ConsecutiveRuleFailures", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil &&
+			attempts.Load() == 3 &&
+			st.ConsecutiveRuleFailures == 0 &&
+			st.LastRuleSuccessAt != "" &&
+			st.LastRuleError == ""
+	})
+
+	if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != string(v2) {
+		t.Fatalf("geoip.dat = %q, want %q", got, v2)
+	}
+}
+
+func TestRuleUpdaterAPIProviderReloadFailureRollsBackAndRetries(t *testing.T) {
+	tmp := t.TempDir()
+	rulesDir := filepath.Join(tmp, "rules")
+	runDir := filepath.Join(tmp, "run")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("geoip-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	v2 := []byte("geoip-v2")
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/geoip.dat":
+			_, _ = w.Write(v2)
+		case "/geoip.dat.sha256sum":
+			fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(v2))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+
+	var failReload atomic.Bool
+	failReload.Store(true)
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/plugins/geoip_cn/reload" && failReload.Load() {
+			http.Error(w, "provider parse error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apiSrv.Close()
+
+	cfg := config.Config{
+		CNAuto:    true,
+		GeoIPURL:  mirror.URL + "/geoip.dat",
+		APIEnable: true,
+		APIListen: apiSrv.Listener.Addr().String(),
+		Paths: config.Paths{
+			RulesDir:  rulesDir,
+			RunDir:    runDir,
+			OxiDNSBin: writeFakeExportDatBin(t, tmp),
+		},
+	}
+
+	store := newStatusStore(runDir, render.RenderedPaths{BootMode: BootModeNormal}, os.Getpid(), false, io.Discard)
+	if err := store.InitAndWrite(time.Now().UTC(), 10, 11); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf syncBuffer
+	u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+	u.status = store
+
+	if hadErr := u.runOnce(context.Background()); !hadErr {
+		t.Fatalf("expected error on failed provider reload")
+	}
+	if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != "geoip-v1" {
+		t.Fatalf("geoip.dat not rolled back after reload failure: got %q, want geoip-v1", got)
+	}
+	st, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Healthy || st.ConsecutiveRuleFailures != 1 || st.LastRuleError == "" {
+		t.Fatalf("unexpected status after failed reload rollback: %+v", st)
+	}
+
+	failReload.Store(false)
+	if hadErr := u.runOnce(context.Background()); hadErr {
+		t.Fatalf("expected retry to succeed after rollback, logs:\n%s", logBuf.String())
+	}
+	if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != string(v2) {
+		t.Fatalf("geoip.dat after retry = %q, want %q", got, v2)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Healthy || st.ConsecutiveRuleFailures != 0 || st.LastRuleError != "" || st.LastRuleSuccessAt == "" {
+		t.Fatalf("unexpected status after retry recovery: %+v", st)
+	}
+}
+
+func TestSupervisorRuleUpdateAPIOffRollbackSurvives(t *testing.T) {
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	rulesDir := filepath.Join(tmp, "rules")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("good-geoip-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "geosite.dat"), []byte("good-geosite-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	badV2 := []byte("RUNTIME_BAD_V2_GEOIP")
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/geoip.dat":
+			_, _ = w.Write(badV2)
+		case "/geoip.dat.sha256sum":
+			fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(badV2))
+		case "/geosite.dat":
+			_, _ = w.Write([]byte("good-geosite-v1"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+
+	oxidnsPIDLog := filepath.Join(tmp, "oxidns-pids.log")
+	oxiWrapper := writeTestScript(t, filepath.Join(tmp, "fake-oxi-runtime-bad.sh"), fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "export-dat" ] || [ "$1" = "check" ]; then
+  exit 0
+fi
+if [ "$1" = "start" ] && grep -q "RUNTIME_BAD_V2" %q 2>/dev/null; then
+  echo "simulated runtime crash on bad geoip.dat" >&2
+  exit 1
+fi
+HELPER_PID_LOG=%q exec %q "$@"
+`, filepath.Join(rulesDir, "geoip.dat"), oxidnsPIDLog, helperBinPath))
+
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		BootMode:    BootModeNormal,
+	}
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+
+	cfg := config.Config{
+		UnboundPort: 5301,
+		CNAuto:      true,
+		WatchCustom: false,
+		Update:      config.UpdateNo,
+		GeoIPURL:    mirror.URL + "/geoip.dat",
+		GeoSiteURL:  mirror.URL + "/geosite.dat",
+		APIEnable:   false,
+		Paths: config.Paths{
+			RunDir:     runDir,
+			RulesDir:   rulesDir,
+			UnboundBin: helperBinPath,
+			OxiDNSBin:  oxiWrapper,
+		},
+	}
+
+	triggerCh := make(chan struct{}, 1)
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.ReadyTimeout = 500 * time.Millisecond
+	sup.ReadyInterval = 10 * time.Millisecond
+	sup.OxiDNSReadyCheck = func(context.Context, string) error {
+		raw, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat"))
+		if strings.Contains(string(raw), "RUNTIME_BAD_V2") {
+			return fmt.Errorf("oxidns not serving bad geoip.dat")
+		}
+		return nil
+	}
+	sup.ShutdownTimeout = 2 * time.Second
+	sup.RuleUpdateTrigger = triggerCh
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+	cleanupSupervisor(t, cancel, errCh)
+
+	waitForCondition(t, 2*time.Second, "initial oxidns start", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil && st.Healthy && st.OxiDNSPID > 0 && len(readLines(oxidnsPIDLog)) == 1
+	})
+	origStatus, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	triggerCh <- struct{}{}
+
+	waitForCondition(t, 4*time.Second, "oxidns rolled back to v1 and controller stayed alive", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil &&
+			st.Healthy &&
+			st.ConsecutiveRuleFailures == 1 &&
+			st.LastRuleError != "" &&
+			st.OxiDNSPID > 0 &&
+			st.OxiDNSPID != origStatus.OxiDNSPID &&
+			len(readLines(oxidnsPIDLog)) == 2
+	})
+
+	select {
+	case runErr := <-errCh:
+		t.Fatalf("supervisor exited unexpectedly instead of surviving rollback: %v\nlogs:\n%s", runErr, logBuf.String())
+	default:
+	}
+
+	if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != "good-geoip-v1" {
+		t.Fatalf("geoip.dat not rolled back to v1: got %q", got)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean shutdown after rollback survival, got: %v", err)
+	}
+}
+
+func TestSupervisorRuleUpdateAPIOffDoubleFailureExitsFatally(t *testing.T) {
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	rulesDir := filepath.Join(tmp, "rules")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("geoip-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	v2 := []byte("geoip-v2")
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/geoip.dat":
+			_, _ = w.Write(v2)
+		case "/geoip.dat.sha256sum":
+			fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(v2))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+
+	failAllRestarts := filepath.Join(tmp, "fail-restarts")
+	oxidnsPIDLog := filepath.Join(tmp, "oxidns-pids.log")
+	oxiWrapper := writeTestScript(t, filepath.Join(tmp, "fake-oxi-double-fail.sh"), fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "export-dat" ] || [ "$1" = "check" ]; then
+  exit 0
+fi
+if [ "$1" = "start" ] && [ -f %q ]; then
+  echo "double failure on start" >&2
+  exit 1
+fi
+HELPER_PID_LOG=%q exec %q "$@"
+`, failAllRestarts, oxidnsPIDLog, helperBinPath))
+
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		BootMode:    BootModeNormal,
+	}
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+
+	cfg := config.Config{
+		UnboundPort: 5301,
+		CNAuto:      true,
+		WatchCustom: false,
+		Update:      config.UpdateNo,
+		GeoIPURL:    mirror.URL + "/geoip.dat",
+		APIEnable:   false,
+		Paths: config.Paths{
+			RunDir:     runDir,
+			RulesDir:   rulesDir,
+			UnboundBin: helperBinPath,
+			OxiDNSBin:  oxiWrapper,
+		},
+	}
+
+	triggerCh := make(chan struct{}, 1)
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.ReadyTimeout = 500 * time.Millisecond
+	sup.ReadyInterval = 10 * time.Millisecond
+	sup.OxiDNSReadyCheck = func(context.Context, string) error {
+		if _, err := os.Stat(failAllRestarts); err == nil {
+			return fmt.Errorf("oxidns not ready during simulated double failure")
+		}
+		return nil
+	}
+	sup.ShutdownTimeout = 2 * time.Second
+	sup.RuleUpdateTrigger = triggerCh
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+
+	waitForCondition(t, 2*time.Second, "initial oxidns start", func() bool {
+		return len(readLines(oxidnsPIDLog)) == 1
+	})
+
+	if err := os.WriteFile(failAllRestarts, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	triggerCh <- struct{}{}
+
+	select {
+	case runErr := <-errCh:
+		if runErr == nil || !strings.Contains(runErr.Error(), "recover oxidns after rollback") {
+			t.Fatalf("expected fatal recovery error on double start failure, got: %v\nlogs:\n%s", runErr, logBuf.String())
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for fatal exit on double restart failure\nlogs:\n%s", logBuf.String())
+	}
+}
+
+func TestRuleUpdaterRollbackUsesFreshContextAndPreservesPendingOnRollbackFailure(t *testing.T) {
+	t.Run("fresh_ctx_recovers_after_reload_timeout", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		runDir := filepath.Join(tmp, "run")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		v1 := []byte("geosite-v1")
+		v2 := []byte("geosite-v2")
+		if err := os.WriteFile(filepath.Join(rulesDir, "geosite.dat"), v1, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/geosite.dat":
+				_, _ = w.Write(v2)
+			case "/geosite.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geosite.dat\n", sha256Hex(v2))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror.Close()
+
+		var (
+			mu         sync.Mutex
+			calls      []string
+			nocnSlowed atomic.Bool
+		)
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls = append(calls, r.URL.Path)
+			mu.Unlock()
+			if r.URL.Path == "/api/plugins/geosite_nocn/reload" && nocnSlowed.CompareAndSwap(false, true) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:     true,
+			APIEnable:  true,
+			APIListen:  apiSrv.Listener.Addr().String(),
+			GeoSiteURL: mirror.URL + "/geosite.dat",
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				RunDir:    runDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 120*time.Millisecond, nil, nil, nil)
+		if !u.runOnce(context.Background()) {
+			t.Fatalf("expected error on reload timeout, logs:\n%s", logBuf.String())
+		}
+		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geosite.dat")); string(got) != string(v1) {
+			t.Fatalf("expected geosite.dat rolled back to v1, got %q", got)
+		}
+		if len(u.pendingReload) != 0 {
+			t.Fatalf("expected pendingReload cleared after fresh-ctx rollback reloads succeeded, got %v", u.pendingReload)
+		}
+		mu.Lock()
+		gotCalls := append([]string(nil), calls...)
+		mu.Unlock()
+		cnCount, nocnCount := 0, 0
+		for _, p := range gotCalls {
+			switch p {
+			case "/api/plugins/geosite_cn/reload":
+				cnCount++
+			case "/api/plugins/geosite_nocn/reload":
+				nocnCount++
+			}
+		}
+		if cnCount != 2 || nocnCount != 2 {
+			t.Fatalf("expected both geosite_cn and geosite_nocn reloaded during fresh-ctx rollback, got calls=%v", gotCalls)
+		}
+	})
+
+	t.Run("failed_rollback_reload_keeps_pending_reload", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		runDir := filepath.Join(tmp, "run")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		v1 := []byte("geosite-v1")
+		v2 := []byte("geosite-v2")
+		if err := os.WriteFile(filepath.Join(rulesDir, "geosite.dat"), v1, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/geosite.dat":
+				_, _ = w.Write(v2)
+			case "/geosite.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geosite.dat\n", sha256Hex(v2))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/plugins/geosite_nocn/reload" {
+				http.Error(w, "still failing", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:     true,
+			APIEnable:  true,
+			APIListen:  apiSrv.Listener.Addr().String(),
+			GeoSiteURL: mirror.URL + "/geosite.dat",
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				RunDir:    runDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 500*time.Millisecond, nil, nil, nil)
+		if !u.runOnce(context.Background()) {
+			t.Fatalf("expected error when rollback reload fails, logs:\n%s", logBuf.String())
+		}
+		if _, ok := u.pendingReload["geosite.dat"]; !ok {
+			t.Fatalf("expected geosite.dat retained in pendingReload after rollback reload failure, got %v", u.pendingReload)
+		}
+	})
+}
+
+func TestRuleUpdaterRedirectPolicyMultiHopDowngrade(t *testing.T) {
+	client := newRuleDownloadHTTPClient(config.Config{})
+	httpStart, _ := url.Parse("http://mirror.example/geoip.dat")
+	httpsMid, _ := url.Parse("https://cdn.example/geoip.dat")
+	httpEnd, _ := url.Parse("http://downgrade.example/geoip.dat")
+	req := &http.Request{URL: httpEnd}
+	via := []*http.Request{{URL: httpStart}, {URL: httpsMid}}
+	err := client.CheckRedirect(req, via)
+	if err == nil || !strings.Contains(err.Error(), "downgraded from https") {
+		t.Fatalf("expected http -> https -> http downgrade error, got: %v", err)
+	}
+}
+
+func TestRuleUpdaterCacheFlushUsesFreshContextAndReportsFailure(t *testing.T) {
+	t.Run("fresh_ctx_flushes_after_sibling_timeout", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		runDir := filepath.Join(tmp, "run")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("geoip-v1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesDir, "geosite.dat"), []byte("geosite-v1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		geoipV2 := []byte("geoip-v2")
+		geositeV2 := []byte("geosite-v2")
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/geoip.dat":
+				_, _ = w.Write(geoipV2)
+			case "/geoip.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(geoipV2))
+			case "/geosite.dat":
+				_, _ = w.Write(geositeV2)
+			case "/geosite.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geosite.dat\n", sha256Hex(geositeV2))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror.Close()
+
+		var (
+			nocnSlowed atomic.Bool
+			flushHits  atomic.Int32
+		)
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/plugins/geosite_nocn/reload":
+				if nocnSlowed.CompareAndSwap(false, true) {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(2 * time.Second):
+					}
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			case "/api/plugins/cache_main/flush":
+				flushHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:     true,
+			APIEnable:  true,
+			APIListen:  apiSrv.Listener.Addr().String(),
+			GeoIPURL:   mirror.URL + "/geoip.dat",
+			GeoSiteURL: mirror.URL + "/geosite.dat",
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				RunDir:    runDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 120*time.Millisecond, nil, nil, nil)
+		if !u.runOnce(context.Background()) {
+			t.Fatalf("expected error from geosite_nocn timeout, logs:\n%s", logBuf.String())
+		}
+		if flushHits.Load() != 1 {
+			t.Fatalf("expected fresh-ctx cache_main flush for succeeded geoip_cn, got %d hits\nlogs:\n%s", flushHits.Load(), logBuf.String())
+		}
+	})
+
+	t.Run("flush_error_is_reported_as_rule_error", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		runDir := filepath.Join(tmp, "run")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("geoip-v1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		geoipV2 := []byte("geoip-v2")
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/geoip.dat":
+				_, _ = w.Write(geoipV2)
+			case "/geoip.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(geoipV2))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/plugins/cache_main/flush" {
+				http.Error(w, "flush failed", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:    true,
+			APIEnable: true,
+			APIListen: apiSrv.Listener.Addr().String(),
+			GeoIPURL:  mirror.URL + "/geoip.dat",
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				RunDir:    runDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		status := newStatusStore(runDir, render.RenderedPaths{BootMode: BootModeNormal}, os.Getpid(), false, &logBuf)
+		_ = status.InitAndWrite(time.Now().UTC(), 100, 200)
+		u := newRuleUpdater(cfg, &logBuf, nil, 500*time.Millisecond, nil, nil, nil)
+		u.status = status
+		if !u.runOnce(context.Background()) {
+			t.Fatalf("expected flush failure to return hadErr=true, logs:\n%s", logBuf.String())
+		}
+		st, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.ConsecutiveRuleFailures != 1 || !strings.Contains(st.LastRuleError, "flush caches") {
+			t.Fatalf("expected flush caches error recorded in status, got: %+v", st)
 		}
 	})
 }

@@ -197,13 +197,24 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	defer signal.Stop(sighupCh)
+
+	sigusr1Ch := make(chan os.Signal, 1)
+	signal.Notify(sigusr1Ch, syscall.SIGUSR1)
+	defer signal.Stop(sigusr1Ch)
+
 	paths, err := render.PrepareForRun(runCtx, cfg, skipValidate, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "sodadns run: validate: %v\n", err)
 		return 1
 	}
 
-	if err := supervisor.New(cfg, paths, stderr).Run(runCtx); err != nil {
+	sup := supervisor.New(cfg, paths, stderr)
+	sup.CustomSigCh = sighupCh
+	sup.RuleSigCh = sigusr1Ch
+	if err := sup.Run(runCtx); err != nil {
 		fmt.Fprintf(stderr, "sodadns run: %v\n", err)
 		return 1
 	}

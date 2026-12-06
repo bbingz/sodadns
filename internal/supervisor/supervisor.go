@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -60,6 +61,8 @@ type Supervisor struct {
 	ReloadSettle      time.Duration
 	ReloadTrigger     <-chan struct{}
 	RuleUpdateTrigger <-chan struct{}
+	CustomSigCh       <-chan os.Signal
+	RuleSigCh         <-chan os.Signal
 }
 
 func New(cfg config.Config, paths render.RenderedPaths, log io.Writer) *Supervisor {
@@ -126,18 +129,19 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 
 	var (
-		apiMu           sync.Mutex
-		status          *statusStore
-		watcher         *customWatcher
-		updater         *ruleUpdater
-		bgCancel        context.CancelFunc
-		watchDone       chan struct{}
-		ruleDone        chan struct{}
-		customSigCh     chan os.Signal
-		ruleSigCh       chan os.Signal
-		sighupUnboundCh chan controlReq
-		restartOxiCh    chan controlReq
-		checkOxiAliveCh chan controlReq
+		apiMu            sync.Mutex
+		rulesGen         atomic.Uint64
+		status           *statusStore
+		watcher          *customWatcher
+		updater          *ruleUpdater
+		bgCancel         context.CancelFunc
+		watchDone        chan struct{}
+		ruleDone         chan struct{}
+		localCustomSigCh chan os.Signal
+		localRuleSigCh   chan os.Signal
+		sighupUnboundCh  chan controlReq
+		restartOxiCh     chan controlReq
+		checkOxiAliveCh  chan controlReq
 	)
 	if s.cfg.Paths.RunDir != "" {
 		_ = os.Remove(StatusFilePath(s.cfg.Paths.RunDir))
@@ -151,16 +155,26 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 	if hasWatcher {
 		sighupUnboundCh = make(chan controlReq)
-		customSigCh = make(chan os.Signal, 1)
-		signal.Notify(customSigCh, syscall.SIGHUP)
-		defer signal.Stop(customSigCh)
-		watcher = newCustomWatcher(s, logOut, &apiMu, unboundAddr, sighupUnboundCh, restartOxiCh, checkOxiAliveCh, s.cfg.WatchCustom, customSigCh, s.ReloadTrigger, status)
+		customSigRecv := s.CustomSigCh
+		if customSigRecv == nil {
+			localCustomSigCh = make(chan os.Signal, 1)
+			signal.Notify(localCustomSigCh, syscall.SIGHUP)
+			defer signal.Stop(localCustomSigCh)
+			customSigRecv = localCustomSigCh
+		}
+		watcher = newCustomWatcher(s, logOut, &apiMu, unboundAddr, sighupUnboundCh, restartOxiCh, checkOxiAliveCh, s.cfg.WatchCustom, customSigRecv, s.ReloadTrigger, status)
+		watcher.rulesGen = &rulesGen
 	}
 	if hasRuleUpdater {
-		ruleSigCh = make(chan os.Signal, 1)
-		signal.Notify(ruleSigCh, syscall.SIGUSR1)
-		defer signal.Stop(ruleSigCh)
-		updater = newRuleUpdater(s.cfg, logOut, &apiMu, s.reloadTimeout(), restartOxiCh, ruleSigCh, s.RuleUpdateTrigger)
+		ruleSigRecv := s.RuleSigCh
+		if ruleSigRecv == nil {
+			localRuleSigCh = make(chan os.Signal, 1)
+			signal.Notify(localRuleSigCh, syscall.SIGUSR1)
+			defer signal.Stop(localRuleSigCh)
+			ruleSigRecv = localRuleSigCh
+		}
+		updater = newRuleUpdater(s.cfg, logOut, &apiMu, s.reloadTimeout(), restartOxiCh, ruleSigRecv, s.RuleUpdateTrigger)
+		updater.rulesGen = &rulesGen
 		updater.status = status
 	}
 
@@ -202,16 +216,16 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				defer close(ruleDone)
 				updater.run(bgCtx)
 			}()
-			logf("rule updater active (schedule=%s, trigger=SIGUSR1)", s.cfg.Update)
+			logf("rule updater active (schedule=%s, jitter=%s, trigger=SIGUSR1)", s.cfg.Update, updater.jitterOffset)
 		}
 	}
 
 	stopBackground := func() {
-		if customSigCh != nil {
-			signal.Stop(customSigCh)
+		if localCustomSigCh != nil {
+			signal.Stop(localCustomSigCh)
 		}
-		if ruleSigCh != nil {
-			signal.Stop(ruleSigCh)
+		if localRuleSigCh != nil {
+			signal.Stop(localRuleSigCh)
 		}
 		if bgCancel != nil {
 			bgCancel()
@@ -318,7 +332,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				return nil
 			}
 
-			if !req.rollback {
+			if !req.rollback && req.rollbackFn == nil {
 				logf("restarted oxidns failed readiness (%v); retrying current config without rollback", startErr)
 				retried, retryErr := s.startAndVerifyOxiDNS(ctx, logOut)
 				if retryErr == nil {
@@ -340,8 +354,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				return fmt.Errorf("supervisor: restart oxidns without rollback: %w", retryErr)
 			}
 
+			rb := req.rollbackFn
+			if rb == nil {
+				rb = func() error { return render.RollbackOxiDNS(s.cfg, s.paths.OxiDNSYAML) }
+			}
 			logf("restarted oxidns failed readiness (%v); rolling back to previous config", startErr)
-			if rbErr := render.RollbackOxiDNS(s.cfg, s.paths.OxiDNSYAML); rbErr != nil {
+			if rbErr := rb(); rbErr != nil {
 				req.reply <- fmt.Errorf("restart failed (%v) and rollback failed (%v)", startErr, rbErr)
 				stopBackground()
 				unbound.stop(shutdownTimeout)

@@ -3207,3 +3207,529 @@ func TestSupervisorWatchIdleTicksAvoidStatusDiskChurn(t *testing.T) {
 		t.Fatalf("expected clean shutdown, got: %v", err)
 	}
 }
+
+func TestCustomWatcherUnlockedStagingAndRulesGenGuard(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	runDir := filepath.Join(tmp, "run")
+	stagedDir := filepath.Join(runDir, "custom")
+	seedEmptyCustomFiles(t, customDir)
+	seedEmptyCustomFiles(t, stagedDir)
+
+	origHosts := "192.0.2.10 v1.lan\n"
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte(origHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "hosts.txt"), []byte(origHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origYAML := "initial-live-oxidns-yaml\n"
+	oxiYAMLPath := filepath.Join(runDir, "oxidns.yaml")
+	if err := os.WriteFile(oxiYAMLPath, []byte(origYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	enterMarker := filepath.Join(tmp, "stage1-entered")
+	releaseGate := filepath.Join(tmp, "stage1-release")
+	checkCountFile := filepath.Join(tmp, "check-count")
+	oxiWrapper := writeTestScript(t, filepath.Join(tmp, "gated-oxi.sh"), fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "check" ]; then
+  if [ ! -f %q ]; then
+    echo "1" > %q
+    echo "entered" > %q
+    while [ ! -f %q ]; do
+      sleep 0.02
+    done
+  else
+    echo "2" >> %q
+  fi
+  exit 0
+fi
+exec %q "$@"
+`, enterMarker, checkCountFile, enterMarker, releaseGate, checkCountFile, helperBinPath))
+
+	var reloadHits atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/reload" {
+			reloadHits.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apiSrv.Close()
+
+	cfg := config.Config{
+		CNAuto:    false,
+		UseHosts:  true,
+		APIEnable: true,
+		APIListen: apiSrv.Listener.Addr().String(),
+		Paths: config.Paths{
+			DataDir:   filepath.Join(tmp, "data"),
+			CustomDir: customDir,
+			RunDir:    runDir,
+			OxiDNSBin: oxiWrapper,
+		},
+	}
+	paths := render.RenderedPaths{
+		OxiDNSYAML: oxiYAMLPath,
+		StagedDir:  stagedDir,
+	}
+
+	var (
+		logBuf   syncBuffer
+		apiMu    sync.Mutex
+		rulesGen atomic.Uint64
+	)
+	sup := New(cfg, paths, &logBuf)
+	sup.ReloadTimeout = 5 * time.Second
+	w := newCustomWatcher(sup, &logBuf, &apiMu, "127.0.0.1:5301", nil, nil, nil, false, nil, nil, nil)
+	w.rulesGen = &rulesGen
+
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("192.0.2.20 v2.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "force_ttl_rules.txt"), []byte("gen-guard.example@@192.0.2.77\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.runPass(context.Background(), "sighup", true)
+	}()
+
+	waitForCondition(t, 2*time.Second, "staging entered unlocked check", func() bool {
+		_, err := os.Stat(enterMarker)
+		return err == nil
+	})
+
+	if !apiMu.TryLock() {
+		t.Fatalf("expected apiMu to remain unlocked during PrepareStagedOxiDNS")
+	}
+	if got := string(mustReadFile(t, oxiYAMLPath)); got != origYAML {
+		apiMu.Unlock()
+		t.Fatalf("live oxidns.yaml mutated before apiMu promotion: %q", got)
+	}
+	rulesGen.Add(1)
+	apiMu.Unlock()
+
+	if err := os.WriteFile(releaseGate, []byte("go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for reload pass after rulesGen bump\nlogs:\n%s", logBuf.String())
+	}
+
+	if !strings.Contains(logBuf.String(), "re-staging against updated rules") {
+		t.Fatalf("expected re-stage log on rulesGen change, got:\n%s", logBuf.String())
+	}
+	if reloadHits.Load() != 1 {
+		t.Fatalf("expected 1 /api/reload call after re-staging, got %d", reloadHits.Load())
+	}
+	if got := string(mustReadFile(t, oxiYAMLPath)); !strings.Contains(got, "gen-guard.example") {
+		t.Fatalf("expected promoted oxidns.yaml containing gen-guard.example")
+	}
+	if got := string(mustReadFile(t, filepath.Join(stagedDir, "hosts.txt"))); !strings.Contains(got, "v2.lan") {
+		t.Fatalf("expected promoted active hosts.txt containing v2.lan, got %q", got)
+	}
+}
+
+func TestSupervisorQueuedEarlySIGHUPAndSIGUSR1ProcessedAfterBoot(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	rulesDir := filepath.Join(tmp, "rules")
+	runDir := filepath.Join(tmp, "run")
+	stagedDir := filepath.Join(runDir, "custom")
+	seedEmptyCustomFiles(t, customDir)
+	seedEmptyCustomFiles(t, stagedDir)
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "geoip.dat"), []byte("early-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "hosts.txt"), []byte("192.0.2.10 boot.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("192.0.2.20 early-sighup.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	v2 := []byte("early-v2")
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/geoip.dat":
+			_, _ = w.Write(v2)
+		case "/geoip.dat.sha256sum":
+			fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(v2))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apiSrv.Close()
+
+	oxiWrapper := writeTestScript(t, filepath.Join(tmp, "fake-oxi.sh"), fmt.Sprintf(
+		"#!/bin/sh\nif [ \"$1\" = \"export-dat\" ] || [ \"$1\" = \"check\" ]; then exit 0; fi\nexec %q \"$@\"\n",
+		helperBinPath,
+	))
+
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		StagedDir:   stagedDir,
+		BootMode:    BootModeNormal,
+	}
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+
+	cfg := config.Config{
+		UnboundPort: 5301,
+		CNAuto:      true,
+		UseHosts:    true,
+		WatchCustom: false,
+		Update:      config.UpdateNo,
+		GeoIPURL:    mirror.URL + "/geoip.dat",
+		APIEnable:   true,
+		APIListen:   apiSrv.Listener.Addr().String(),
+		Paths: config.Paths{
+			DataDir:         filepath.Join(tmp, "data"),
+			CustomDir:       customDir,
+			RulesDir:        rulesDir,
+			RunDir:          runDir,
+			UnboundBin:      helperBinPath,
+			UnboundCheckBin: helperBinPath,
+			OxiDNSBin:       oxiWrapper,
+		},
+	}
+
+	customSigCh := make(chan os.Signal, 1)
+	ruleSigCh := make(chan os.Signal, 1)
+	customSigCh <- syscall.SIGHUP
+	ruleSigCh <- syscall.SIGUSR1
+
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.OxiDNSReadyCheck = func(context.Context, string) error { return nil }
+	sup.ShutdownTimeout = 2 * time.Second
+	sup.CustomSigCh = customSigCh
+	sup.RuleSigCh = ruleSigCh
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+	cleanupSupervisor(t, cancel, errCh)
+
+	waitForCondition(t, 4*time.Second, "queued early SIGHUP and SIGUSR1 processed", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			return false
+		}
+		gotGeoIP, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat"))
+		return st.Healthy &&
+			st.LastReloadTrigger == "sighup" &&
+			st.LastRuleSuccessAt != "" &&
+			string(gotGeoIP) == string(v2)
+	})
+
+	if got := string(mustReadFile(t, filepath.Join(stagedDir, "hosts.txt"))); !strings.Contains(got, "early-sighup.lan") {
+		t.Fatalf("expected early SIGHUP to promote hosts.txt, got %q", got)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean shutdown, got: %v", err)
+	}
+}
+
+func TestCustomWatcherRestagesOnValidationFailureWhenRulesGenChanges(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	runDir := filepath.Join(tmp, "run")
+	stagedDir := filepath.Join(runDir, "custom")
+	seedEmptyCustomFiles(t, customDir)
+	seedEmptyCustomFiles(t, stagedDir)
+	if err := os.WriteFile(filepath.Join(stagedDir, "hosts.txt"), []byte("192.0.2.10 v1.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("192.0.2.20 valid-edit.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		apiMu        sync.Mutex
+		rulesGen     atomic.Uint64
+		reloadHits   atomic.Int32
+		checkCount   atomic.Int32
+		bumpSignaled = make(chan struct{})
+	)
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/reload" && r.Method == http.MethodPost {
+			reloadHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apiSrv.Close()
+
+	firstCheckFailMarker := filepath.Join(tmp, "first-check-ran")
+	oxiWrapper := writeTestScript(t, filepath.Join(tmp, "fake-oxi-fail-once.sh"), fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "check" ]; then
+  if [ ! -f %q ]; then
+    touch %q
+    sleep 0.15
+    echo "transient bad dat during check" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exec %q "$@"
+`, firstCheckFailMarker, firstCheckFailMarker, helperBinPath))
+
+	oxiYAMLPath := filepath.Join(runDir, "oxidns.yaml")
+	writeHelperConfig(t, oxiYAMLPath, map[string]string{})
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  oxiYAMLPath,
+		StagedDir:   stagedDir,
+		BootMode:    BootModeNormal,
+	}
+	cfg := config.Config{
+		ListenAddr:  "127.0.0.1",
+		ListenAddrs: []string{"127.0.0.1"},
+		DNSPort:     5353,
+		UnboundPort: 5301,
+		UseHosts:    true,
+		APIEnable:   true,
+		APIListen:   apiSrv.Listener.Addr().String(),
+		Paths: config.Paths{
+			DataDir:   filepath.Join(tmp, "data"),
+			CustomDir: customDir,
+			RunDir:    runDir,
+			OxiDNSBin: oxiWrapper,
+		},
+	}
+
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReloadTimeout = 5 * time.Second
+	status := newStatusStore(runDir, paths, os.Getpid(), false, &logBuf)
+	_ = status.InitAndWrite(time.Now().UTC(), 100, 200)
+	w := newCustomWatcher(sup, &logBuf, &apiMu, "127.0.0.1:5301", nil, nil, nil, false, nil, nil, status)
+	w.rulesGen = &rulesGen
+
+	go func() {
+		waitForCondition(t, 2*time.Second, "first check started", func() bool {
+			_, err := os.Stat(firstCheckFailMarker)
+			return err == nil
+		})
+		apiMu.Lock()
+		rulesGen.Add(1)
+		checkCount.Add(1)
+		apiMu.Unlock()
+		close(bumpSignaled)
+	}()
+
+	w.runPass(context.Background(), "sighup", true)
+	<-bumpSignaled
+
+	if reloadHits.Load() != 1 {
+		t.Fatalf("expected re-stage and 1 /api/reload after rulesGen bump on staging failure, got %d\nlogs:\n%s", reloadHits.Load(), logBuf.String())
+	}
+	st, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Healthy || st.CustomFiles["hosts.txt"].State != FileStateOK {
+		t.Fatalf("expected healthy status with hosts.txt ok (not pinned rejected), got: %+v", st)
+	}
+	if got := string(mustReadFile(t, filepath.Join(stagedDir, "hosts.txt"))); !strings.Contains(got, "valid-edit.lan") {
+		t.Fatalf("expected valid-edit.lan promoted, got %q", got)
+	}
+}
+
+func TestSupervisorClosedExternalSignalChannelsDoNotSpin(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	rulesDir := filepath.Join(tmp, "rules")
+	runDir := filepath.Join(tmp, "run")
+	stagedDir := filepath.Join(runDir, "custom")
+	seedEmptyCustomFiles(t, customDir)
+	seedEmptyCustomFiles(t, stagedDir)
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		StagedDir:   stagedDir,
+		BootMode:    BootModeNormal,
+	}
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+	cfg := config.Config{
+		UnboundPort: 5301,
+		CNAuto:      true,
+		WatchCustom: false,
+		Update:      config.UpdateNo,
+		Paths: config.Paths{
+			DataDir:    filepath.Join(tmp, "data"),
+			CustomDir:  customDir,
+			RulesDir:   rulesDir,
+			RunDir:     runDir,
+			UnboundBin: helperBinPath,
+			OxiDNSBin:  helperBinPath,
+		},
+	}
+
+	customSigCh := make(chan os.Signal)
+	ruleSigCh := make(chan os.Signal)
+	close(customSigCh)
+	close(ruleSigCh)
+
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.OxiDNSReadyCheck = func(context.Context, string) error { return nil }
+	sup.ShutdownTimeout = 2 * time.Second
+	sup.CustomSigCh = customSigCh
+	sup.RuleSigCh = ruleSigCh
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+	cleanupSupervisor(t, cancel, errCh)
+
+	waitForCondition(t, 2*time.Second, "status written", func() bool {
+		_, err := ReadRuntimeStatus(runDir)
+		return err == nil
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	if strings.Contains(logBuf.String(), "received sighup reload trigger") {
+		t.Fatalf("closed CustomSigCh triggered spurious reload:\n%s", logBuf.String())
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean shutdown with closed signal channels, got: %v", err)
+	}
+}
+
+func TestSupervisorAPIOffReadinessRollbackPinsToPreventRestartStormAndRecoversOnSIGHUP(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	runDir := filepath.Join(tmp, "run")
+	stagedDir := filepath.Join(runDir, "custom")
+	seedEmptyCustomFiles(t, customDir)
+	seedEmptyCustomFiles(t, stagedDir)
+	if err := os.WriteFile(filepath.Join(stagedDir, "hosts.txt"), []byte("192.0.2.10 v1.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("192.0.2.10 v1.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		StagedDir:   stagedDir,
+		BootMode:    BootModeNormal,
+	}
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+
+	cfg := config.Config{
+		ListenAddr:  "127.0.0.1",
+		ListenAddrs: []string{"127.0.0.1"},
+		DNSPort:     5353,
+		UnboundPort: 5301,
+		UseHosts:    true,
+		WatchCustom: true,
+		APIEnable:   false,
+		Paths: config.Paths{
+			DataDir:         filepath.Join(tmp, "data"),
+			CustomDir:       customDir,
+			RunDir:          runDir,
+			UnboundBin:      helperBinPath,
+			UnboundCheckBin: helperBinPath,
+			OxiDNSBin:       helperBinPath,
+		},
+	}
+
+	var failCandidate atomic.Bool
+	failCandidate.Store(true)
+
+	customSigCh := make(chan os.Signal, 1)
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.ReadyTimeout = 100 * time.Millisecond
+	sup.ReadyInterval = 15 * time.Millisecond
+	sup.OxiDNSReadyCheck = func(context.Context, string) error {
+		raw, _ := os.ReadFile(filepath.Join(stagedDir, "hosts.txt"))
+		if failCandidate.Load() && strings.Contains(string(raw), "transient-retry.lan") {
+			return errors.New("transient readiness timeout")
+		}
+		return nil
+	}
+	sup.WatchInterval = 30 * time.Millisecond
+	sup.WatchDebounce = 20 * time.Millisecond
+	sup.ReloadSettle = 20 * time.Millisecond
+	sup.ShutdownTimeout = 2 * time.Second
+	sup.CustomSigCh = customSigCh
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+	cleanupSupervisor(t, cancel, errCh)
+
+	waitForCondition(t, 2*time.Second, "initial healthy status", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil && st.Healthy
+	})
+
+	if err := os.WriteFile(filepath.Join(customDir, "hosts.txt"), []byte("192.0.2.20 transient-retry.lan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, 4*time.Second, "rolled back and pinned rejected to avoid restart storm", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil && !st.Healthy && st.CustomFiles["hosts.txt"].State == FileStateRejected
+	})
+
+	restartsBefore := strings.Count(logBuf.String(), "restarting oxidns with updated custom config")
+	time.Sleep(250 * time.Millisecond)
+	if got := strings.Count(logBuf.String(), "restarting oxidns with updated custom config"); got != restartsBefore {
+		t.Fatalf("expected pinned edit to stop restarting oxidns under API_ENABLE=no, got %d -> %d", restartsBefore, got)
+	}
+
+	failCandidate.Store(false)
+	customSigCh <- syscall.SIGHUP
+
+	waitForCondition(t, 4*time.Second, "SIGHUP unpins and applies edit once readiness succeeds", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			return false
+		}
+		got, _ := os.ReadFile(filepath.Join(stagedDir, "hosts.txt"))
+		return st.Healthy &&
+			st.CustomFiles["hosts.txt"].State == FileStateOK &&
+			strings.Contains(string(got), "transient-retry.lan")
+	})
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean shutdown, got: %v", err)
+	}
+}

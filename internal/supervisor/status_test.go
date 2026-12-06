@@ -368,3 +368,99 @@ func TestPrepareForRunRemovesStaleStatusJSON(t *testing.T) {
 		t.Fatalf("expected stale status.json removed by PrepareForRun, stat err=%v", err)
 	}
 }
+
+func TestStatusStoreRuleFreshnessAndConsecutiveFailures(t *testing.T) {
+	runDir := t.TempDir()
+	store := newStatusStore(runDir, render.RenderedPaths{BootMode: BootModeNormal}, 5150, true, io.Discard)
+	t0 := time.Date(2026, 12, 6, 4, 15, 0, 0, time.UTC)
+	if err := store.InitAndWrite(t0, 5151, 5152); err != nil {
+		t.Fatal(err)
+	}
+
+	t1 := t0.Add(time.Minute)
+	if err := store.RecordRuleUpdate(t1, ""); err != nil {
+		t.Fatal(err)
+	}
+	st, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSuccess := t1.Format(time.RFC3339Nano)
+	if st.LastRuleSuccessAt != wantSuccess || st.ConsecutiveRuleFailures != 0 || st.LastRuleError != "" {
+		t.Fatalf("after initial success: got success=%q failures=%d err=%q", st.LastRuleSuccessAt, st.ConsecutiveRuleFailures, st.LastRuleError)
+	}
+	if !st.Healthy || st.State != StateHealthy {
+		t.Fatalf("expected healthy after rule success, got %+v", st)
+	}
+	if txt := st.FormatText(); !strings.Contains(txt, "last_rule_success_at: "+wantSuccess) || strings.Contains(txt, "consecutive_rule_failures:") {
+		t.Fatalf("unexpected FormatText after success:\n%s", txt)
+	}
+
+	t2 := t1.Add(time.Minute)
+	if err := store.RecordRuleUpdate(t2, "download failed: https://alice:MIRRORSECRET@mirror.example/tok-1/geoip.dat"); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ConsecutiveRuleFailures != 1 || st.LastRuleSuccessAt != wantSuccess {
+		t.Fatalf("after 1st failure: failures=%d success=%q", st.ConsecutiveRuleFailures, st.LastRuleSuccessAt)
+	}
+	if strings.Contains(st.LastRuleError, "MIRRORSECRET") || strings.Contains(st.LastRuleError, "tok-1") {
+		t.Fatalf("LastRuleError leaked secret: %q", st.LastRuleError)
+	}
+	t3 := t2.Add(time.Minute)
+	if err := store.RecordRuleUpdate(t3, "checksum 503"); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Healthy || st.State != StateHealthy {
+		t.Fatalf("rule failures must not mark serving DNS unhealthy, got %+v", st)
+	}
+	if st.LastRuleSuccessAt != wantSuccess {
+		t.Fatalf("LastRuleSuccessAt changed on failure: got %q, want %q", st.LastRuleSuccessAt, wantSuccess)
+	}
+	if st.ConsecutiveRuleFailures != 2 {
+		t.Fatalf("ConsecutiveRuleFailures = %d, want 2", st.ConsecutiveRuleFailures)
+	}
+	if st.LastRuleError != "checksum 503" {
+		t.Fatalf("LastRuleError = %q, want %q", st.LastRuleError, "checksum 503")
+	}
+	if raw, err := os.ReadFile(StatusFilePath(runDir)); err != nil || strings.Contains(string(raw), "MIRRORSECRET") {
+		t.Fatalf("status.json read err=%v or leaked secret:\n%s", err, string(raw))
+	}
+	txt := st.FormatText()
+	for _, needle := range []string{"last_rule_success_at: " + wantSuccess, "consecutive_rule_failures: 2", "last_rule_error: checksum 503"} {
+		if !strings.Contains(txt, needle) {
+			t.Fatalf("FormatText missing %q:\n%s", needle, txt)
+		}
+	}
+	encoded, err := st.FormatJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded RuntimeStatus
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.LastRuleSuccessAt != wantSuccess || decoded.ConsecutiveRuleFailures != 2 {
+		t.Fatalf("FormatJSON round-trip mismatch: %+v", decoded)
+	}
+
+	t4 := t3.Add(time.Minute)
+	if err := store.RecordRuleUpdate(t4, "   "); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSuccess2 := t4.Format(time.RFC3339Nano)
+	if st.LastRuleSuccessAt != wantSuccess2 || st.ConsecutiveRuleFailures != 0 || st.LastRuleError != "" {
+		t.Fatalf("after recovery: got success=%q failures=%d err=%q", st.LastRuleSuccessAt, st.ConsecutiveRuleFailures, st.LastRuleError)
+	}
+}

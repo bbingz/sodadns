@@ -33,25 +33,27 @@ type FileReloadStatus struct {
 }
 
 type RuntimeStatus struct {
-	Healthy           bool                        `json:"healthy"`
-	State             string                      `json:"state"`
-	DegradedReasons   []string                    `json:"degraded_reasons,omitempty"`
-	BootMode          string                      `json:"boot_mode"`
-	LKGActive         bool                        `json:"lkg_active"`
-	LKGReason         string                      `json:"lkg_reason,omitempty"`
-	LKGFiles          []string                    `json:"lkg_files,omitempty"`
-	StartedAt         string                      `json:"started_at"`
-	UpdatedAt         string                      `json:"updated_at"`
-	ControllerPID     int                         `json:"controller_pid"`
-	UnboundPID        int                         `json:"unbound_pid,omitempty"`
-	OxiDNSPID         int                         `json:"oxidns_pid,omitempty"`
-	WatchCustom       bool                        `json:"watch_custom"`
-	LastScanAt        string                      `json:"last_scan_at,omitempty"`
-	LastReloadAt      string                      `json:"last_reload_at,omitempty"`
-	LastReloadTrigger string                      `json:"last_reload_trigger,omitempty"`
-	CustomFiles       map[string]FileReloadStatus `json:"custom_files,omitempty"`
-	LastRuleUpdateAt  string                      `json:"last_rule_update_at,omitempty"`
-	LastRuleError     string                      `json:"last_rule_error,omitempty"`
+	Healthy                 bool                        `json:"healthy"`
+	State                   string                      `json:"state"`
+	DegradedReasons         []string                    `json:"degraded_reasons,omitempty"`
+	BootMode                string                      `json:"boot_mode"`
+	LKGActive               bool                        `json:"lkg_active"`
+	LKGReason               string                      `json:"lkg_reason,omitempty"`
+	LKGFiles                []string                    `json:"lkg_files,omitempty"`
+	StartedAt               string                      `json:"started_at"`
+	UpdatedAt               string                      `json:"updated_at"`
+	ControllerPID           int                         `json:"controller_pid"`
+	UnboundPID              int                         `json:"unbound_pid,omitempty"`
+	OxiDNSPID               int                         `json:"oxidns_pid,omitempty"`
+	WatchCustom             bool                        `json:"watch_custom"`
+	LastScanAt              string                      `json:"last_scan_at,omitempty"`
+	LastReloadAt            string                      `json:"last_reload_at,omitempty"`
+	LastReloadTrigger       string                      `json:"last_reload_trigger,omitempty"`
+	CustomFiles             map[string]FileReloadStatus `json:"custom_files,omitempty"`
+	LastRuleUpdateAt        string                      `json:"last_rule_update_at,omitempty"`
+	LastRuleSuccessAt       string                      `json:"last_rule_success_at,omitempty"`
+	ConsecutiveRuleFailures int                         `json:"consecutive_rule_failures,omitempty"`
+	LastRuleError           string                      `json:"last_rule_error,omitempty"`
 }
 
 func StatusFilePath(runDir string) string {
@@ -115,6 +117,12 @@ func (st RuntimeStatus) FormatText() string {
 	}
 	if st.LastRuleUpdateAt != "" {
 		fmt.Fprintf(&b, "last_rule_update_at: %s\n", st.LastRuleUpdateAt)
+	}
+	if st.LastRuleSuccessAt != "" {
+		fmt.Fprintf(&b, "last_rule_success_at: %s\n", st.LastRuleSuccessAt)
+	}
+	if st.ConsecutiveRuleFailures > 0 {
+		fmt.Fprintf(&b, "consecutive_rule_failures: %d\n", st.ConsecutiveRuleFailures)
 	}
 	if st.LastRuleError != "" {
 		fmt.Fprintf(&b, "last_rule_error: %s\n", st.LastRuleError)
@@ -262,7 +270,15 @@ func (s *statusStore) RecordRuleUpdate(now time.Time, errText string) error {
 	ts := formatStatusTime(now)
 	s.state.UpdatedAt = ts
 	s.state.LastRuleUpdateAt = ts
-	s.state.LastRuleError = config.RedactSecretsInText(strings.TrimSpace(errText))
+	redacted := config.RedactSecretsInText(strings.TrimSpace(errText))
+	if redacted == "" {
+		s.state.LastRuleSuccessAt = ts
+		s.state.ConsecutiveRuleFailures = 0
+		s.state.LastRuleError = ""
+	} else {
+		s.state.ConsecutiveRuleFailures++
+		s.state.LastRuleError = redacted
+	}
 	return s.writeLocked()
 }
 

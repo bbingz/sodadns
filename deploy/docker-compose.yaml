@@ -43,9 +43,13 @@ services:
       # ALLOW_CLIENTS: "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,::1/128,fc00::/7,fe80::/10"
       # Optional SOCKS5 upstream proxy, e.g. socks5://127.0.0.1:1080
       # SOCKS5: ""
-      # Optional loopback-only management API and WebUI
+      # Optional loopback-only management API and WebUI.
+      # For HA / host-network deployments, enable loopback API_ENABLE: "yes" with API_USER/API_PASS
+      # so rule and custom reloads run zero-downtime without exposing an unauthenticated host-loopback API.
       # API_ENABLE: "yes"
       # API_LISTEN: "127.0.0.1:9199"
+      # API_USER: "admin"
+      # API_PASS: "change-me"
       # API_WEBUI: "yes"
     logging:
       driver: json-file

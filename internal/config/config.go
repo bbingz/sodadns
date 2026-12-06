@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
@@ -62,8 +64,10 @@ func ParseIPv6Mode(raw string) (IPv6Mode, error) {
 }
 
 const (
-	DefaultGeoIPURL   = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-	DefaultGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+	DefaultGeoIPURL     = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
+	DefaultGeoSiteURL   = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+	DefaultUpdateJitter = 30 * time.Minute
+	MaxUpdateJitter     = 6 * time.Hour
 )
 
 type UpdateSchedule string
@@ -92,26 +96,42 @@ func (u UpdateSchedule) CronExpr() (string, bool) {
 	}
 }
 
+func DeterministicJitter(seed string, maxJitter time.Duration) time.Duration {
+	if maxJitter <= 0 {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(seed))
+	v := binary.BigEndian.Uint64(sum[:8])
+	return time.Duration(v % uint64(maxJitter))
+}
+
 func (u UpdateSchedule) NextRun(now time.Time) (time.Time, bool) {
+	return u.NextRunWithOffset(now, 0)
+}
+
+func (u UpdateSchedule) NextRunWithOffset(now time.Time, offset time.Duration) (time.Time, bool) {
+	if offset < 0 {
+		offset = 0
+	}
 	loc := now.Location()
 	switch u {
 	case UpdateDaily:
-		next := time.Date(now.Year(), now.Month(), now.Day(), 4, 15, 0, 0, loc)
+		next := time.Date(now.Year(), now.Month(), now.Day(), 4, 15, 0, 0, loc).Add(offset)
 		if !next.After(now) {
-			next = time.Date(now.Year(), now.Month(), now.Day()+1, 4, 15, 0, 0, loc)
+			next = time.Date(now.Year(), now.Month(), now.Day()+1, 4, 15, 0, 0, loc).Add(offset)
 		}
 		return next, true
 	case UpdateWeekly:
 		daysUntilWed := (int(time.Wednesday) - int(now.Weekday()) + 7) % 7
-		next := time.Date(now.Year(), now.Month(), now.Day()+daysUntilWed, 4, 15, 0, 0, loc)
+		next := time.Date(now.Year(), now.Month(), now.Day()+daysUntilWed, 4, 15, 0, 0, loc).Add(offset)
 		if !next.After(now) {
-			next = time.Date(now.Year(), now.Month(), now.Day()+daysUntilWed+7, 4, 15, 0, 0, loc)
+			next = time.Date(now.Year(), now.Month(), now.Day()+daysUntilWed+7, 4, 15, 0, 0, loc).Add(offset)
 		}
 		return next, true
 	case UpdateMonthly:
-		next := time.Date(now.Year(), now.Month(), 1, 4, 15, 0, 0, loc)
+		next := time.Date(now.Year(), now.Month(), 1, 4, 15, 0, 0, loc).Add(offset)
 		if !next.After(now) {
-			next = time.Date(now.Year(), now.Month()+1, 1, 4, 15, 0, 0, loc)
+			next = time.Date(now.Year(), now.Month()+1, 1, 4, 15, 0, 0, loc).Add(offset)
 		}
 		return next, true
 	default:
@@ -218,6 +238,8 @@ type Config struct {
 	UseHosts               bool
 	DNSSEC                 bool
 	Update                 UpdateSchedule
+	UpdateJitter           time.Duration
+	RulesRequireChecksum   bool
 	GeoIPURL               string
 	GeoSiteURL             string
 	CacheSize              int
@@ -298,6 +320,8 @@ func LoadFromEnv(lookup func(string) (string, bool), res SystemResources) (Confi
 		UseHosts:             false,
 		DNSSEC:               false,
 		Update:               UpdateWeekly,
+		UpdateJitter:         DefaultUpdateJitter,
+		RulesRequireChecksum: false,
 		GeoIPURL:             DefaultGeoIPURL,
 		GeoSiteURL:           DefaultGeoSiteURL,
 		CacheSize:            0,
@@ -439,6 +463,20 @@ func LoadFromEnv(lookup func(string) (string, bool), res SystemResources) (Confi
 			return Config{}, err
 		}
 		cfg.Update = sched
+	}
+	if raw, ok := env.get("UPDATE_JITTER"); ok {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 || d > MaxUpdateJitter {
+			return Config{}, &ValidationError{
+				Field:   "UPDATE_JITTER",
+				Value:   raw,
+				Message: fmt.Sprintf("must be a non-negative Go duration up to %s (or 0 to disable)", MaxUpdateJitter),
+			}
+		}
+		cfg.UpdateJitter = d
+	}
+	if cfg.RulesRequireChecksum, err = env.boolOr("RULES_REQUIRE_CHECKSUM", cfg.RulesRequireChecksum); err != nil {
+		return Config{}, err
 	}
 	if raw, ok := env.get("GEOIP_URL"); ok {
 		u, err := parseRuleDownloadURL("GEOIP_URL", raw)
@@ -1628,6 +1666,11 @@ func DetectConfigWarnings(cfg Config) []string {
 	}
 	check("OVERSEAS_UPSTREAMS", cfg.OverseasUpstreams)
 	check("CUSTOM_FORWARD", cfg.CustomForwardUpstreams)
+	if cfg.DNSSEC && cfg.CNAuto && cfg.CNFall {
+		warnings = append(warnings,
+			"DNSSEC=yes validates the Unbound path only; with CNFALL=yes, slow cold validations may race CN_FALLBACK_UPSTREAMS (set CNFALL=no when strict DNSSEC is required)",
+		)
+	}
 	return warnings
 }
 
