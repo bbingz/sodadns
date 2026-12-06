@@ -33,6 +33,57 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 
 ---
 
+## 实测性能与现网浸泡数据
+
+<p align="center">
+  <img alt="SodaDNS 实测吞吐基准与现网浸泡表现" src="docs/assets/performance-benchmarks.zh-CN.png" width="100%">
+</p>
+
+### 高并发现网浸泡观测（Linux amd64，前置 AdGuardHome）
+
+使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 预设（`network_mode: host`、环回 `API_ENABLE=yes` + Basic Auth、`SOCKS5`、`mem_limit: 8g` + `memswap_limit: 8g`、`MAX_TTL=600`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`）连续 2 小时实网流量观测：
+
+| 指标 | 实测结果 | 说明 |
+| --- | --- | --- |
+| 2h 实时查询量 | SodaDNS `424,793` / 前端 `1,857,471` | 错包率 `0.015%`（63 条上游黑洞域超时），`0` 条 `ERROR` 日志 |
+| `cache_main` 与 `lazy_refresh` | 命中 `80.17%`（5,828 条）/ 刷新 `100.00%` | 后台刷新 `271,362 / 271,362` 全部成功（`failed=0`） |
+| `forward_unbound` / `forward_overseas` | `99.97%`（均 `13.29 ms`）/ `99.96%`（均 `139.8 ms`） | 本地根递归 + 经 `SOCKS5` 加密 DoH |
+| 过期重复 `A` 查询延迟（`p50`） | `1.03 ms`（`p95 25.07 ms`，`max 49.16 ms`） | 较旧默认 `1200 ms` 下的 `59.45 ms` 降低 `58×`（累计 >1,000 万查询） |
+| 资源占用与防 Swap | CPU `3.65%` · RSS `388.8 MiB` · Swap `0 kB` | cgroup v2 `memory.swap.max=0` / `swap.current=0` |
+| 实网 `SIGUSR1` 经 `SOCKS5` 热更新 | `9s` 完成，OxiDNS PID 全程不变 | `geoip.dat` SHA-256 命中跳过；`geosite.dat` 校验留 `.prev` 热重载清缓存 |
+| `v0.2.2` 只读预检与 `t=0` 状态 | `test --json` `7/7` PASS · `/data/rules` 零改动 | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` 与启动 `custom_files` |
+
+### 容器压测基准（Linux ARM64，32 并发 UDP，217 万请求 0 错误）
+
+| 场景 | 中位 QPS | 中位 p50 | 中位 p99 | 错误数 |
+| --- | --- | --- | --- | --- |
+| 热缓存（`A`） | `96,131.1` | `0.208 ms` | `2.486 ms` | `0` |
+| 拦截 `AAAA`（`NODATA` + `SOA`） | `95,082.8` | — | — | `0` |
+| 拦截 `HTTPS`（`NODATA` + `SOA`） | `84,269.3` | — | — | `0` |
+| 负缓存（`NXDOMAIN`） | `83,156.5` | — | — | `0` |
+
+---
+
+## SodaDNS 与原版 PaoPaoDNS 对比
+
+<p align="center">
+  <img alt="架构演进对比：Legacy PaoPaoDNS vs SodaDNS" src="docs/assets/vs-paopaodns.zh-CN.png" width="100%">
+</p>
+
+| 维度 | 原版 `kkkgo/PaoPaoDNS` (`2024-08-28`) | SodaDNS `v0.2.2` (`github.com/bbingz/sodadns`) |
+| --- | --- | --- |
+| 运行进程 | 5+ 进程（`mosdns`、2×`unbound`、2×`dnscrypt-proxy`、可选 `redis`） | **2 个 DNS 进程**（`OxiDNS` Rust + `Unbound` C），由零依赖 Go 控制器托管（精简 60%） |
+| 负缓存路径 | 跳过已缓存 `NXDOMAIN`/`NODATA`，放大至 **3× 上游请求** | `short_circuit` + `cache_negative` + 合成 RFC 2308 `SOA` -> **0× 放大**（`83.2k–95.1k QPS`） |
+| 过期缓存长尾 | 无原生 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` 与 `lazy_refresh` 协同 | 原生 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` + `lazy_refresh` -> 过期重复 `p50` **`1.03 ms`**（降 `58×`） |
+| 隐私与分流 | 非 `A`/`AAAA` 与负应答可能外泄 | 完整内网/CGNAT/ULA 反向区与 `unbound_custom.conf` 自动提取优先；`NXDOMAIN`/`NODATA` 绝不外泄；`geoip_cn` 严格仅 `["cn"]` |
+| 容错回退 | 转发超时中断序列 | Unbound 路径统一由 `fallback` 包裹，卡死/不可达平滑兜底 |
+| 安全默认 | `root` + host 开放解析 + 无认证 API | 非 root `10001:10001`、`cap_drop: ALL` + `NET_BIND_SERVICE`、内网 ACL、非环回 API 强制 Basic Auth、日志脱敏 |
+| 并发与防 Swap | 硬编码 `ulimit` 易静默失败；无 cgroup v2 防 Swap | 按真实 `RLIMIT_NOFILE` 与 cgroup v1/v2 精准计算；高并发预设 `memswap_limit: 8g`（`VmSwap=0 kB`） |
+| 热重载与 LKG 自愈 | 升级可能覆盖 `/data/*`；改规则直接杀进程；损坏 `.dat` 崩溃循环 | 严格只读 `/data:ro` 预检；`/data/custom/*` 永不覆写；环回干跑校验 + `.dat.prev` + `UPDATE_JITTER` + LKG 重启兜底 |
+| 进程托管与可观测 | `tail -f /dev/null` 掩盖死进程；无结构化状态 CLI | 离线就绪门禁、兄弟进程联动清理、启动 `t=0` `status.json`（`sodadns status --json`）与 `sodadns test --json` |
+
+---
+
 ## 架构与分流顺序
 
 <p align="center">
@@ -57,20 +108,6 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 <p align="center">
   <img alt="SodaDNS 确定性校验护栏与零中断自愈闭环" src="docs/assets/guardrail-hot-reload.zh-CN.png" width="100%">
 </p>
-
----
-
-## 相比原版 PaoPaoDNS 的改进
-
-| 维度 | 原版 `kkkgo/PaoPaoDNS` (`2024-08-28`) | SodaDNS (`github.com/bbingz/sodadns`) |
-| --- | --- | --- |
-| 运行进程 | 5 个进程（`mosdns`、2×`unbound`、2×`dnscrypt-proxy`、`redis`） | 2 个 DNS 进程（`oxidns` + `unbound`），由 `sodadns` 托管 |
-| 负缓存 | 跳过已缓存的 `NXDOMAIN`/`NODATA`，放大为多次上游请求 | OxiDNS `short_circuit` + `cache_negative` 亚毫秒命中，零放大 |
-| 隐私与分流 | 非 A/AAAA 与负应答可能外泄 | `local_domains` / `force_*` / `geosite_*` 优先于类型分流；内网与负应答绝不外泄 |
-| 容错回退 | 转发超时中断序列 | Unbound 路径统一由 `fallback` 包裹，卡死/不可达平滑兜底 |
-| 安全默认 | root + host 网络开放解析 + 无认证 API | 非 root `10001:10001`、`cap_drop: ALL` + `NET_BIND_SERVICE`、内网 ACL、非环回 API 强制 Basic Auth |
-| 并发与 FD  Sizing | 硬编码 `ulimit` 易静默失败；线程并发双重除法 | 按真实 `RLIMIT_NOFILE` 与 cgroup v1/v2 配额一次精准计算 |
-| 持久化与热重载 | 升级可能覆盖 `/data/*`；改规则直接杀进程；损坏 `.dat` 崩溃循环 | `/data/custom` 永不覆写；干跑校验后晋升 + LKG 重启兜底；损坏 `.dat` 单文件自愈 |
 
 ---
 
@@ -178,23 +215,23 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DNSPORT` / `LISTEN_ADDR` | `53` / 空 | 监听端口与可选绑定 IP（支持逗号分隔多地址，如 `127.0.0.1,192.168.1.2` 或 `192.168.1.2,fd00::2`，禁止与 `0.0.0.0`/`::` 混用；宿主机跑 `systemd-resolved` 时建议显式指定本地与内网 IP；`sodadns test`/`bench` 默认探测首个地址）。 |
+| `DNSPORT`<br>`LISTEN_ADDR` | `53`<br>空 | 监听端口与可选绑定 IP（支持逗号分隔多地址，如 `127.0.0.1,192.168.1.2` 或 `192.168.1.2,fd00::2`，禁止与 `0.0.0.0`/`::` 混用；宿主机跑 `systemd-resolved` 时建议显式指定本地与内网 IP；`sodadns test`/`bench` 默认探测首个地址）。 |
 | `UNBOUND_PORT` | `5301` | 内部 Unbound 环回端口（须不同于 `DNSPORT`）。 |
-| `ALLOW_CLIENTS` | 环回 + RFC1918 + CGNAT + ULA + 链路本地 | 允许查询的客户端 IP/CIDR 列表（其余 `REFUSED`）；填 `any` 关闭 ACL。 |
-| `CNAUTO` / `CNFALL` | `yes` / `no` | 开启中国分流；`CNFALL=yes` 时国内递归超时回退 `CN_FALLBACK_UPSTREAMS`（`223.5.5.5,119.29.29.29`）。 |
-| `IPV6` / `UNBOUND_IPV6` | `no` / `no` | 客户端 `AAAA` 策略（`no`、`yes`、`cn_only`、`cn_prefer_v4`、`prefer_v4`）与 Unbound 出站 IPv6 解耦开关。 |
+| `ALLOW_CLIENTS` | 环回 + 私网段 | 允许查询的客户端 IP/CIDR 列表（默认放行环回、RFC1918、CGNAT、ULA、链路本地；其余 `REFUSED`；填 `any` 关闭 ACL）。 |
+| `CNAUTO`<br>`CNFALL` | `yes`<br>`no` | 开启中国分流；`CNFALL=yes` 时国内递归超时回退 `CN_FALLBACK_UPSTREAMS`（`223.5.5.5`、`119.29.29.29`）。 |
+| `IPV6`<br>`UNBOUND_IPV6` | `no`<br>`no` | 客户端 `AAAA` 策略（`no`、`yes`、`cn_only`、`cn_prefer_v4`、`prefer_v4`）与 Unbound 出站 IPv6 解耦开关。 |
 | `BLOCK_HTTPS` | `yes` | 拦截 `SVCB`(64)/`HTTPS`(65) 并附带 RFC 2308 `SOA`（当 `NEG_CACHE_TTL > 0`）。 |
 | `SOCKS5` | 空 | 境外 DoH/DoT 与规则更新可选 SOCKS5 代理（支持 `host:port`、`user:pass@host:port`、`socks5://...`、`@host:port`）。 |
 | `OVERSEAS_UPSTREAMS` | Cloudflare / Google / AdGuard 固定 IP DoH | 境外上游列表（`addr[@dial_ip]`，`@IP` 用于固定拨号 IP；配置 `SOCKS5` 时须显式指定 TCP/TLS/DoH 协议头）。 |
-| `CUSTOM_FORWARD` / `AUTO_FORWARD` / `CUSTOM_FORWARD_TTL` | 空 / `no` / `0` | 第三转发分支（旁路由 / FakeIP / 企业 DNS），使用独立非惰性、不持久化缓存。 |
-| `RULES_TTL` / `USE_HOSTS` / `WATCH_CUSTOM` | `0` / `no` / `yes` | `force_ttl_rules.txt` 固定 TTL、启用 `hosts.txt`、自动校验并热重载 `/data/custom/*`（向 `sodadns` 发送 `SIGHUP` 如 `docker kill -s HUP sodadns` 可随时立即触发校验重载，即使 `WATCH_CUSTOM=no`）。 |
-| `DNSSEC` / `UPDATE` | `no` / `weekly` | Unbound DNSSEC 校验开关（仅校验 Unbound 路径，与 `CNAUTO=yes` + `CNFALL=yes` 同时开启时会发出告警提示冷校验可能与 `CN_FALLBACK_UPSTREAMS` 竞态，严格 DNSSEC 场景建议设 `CNFALL=no`）；Go 控制器托管的 GeoIP/GeoSite 校验更新周期（`no`/`daily`/`weekly`/`monthly`，按 `TZ` 04:15 叠加主机确定性抖动执行，拒绝 `https` -> `http` 降级重定向，校验 `.sha256sum` 与 `oxidns export-dat`，晋升前备份 `.dat.prev` 并在重载/重启失败时自动回滚，在 `UPDATE != no` 时失败后按 `+15m`/`+60m` 有界重试；发送 `SIGUSR1` 可随时按需触发，即使 `UPDATE=no`）。 |
-| `UPDATE_JITTER` / `RULES_REQUIRE_CHECKSUM` | `30m` / `no` | 基于主机名的确定性计划更新错峰偏移上限（`0`~`6h`，设 `0` 关闭），避免 HA 多节点同时拉取重载；设为 `yes` 时要求必须存在有效 `.sha256sum` 校验文件（连同 `HTTP 404`/`410` 一并失败封闭）。 |
-| `GEOIP_URL` / `GEOSITE_URL` | Loyalsoldier `v2ray-rules-dat` 官方地址 | 可选 `http://` 或 `https://` 规则镜像源地址（经 `SOCKS5` 代理下载，同源 `.sha256sum` 非 `404`/`410` 异常、超限、格式错误或哈希不匹配一律失败封闭，报错与日志自动脱敏路径/查询/凭据令牌）。 |
-| `CACHE_SIZE` / `LAZY_CACHE_TTL` / `CACHE_PERSIST` | `0`（自动）/ `86400` / `no` | OxiDNS 缓存条目数、惰性刷新窗口（前置 AdGuardHome 建议调低至 `300`）、缓存持久化。 |
-| `MIN_TTL` / `MAX_TTL` / `NEG_CACHE_TTL` | `30` / `3600` / `300` | 标准路径正缓存 TTL 下限/上限（高并发预设为 `600`）与负缓存上限。 |
-| `QUERY_TIMEOUT` / `SERVE_EXPIRED_TTL` / `SERVE_EXPIRED_REPLY_TTL` / `SERVE_EXPIRED_CLIENT_TIMEOUT` | `3s` / `259200` / `30` / `auto` | 上游超时与 Unbound 过期缓存参数；`SERVE_EXPIRED_CLIENT_TIMEOUT` 支持 `auto`（默认 `max(200, fallbackThreshold-300)`，即 `1200ms`）或 `0..60000` ms（设 `0` 立即返回过期记录并异步刷新；高并发预设默认 `SERVE_EXPIRED_TTL=86400` + `0ms`；若在 `SERVE_EXPIRED_TTL=0` 时设置或 `>=` OxiDNS 回落阈值将输出启动告警）。 |
-| `API_ENABLE` / `API_LISTEN` / `API_WEBUI` / `API_USER` / `API_PASS` | `no` / `127.0.0.1:9199` / `no` / 空 | OxiDNS HTTP API（`/api/health`、`/api/readyz`、`/api/metrics`、`/api/reload` 及热重载控制端点）与可选 WebUI；非环回监听强制要求认证。 |
+| `CUSTOM_FORWARD`<br>`AUTO_FORWARD`<br>`CUSTOM_FORWARD_TTL` | 空<br>`no`<br>`0` | 第三转发分支（旁路由 / FakeIP / 企业 DNS），使用独立非惰性、不持久化缓存。 |
+| `RULES_TTL`<br>`USE_HOSTS`<br>`WATCH_CUSTOM` | `0`<br>`no`<br>`yes` | `force_ttl_rules.txt` 固定 TTL、启用 `hosts.txt`、自动校验并热重载 `/data/custom/*`（向 `sodadns` 发送 `SIGHUP` 如 `docker kill -s HUP sodadns` 可随时立即触发校验重载，即使 `WATCH_CUSTOM=no`）。 |
+| `DNSSEC`<br>`UPDATE` | `no`<br>`weekly` | Unbound DNSSEC 校验开关（仅校验 Unbound 路径，与 `CNAUTO=yes` + `CNFALL=yes` 同时开启时会发出告警提示冷校验可能与 `CN_FALLBACK_UPSTREAMS` 竞态，严格 DNSSEC 场景建议设 `CNFALL=no`）；Go 控制器托管的 GeoIP/GeoSite 校验更新周期（`no`/`daily`/`weekly`/`monthly`，按 `TZ` 04:15 叠加主机确定性抖动执行，拒绝 `https` -> `http` 降级重定向，校验 `.sha256sum` 与 `oxidns export-dat`，晋升前备份 `.dat.prev` 并在重载/重启失败时自动回滚，在 `UPDATE != no` 时失败后按 `+15m`/`+60m` 有界重试；发送 `SIGUSR1` 可随时按需触发，即使 `UPDATE=no`）。 |
+| `UPDATE_JITTER`<br>`RULES_REQUIRE_CHECKSUM` | `30m`<br>`no` | 基于主机名的确定性计划更新错峰偏移上限（`0`~`6h`，设 `0` 关闭），避免 HA 多节点同时拉取重载；设为 `yes` 时要求必须存在有效 `.sha256sum` 校验文件（连同 `HTTP 404`/`410` 一并失败封闭）。 |
+| `GEOIP_URL`<br>`GEOSITE_URL` | `v2ray-rules-dat` 官方地址 | 可选 `http://` 或 `https://` 规则镜像源地址（经 `SOCKS5` 代理下载，同源 `.sha256sum` 非 `404`/`410` 异常、超限、格式错误或哈希不匹配一律失败封闭，报错与日志自动脱敏路径/查询/凭据令牌）。 |
+| `CACHE_SIZE`<br>`LAZY_CACHE_TTL`<br>`CACHE_PERSIST` | `0`（自动）<br>`86400`<br>`no` | OxiDNS 缓存条目数、惰性刷新窗口（前置 AdGuardHome 建议调低至 `300`）、缓存持久化。 |
+| `MIN_TTL`<br>`MAX_TTL`<br>`NEG_CACHE_TTL` | `30`<br>`3600`<br>`300` | 标准路径正缓存 TTL 下限/上限（高并发预设为 `600`）与负缓存上限。 |
+| `QUERY_TIMEOUT`<br>`SERVE_EXPIRED_TTL`<br>`SERVE_EXPIRED_REPLY_TTL`<br>`SERVE_EXPIRED_CLIENT_TIMEOUT` | `3s`<br>`259200`<br>`30`<br>`auto` | 上游超时与 Unbound 过期缓存参数；`SERVE_EXPIRED_CLIENT_TIMEOUT` 支持 `auto`（默认 `max(200, fallbackThreshold-300)`，即 `1200ms`）或 `0..60000` ms（设 `0` 立即返回过期记录并异步刷新；高并发预设默认 `SERVE_EXPIRED_TTL=86400` + `0ms`；若在 `SERVE_EXPIRED_TTL=0` 时设置或 `>=` OxiDNS 回落阈值将输出启动告警）。 |
+| `API_ENABLE`<br>`API_LISTEN`<br>`API_WEBUI`<br>`API_USER` / `API_PASS` | `no`<br>`127.0.0.1:9199`<br>`no`<br>空 | OxiDNS HTTP API（`/api/health`、`/api/readyz`、`/api/metrics`、`/api/reload` 及热重载控制端点）与可选 WebUI；非环回监听强制要求认证。 |
 | `LOG_LEVEL` | `warn` | `off`、`trace`、`debug`、`info`、`warn`、`error`。 |
 
 ---
@@ -230,35 +267,6 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 - `sodadns test [--quick] [--json] [--overseas-domain ...] [--dnssec-bad-domain ...]`：执行自检，自动继承 `LISTEN_ADDR`、`DNSPORT`、`UNBOUND_PORT`、`CNAUTO`、`IPV6`、`BLOCK_HTTPS` 与 `DNSSEC`（`CNAUTO=no` 时默认跳过 `overseas_resolution`，显式传入 `--overseas-domain` 可覆盖；开启 `DNSSEC=yes` 时同时校验端到端 `dnssec_validation`（`--target`）与直连 `unbound_dnssec`（当 `--unbound` 非空且与 `--target` 不同时）；`--json` 输出含 `passed`/`passed_count`/`total_count`/`checks` 的 JSON 报告；容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
 - `sodadns bench --workload warm|nxdomain|nodata|mixed`：内置多并发 UDP 压测工具。
 - 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（24 阶段真实二进制端到端测试，含严格只读 `/data:ro` 校验、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`、启动 `t=0` `custom_files`、离线 `DNSSEC=yes` 失败封闭 + `test --json`、`CACHE_PERSIST=yes` 持久化恢复、认证 `SOCKS5` + TCP 上游、`API_USER`/`API_PASS` 认证热重载，以及启动窗口 `SIGHUP`、`API_ENABLE=no` `SIGUSR1` `.dat.prev` 备份重启与 `RULES_REQUIRE_CHECKSUM=yes` 失败封闭；GitHub Actions 另跑 `--read-only` + `/data:ro` 容器烟测）。
-
-### 实测性能与现网浸泡数据
-
-<p align="center">
-  <img alt="SodaDNS 实测吞吐基准与现网浸泡表现" src="docs/assets/performance-benchmarks.zh-CN.png" width="100%">
-</p>
-
-#### 高并发现网浸泡观测（Linux amd64，前置 AdGuardHome）
-
-使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 预设（`network_mode: host`、环回 `API_ENABLE=yes` + Basic Auth、`SOCKS5`、`mem_limit: 8g` + `memswap_limit: 8g`、`MAX_TTL=600`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`）连续 2 小时实网流量观测：
-
-| 指标 | 实测结果 | 说明 |
-| --- | --- | --- |
-| 2h 实时查询量 | SodaDNS `424,793` / 前端 `1,857,471` | 错包率 `0.015%`（63 条上游黑洞域超时），`0` 条 `ERROR` 日志 |
-| `cache_main` 与 `lazy_refresh` | 命中 `80.17%`（5,828 条）/ 刷新 `100.00%` | 后台刷新 `271,362 / 271,362` 全部成功（`failed=0`） |
-| `forward_unbound` / `forward_overseas` | `99.97%`（均 `13.29 ms`）/ `99.96%`（均 `139.8 ms`） | 本地根递归 + 经 `SOCKS5` 加密 DoH |
-| 过期重复 `A` 查询延迟（`p50`） | `1.03 ms`（`p95 25.07 ms`，`max 49.16 ms`） | 较旧默认 `1200 ms` 下的 `59.45 ms` 降低 `58×`（累计 >1,000 万查询） |
-| 资源占用与防 Swap | CPU `3.65%` · RSS `388.8 MiB` · Swap `0 kB` | cgroup v2 `memory.swap.max=0` / `swap.current=0` |
-| 实网 `SIGUSR1` 经 `SOCKS5` 热更新 | `9s` 完成，OxiDNS PID 全程不变 | `geoip.dat` SHA-256 命中跳过；`geosite.dat` 校验留 `.prev` 热重载清缓存 |
-| `v0.2.2` 只读预检与 `t=0` 状态 | `test --json` `7/7` PASS · `/data/rules` 零改动 | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` 与启动 `custom_files` |
-
-#### 容器压测基准（Linux ARM64，32 并发 UDP，217 万请求 0 错误）
-
-| 场景 | 中位 QPS | 中位 p50 | 中位 p99 | 错误数 |
-| --- | --- | --- | --- | --- |
-| 热缓存（`A`） | `96,131.1` | `0.208 ms` | `2.486 ms` | `0` |
-| 负缓存（`NXDOMAIN`） | `83,156.5` | — | — | `0` |
-| 拦截 `AAAA`（`NODATA` + `SOA`） | `95,082.8` | — | — | `0` |
-| 拦截 `HTTPS`（`NODATA` + `SOA`） | `84,269.3` | — | — | `0` |
 
 ---
 

@@ -33,8 +33,9 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 
 ## Table of Contents
 
+- [Performance & Live Production Soak](#performance--live-production-soak)
+- [SodaDNS vs Legacy PaoPaoDNS](#sodadns-vs-legacy-paopaodns)
 - [Architecture & Routing Order](#architecture--routing-order)
-- [Improvements over Legacy PaoPaoDNS](#improvements-over-legacy-paopaodns)
 - [Quick Start](#quick-start)
 - [Directory Layout & Custom Rules](#directory-layout--custom-rules)
 - [Environment Variable Reference](#environment-variable-reference)
@@ -42,8 +43,69 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 - [Migrating from Legacy PaoPaoDNS](#migrating-from-legacy-paopaodns)
 - [Troubleshooting & Runtime Notes](#troubleshooting--runtime-notes)
 - [CLI Reference](#cli-reference)
-- [Verification & Benchmarks](#verification--benchmarks)
+- [Verification & CI](#verification--ci)
 - [Contributing, Security & License](#contributing-security--license)
+
+---
+
+## Performance & Live Production Soak
+
+<p align="center">
+  <img alt="SodaDNS Measured Throughput and Live Production Soak Telemetry" src="docs/assets/performance-benchmarks.png" width="100%">
+</p>
+
+### Live High-Concurrency Production Soak (Linux amd64, behind AdGuardHome)
+
+2-hour continuous campus-scale live traffic running [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) (`network_mode: host`, loopback `API_ENABLE=yes` + Basic Auth, `SOCKS5`, `mem_limit: 8g`, `memswap_limit: 8g`, `MAX_TTL=600`, `LAZY_CACHE_TTL=300`, `SERVE_EXPIRED_TTL=86400`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`):
+
+| Metric | Observed Result | Notes |
+| --- | --- | --- |
+| Live query volume (2h) | `424,793` SodaDNS / `1,857,471` frontend | `0.015%` errors (`63` upstream blackhole timeouts), `0` `ERROR` logs |
+| `cache_main` & `lazy_refresh` | `80.17%` hit (`5,828` entries) / `100.00%` refresh | `271,362 / 271,362` background refreshes succeeded (`failed=0`) |
+| `forward_unbound` / `forward_overseas` | `99.97%` (`13.29 ms` avg) / `99.96%` (`139.8 ms` avg) | Local root recursion + `SOCKS5` encrypted DoH |
+| Expired-repeat `A` latency (`p50`) | `1.03 ms` (`p95 25.07 ms`, `max 49.16 ms`) | Down `58x` from `59.45 ms` at legacy `1200 ms` (`>10M` cumulative queries) |
+| Resource footprint & swap | `3.65%` CPU · `388.8 MiB` RSS · `0 kB` swap | `memory.swap.max=0` / `swap.current=0` even under heavy host swap |
+| Live `SIGUSR1` `.dat` update via `SOCKS5` | `9s` total, zero OxiDNS PID change | `geoip.dat` SHA-256 skip; `geosite.dat` `.sha256sum` + `export-dat` + `.prev` + reload |
+| `v0.2.2` read-only preflight & `t=0` status | `7/7` `test --json` PASS · `0` `/data/rules` mutations | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` + `t=0` `custom_files` |
+
+### Container & Loopback Throughput Benchmarks (`sodadns bench`)
+
+#### Linux ARM64 Container (campus preset, 32 concurrent UDP workers, 3 runs x 2s, `2.17M` queries, `0` errors)
+
+| Workload | Median QPS | Median p50 | Median p99 | Errors |
+| --- | --- | --- | --- | --- |
+| Warm cache (`A`) | `96,131.1` | `0.208 ms` | `2.486 ms` | `0` |
+| Blocked `AAAA` (`NODATA` + RFC 2308 `SOA`) | `95,082.8` | — | — | `0` |
+| Blocked `HTTPS` (`NODATA` + RFC 2308 `SOA`) | `84,269.3` | — | — | `0` |
+| Negative cache (`NXDOMAIN`) | `83,156.5` | — | — | `0` |
+
+#### macOS Apple Silicon Loopback (Apple M1 Max, 32 concurrent UDP workers, 5 runs x 2s)
+
+| Workload | Median QPS | Range across 5 runs | Median p50 | Median p95 | Median p99 | Errors |
+| --- | --- | --- | --- | --- | --- | --- |
+| Warm cache (`A`) | `59,796.2` | `58,179.4` – `62,174.4` | `0.506 ms` | `0.740 ms` | `0.945 ms` | `0 / 600,339` |
+| Negative cache (`NXDOMAIN`) | `62,382.9` | `58,818.0` – `65,545.9` | `0.494 ms` | `0.726 ms` | `0.892 ms` | `0 / 620,087` |
+| Blocked `AAAA` (`NODATA`) | `59,311.7` | `58,314.7` – `61,146.0` | `0.511 ms` | `0.742 ms` | `0.963 ms` | `0 / 595,745` |
+
+---
+
+## SodaDNS vs Legacy PaoPaoDNS
+
+<p align="center">
+  <img alt="Architecture Evolution: Legacy PaoPaoDNS vs SodaDNS" src="docs/assets/vs-paopaodns.png" width="100%">
+</p>
+
+| Area | Legacy `kkkgo/PaoPaoDNS` (`2024-08-28`) | SodaDNS `v0.2.2` (`github.com/bbingz/sodadns`) |
+| --- | --- | --- |
+| Runtime processes | 5+ processes (`mosdns`, 2x `unbound`, 2x `dnscrypt-proxy`, optional `redis`) | **2 DNS processes** (`OxiDNS` Rust + `Unbound` C) supervised by 1 zero-dependency Go binary (`-60%` runtime stack) |
+| Negative caching | `check_cache` skips cached `NXDOMAIN` / `NODATA`, causing up to **3x upstream amplification** | `short_circuit: true` + `cache_negative: true` + synthetic RFC 2308 `SOA` -> **0x amplification** (`83.2k–95.1k QPS`) |
+| Expired-cache latency | No native `SERVE_EXPIRED_CLIENT_TIMEOUT=0` + `lazy_refresh` coordination | Native `SERVE_EXPIRED_CLIENT_TIMEOUT=0` + `lazy_refresh` -> **`1.03 ms` expired-repeat `p50`** (`58x` faster than `1200 ms`) |
+| Split-horizon privacy | Non-`A`/`AAAA` queries and negative replies can leak overseas | `local_domains` (all RFC1918/CGNAT/ULA/link-local reverse zones + auto-extracted `unbound_custom.conf` zones), `NXDOMAIN`, and `NODATA` stay strictly local; `geoip_cn` checks `["cn"]` only |
+| Fallback resilience | Forward timeout aborts the sequence or fails open | OxiDNS `fallback` wraps Unbound paths (`fallback_unclassified`, `fallback_non_a_aaaa`, `fallback_cn`) so stalled Unbound fails over cleanly |
+| Security posture | Runs as `root` open resolver in host network with unauthenticated API | Non-root `10001:10001`, `cap_drop: ALL` + `NET_BIND_SERVICE`, private/loopback `ALLOW_CLIENTS` default, Basic Auth on non-loopback API, redacted errors |
+| Resource & swap sizing | `ulimit -SHn 1048576` fails silently; concurrency divided twice; no cgroup v2 swap cap | Reads real `RLIMIT_NOFILE` + cgroup v1/v2 CPU/RAM once; campus preset sets `memswap_limit: 8g` (`VmSwap=0 kB`) |
+| Hot-reload, rules & LKG | Upgrades can wipe `/data/*`; `watch_list.sh` kills `mosdns`; corrupt `.dat` crash-loops | Strictly read-only `/data:ro` `render --validate`; `/data/custom/*` never overwritten; loopback dry-run + `.dat.prev` + `UPDATE_JITTER` + `/data/.sodadns-lkg/custom/` reboot fallback |
+| Process supervision & telemetry | `tail -f /dev/null` hides dead child processes; no structured health CLI | Offline `localhost. A` readiness gate, sibling crash teardown, ordered `SIGTERM`, boot-time `t=0` `status.json` (`sodadns status --json`), and `sodadns test --json` |
 
 ---
 
@@ -71,21 +133,6 @@ Every `/data/custom/*` edit and GeoIP/GeoSite rule mirror update passes through 
 <p align="center">
   <img alt="SodaDNS Deterministic Validation Guardrail and Safe Reload Loop" src="docs/assets/guardrail-hot-reload.png" width="100%">
 </p>
-
----
-
-## Improvements over Legacy PaoPaoDNS
-
-| Area | Legacy `kkkgo/PaoPaoDNS` (`2024-08-28`) | SodaDNS (`github.com/bbingz/sodadns`) |
-| --- | --- | --- |
-| Runtime processes | 5 processes (`mosdns`, 2x `unbound`, 2x `dnscrypt-proxy`, `redis`) | 2 DNS processes (`oxidns` + `unbound`) supervised by `sodadns` |
-| Negative caching | `check_cache` skips cached `NXDOMAIN` and `NODATA`, amplifying to 3 upstream calls | OxiDNS `cache` with `short_circuit: true` and `cache_negative: true` serves cached negative replies in sub-millisecond time with zero upstream amplification |
-| Split-horizon privacy and routing | Non-A/AAAA queries and negative replies can leak across pipelines | `local_domains`, `force_*`, and `geosite_*` evaluate before qtype routing; intranet zones, local `NXDOMAIN`, and `NODATA` never leak overseas |
-| Fallback resilience | Forward timeout aborts the sequence or fails open | OxiDNS `fallback` wraps Unbound paths (`fallback_unclassified`, `fallback_non_a_aaaa`, `fallback_cn`) so stalled or unreachable Unbound fails over cleanly |
-| Security posture | Runs as root in host network with an open resolver and unauthenticated API | Non-root `sodadns` (`10001:10001`) with `cap_drop: ALL` and `NET_BIND_SERVICE` only; private/loopback `ALLOW_CLIENTS` default; non-loopback `API_LISTEN` requires Basic Auth |
-| FD and thread sizing | `ulimit -SHn 1048576` fails silently under lower hard limits; concurrency divided by threads twice | Inspects real `RLIMIT_NOFILE`, Linux cgroup v1/v2 CPU quota, and cgroup memory limits; computes Unbound FD budgets once |
-| Persistence, hot-reload, and healing | Upgrades can wipe `/data/*`; `watch_list.sh` kills `mosdns` on edit; corrupt `.dat` files crash-loop | `/data/custom` is user-owned and never overwritten; `WATCH_CUSTOM=yes` stages & dry-run validates edits before promoting and falls back to `/data/.sodadns-lkg/custom/` on reboot; corrupt `.dat` files auto-heal individually |
-| Process supervision | `tail -f /dev/null` hides dead child processes | `sodadns run` verifies offline `localhost. A` Unbound readiness, tears down siblings on crash, sets Linux `Pdeathsig` on Unbound, and performs ordered `SIGTERM` shutdown |
 
 ---
 
@@ -220,7 +267,7 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 | `DNSPORT` | `53` | Frontend UDP and TCP listen port. |
 | `LISTEN_ADDR` | empty (`:53`) | Optional IP literal or comma-separated IP list to bind (e.g. `127.0.0.1`, `127.0.0.1,192.168.1.2`, or `192.168.1.2,fd00::2`; deduplicated in order; cannot combine `0.0.0.0` or `::` with additional addresses). `sodadns test` and `sodadns bench` default to the first configured address. |
 | `UNBOUND_PORT` | `5301` | Internal loopback UDP/TCP port for Unbound (must differ from `DNSPORT`). |
-| `ALLOW_CLIENTS` | `127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10` | Comma-separated client IPs or CIDRs allowed to query SodaDNS (all others receive `REFUSED`). Set `any` or `all` to disable the ACL. Loopback (`127.0.0.0/8`, `::1/128`) and the bound `LISTEN_ADDR` address(es) remain permitted solely for `localhost. A` container healthchecks and readiness probes. |
+| `ALLOW_CLIENTS` | Loopback & private CIDRs | Comma-separated client IPs or CIDRs allowed to query SodaDNS (all others receive `REFUSED`). Default list: `127.0.0.0/8`, `::1/128`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fe80::/10`. Set `any` or `all` to disable the ACL. Loopback and bound `LISTEN_ADDR` address(es) remain permitted solely for `localhost. A` container healthchecks and readiness probes. |
 
 ### Split-Horizon, IPv6 & Upstream Routing
 
@@ -228,18 +275,24 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 | --- | --- | --- |
 | `CNAUTO` | `yes` | Enable China split-horizon routing. Set `no` for pure local recursion. |
 | `CNFALL` | `no` | Fall back to `CN_FALLBACK_UPSTREAMS` when Unbound times out on CN domains (also on `SERVFAIL` when `DNSSEC=no`; legacy PaoPaoDNS defaulted this to `yes`). |
-| `CN_FALLBACK_UPSTREAMS` | `223.5.5.5,119.29.29.29` | Comma-separated fallback servers used only when `CNFALL=yes`. |
+| `CN_FALLBACK_UPSTREAMS` | `223.5.5.5`, `119.29.29.29` | Comma-separated fallback servers used only when `CNFALL=yes`. |
 | `IPV6` | `no` | Client `AAAA` policy: `no` (empty `NOERROR` for `AAAA`), `yes` (full dual-stack), `cn_only` (suppress overseas `AAAA`), `cn_prefer_v4` (legacy alias `yes_only6`; keep CN `AAAA`, prefer IPv4 overseas while preserving IPv6-only domains), or `prefer_v4` (legacy alias `only6`; prefer IPv4 globally while preserving IPv6-only domains). |
 | `UNBOUND_IPV6` | `no` | Allow Unbound outbound IPv6 recursion (`do-ip6: yes`). Decoupled from `IPV6` so hosts without global IPv6 egress avoid IPv6 NS glue stalls. |
 | `BLOCK_HTTPS` | `yes` | Return empty `NOERROR` (with a synthetic RFC 2308 SOA when `NEG_CACHE_TTL > 0`) for `SVCB` (64) and `HTTPS` (65) queries. |
 | `SOCKS5` | empty | Optional SOCKS5 proxy for overseas DoH/DoT and rule downloads. Accepts `host:port`, `user:pass@host:port`, `socks5://...`, or legacy `@host:port`. |
-| `OVERSEAS_UPSTREAMS` | `https://cloudflare-dns.com/dns-query@1.1.1.1`, `https://dns.google/dns-query@8.8.8.8`, `https://unfiltered.adguard-dns.com/dns-query@94.140.14.140` | Comma-separated `addr[@dial_ip]` list (`scheme://host[:port]@IP` pins `dial_addr` to `IP`; DNS upstreams do not support URL userinfo auth). When `SOCKS5` is set, UDP/QUIC (`udp://`, `quic://`, `doq://`, `h3://`) and schemeless upstreams are rejected so traffic uses explicit TCP-based schemes (`https://`, `doh://`, `tls://`, `tcp://`, `tcp+pipeline://`). |
+| `OVERSEAS_UPSTREAMS` | Cloudflare, Google & AdGuard pinned DoH | Comma-separated `addr[@dial_ip]` list (`scheme://host[:port]@IP` pins `dial_addr` to `IP`; DNS upstreams do not support URL userinfo auth). Defaults: Cloudflare (`1.1.1.1`), Google (`8.8.8.8`), and AdGuard (`94.140.14.140`) DoH (exact URLs below). When `SOCKS5` is set, UDP/QUIC (`udp://`, `quic://`, `doq://`, `h3://`) and schemeless upstreams are rejected so traffic uses explicit TCP-based schemes (`https://`, `doh://`, `tls://`, `tcp://`, `tcp+pipeline://`). |
 | `DNSSEC` | `no` | Enable Unbound DNSSEC validation (`validator iterator` + `auto-trust-anchor-file` seeded from baked `root.key` or bootstrapped via `unbound-anchor`). Validates the Unbound path only and fails closed on Unbound `SERVFAIL` across CN, non-A/AAAA, and unclassified paths; when `CNFALL=yes` and `CNAUTO=yes`, `sodadns` warns that slow cold validations may race `CN_FALLBACK_UPSTREAMS` (set `CNFALL=no` when strict DNSSEC validation is required). |
 | `UPDATE` | `weekly` | Go-supervised verified GeoIP/GeoSite update schedule at `04:15` in `TZ` (plus deterministic per-host `UPDATE_JITTER`): `no`, `daily`, `weekly` (Wednesday), or `monthly` (1st of month). Downloads into a temp dir under `RUN_DIR` (through `SOCKS5` when set, rejecting `https` -> `http` redirect downgrades), verifies companion `.sha256sum` (failing closed on mismatch, malformed `200`, oversized body, non-404/410 HTTP error, or network error), validates via `oxidns export-dat`, backs up `.dat.prev` before atomic promotion, reloads affected OxiDNS providers and flushes active caches (rolling back `.dat.prev` on reload/restart failure; when `UPDATE != no`, retries failed updates at `+15m` and `+60m`). Send `SIGUSR1` to `sodadns` (`docker kill -s USR1 sodadns`) to trigger a verified update on demand even when `UPDATE=no`. |
 | `UPDATE_JITTER` | `30m` | Deterministic per-hostname stagger (`0` to `6h`; `0` or `0s` disables) added to the `04:15` scheduled rule-update window so HA nodes do not download and reload simultaneously. |
 | `RULES_REQUIRE_CHECKSUM` | `no` | Require companion `.sha256sum` sidecars for rule updates. When `yes`, missing `HTTP 404`/`410` checksum files also fail closed instead of falling back to `oxidns export-dat` verification alone. |
-| `GEOIP_URL` | `https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat` | Custom `http://` or `https://` mirror URL for `geoip.dat` (companion `<url>.sha256sum` is verified when served; secret path/query/userinfo tokens are redacted in errors and logs). |
-| `GEOSITE_URL` | `https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat` | Custom `http://` or `https://` mirror URL for `geosite.dat` (companion `<url>.sha256sum` is verified when served; secret path/query/userinfo tokens are redacted in errors and logs). |
+| `GEOIP_URL` | [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest) (`geoip.dat`) | Custom `http://` or `https://` mirror URL for `geoip.dat` (companion `<url>.sha256sum` is verified when served; secret path/query/userinfo tokens are redacted in errors and logs). |
+| `GEOSITE_URL` | [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest) (`geosite.dat`) | Custom `http://` or `https://` mirror URL for `geosite.dat` (companion `<url>.sha256sum` is verified when served; secret path/query/userinfo tokens are redacted in errors and logs). |
+
+Default `OVERSEAS_UPSTREAMS` endpoints:
+
+```text
+https://cloudflare-dns.com/dns-query@1.1.1.1,https://dns.google/dns-query@8.8.8.8,https://unfiltered.adguard-dns.com/dns-query@94.140.14.140
+```
 
 ### Custom Forwarding & Rule Files
 
@@ -281,8 +334,8 @@ All boolean values accept `yes`/`no`, `true`/`false`, `1`/`0`, or `on`/`off`. In
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `UNBOUND_THREADS` / `UNBOUND_OUTGOING_RANGE` / `UNBOUND_NUM_QUERIES` | `0` (auto) | Optional explicit overrides for Unbound concurrency sizing. Auto thread sizing is bounded by `RLIMIT_NOFILE`; explicit overrides scale per-thread FD budgets to available `RLIMIT_NOFILE`. |
-| `DATA_DIR` / `RUN_DIR` / `DEFAULTS_DIR` / `WEBUI_DIR` / `*_BIN` | image defaults | Optional runtime path and binary overrides for non-container or custom deployments (`UNBOUND_BIN`, `UNBOUND_CHECK_BIN`, `UNBOUND_ANCHOR_BIN`, `OXIDNS_BIN`). `DATA_DIR` and `RUN_DIR` must be disjoint. |
+| `UNBOUND_THREADS`<br>`UNBOUND_OUTGOING_RANGE`<br>`UNBOUND_NUM_QUERIES` | `0` (auto) | Optional explicit overrides for Unbound concurrency sizing. Auto thread sizing is bounded by `RLIMIT_NOFILE`; explicit overrides scale per-thread FD budgets to available `RLIMIT_NOFILE`. |
+| `DATA_DIR`, `RUN_DIR`<br>`DEFAULTS_DIR`, `WEBUI_DIR`<br>`*_BIN` | image defaults | Optional runtime path and binary overrides for non-container or custom deployments (`UNBOUND_BIN`, `UNBOUND_CHECK_BIN`, `UNBOUND_ANCHOR_BIN`, `OXIDNS_BIN`). `DATA_DIR` and `RUN_DIR` must be disjoint. |
 
 ---
 
@@ -340,8 +393,8 @@ Legacy `kkkgo/PaoPaoDNS` stored user files directly under `/data/`. SodaDNS keep
 
 | Legacy `/data` file | SodaDNS `/data/custom` destination |
 | --- | --- |
-| `/data/force_cn_list.txt`, `/data/force_recurse_list.txt` | `/data/custom/force_cn.txt` |
-| `/data/force_nocn_list.txt`, `/data/force_dnscrypt_list.txt` | `/data/custom/force_nocn.txt` |
+| `/data/force_cn_list.txt`<br>`/data/force_recurse_list.txt` | `/data/custom/force_cn.txt` |
+| `/data/force_nocn_list.txt`<br>`/data/force_dnscrypt_list.txt` | `/data/custom/force_nocn.txt` |
 | `/data/force_forward_list.txt` | `/data/custom/force_forward.txt` (with `CUSTOM_FORWARD`) |
 | `/data/force_ttl_rules.txt` | `/data/custom/force_ttl_rules.txt` (supports `@server`, `@@IP`/`@@@IP`, `@@target`/`@@@target`, glob wildcards, and `RULES_TTL`) |
 | `/data/hosts.txt` (or custom hosts file) | `/data/custom/hosts.txt` (with `USE_HOSTS=yes`) |
@@ -357,10 +410,10 @@ Legacy `kkkgo/PaoPaoDNS` stored user files directly under `/data/`. SodaDNS keep
 | `CNFALL` | Default changed from `yes` to `no`; set `CNFALL=yes` explicitly if you want public CN fallback |
 | `SOCKS5=@host:port` | Supported directly (`SOCKS5=socks5://host:port` preferred) |
 | `IPV6=yes_only6` / `IPV6=only6` | Supported directly (`cn_prefer_v4` / `prefer_v4` preferred; legacy `IPV6=raw` fails fast) |
-| `CUSTOM_FORWARD`, `CUSTOM_FORWARD_TTL`, `AUTO_FORWARD` | Supported directly (uses `/data/custom/force_forward.txt` with non-lazy, non-persisted caching) |
+| `CUSTOM_FORWARD`<br>`CUSTOM_FORWARD_TTL`<br>`AUTO_FORWARD` | Supported directly (uses `/data/custom/force_forward.txt` with non-lazy, non-persisted caching) |
 | `RULES_TTL` | Applies fixed TTL (`fix:`) to `/data/custom/force_ttl_rules.txt` forwards and static IP overrides (legacy used a `0-N` cap) |
 | `EXPIRED_FLUSH` | `SERVE_EXPIRED_TTL` and `LAZY_CACHE_TTL` |
-| `USE_MARK_DATA`, `CN_TRACKER`, `SHUFFLE`, `DNS_SERVERNAME`, `AUTO_FORWARD_CHECK`, `HTTP_FILE`, `SAFEMODE`, `ADDINFO`, `DEVLOG` | Removed (managed natively by OxiDNS or not applicable; `sodadns` warns when set) |
+| `USE_MARK_DATA`, `CN_TRACKER`<br>`SHUFFLE`, `DNS_SERVERNAME`<br>`AUTO_FORWARD_CHECK`, `HTTP_FILE`<br>`SAFEMODE`, `ADDINFO`, `DEVLOG` | Removed (managed natively by OxiDNS or not applicable; `sodadns` warns when set) |
 
 ---
 
@@ -406,7 +459,7 @@ sudo systemctl restart systemd-resolved
 
 ---
 
-## Verification & Benchmarks
+## Verification & CI
 
 Run the full local CI gate (zero Docker required — `gofmt`, native + `linux/amd64` `go vet`, `go test -race`, `shellcheck`, YAML syntax, `actionlint`, and repo hygiene):
 
@@ -419,47 +472,6 @@ Run the 24-stage live end-to-end verification suite against real Unbound and Oxi
 ```sh
 ./scripts/live-e2e.sh
 ```
-
-### Measured Performance
-
-<p align="center">
-  <img alt="SodaDNS Measured Throughput and Live Production Soak Telemetry" src="docs/assets/performance-benchmarks.png" width="100%">
-</p>
-
-#### Live High-Concurrency Production Soak (Linux amd64, behind AdGuardHome)
-
-2-hour continuous campus-scale live traffic running `deploy/docker-compose.campus.yaml` (`network_mode: host`, loopback `API_ENABLE=yes` + Basic Auth, `SOCKS5`, `mem_limit: 8g`, `memswap_limit: 8g`, `MAX_TTL=600`, `LAZY_CACHE_TTL=300`, `SERVE_EXPIRED_TTL=86400`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`):
-
-| Metric | Observed Result | Notes |
-| --- | --- | --- |
-| Live query volume (2h) | `424,793` SodaDNS / `1,857,471` frontend | `0.015%` errors (`63` upstream blackhole timeouts), `0` `ERROR` logs |
-| `cache_main` & `lazy_refresh` | `80.17%` hit (`5,828` entries) / `100.00%` refresh | `271,362 / 271,362` background refreshes succeeded (`failed=0`) |
-| `forward_unbound` / `forward_overseas` | `99.97%` (`13.29 ms` avg) / `99.96%` (`139.8 ms` avg) | Local root recursion + `SOCKS5` encrypted DoH |
-| Expired-repeat `A` latency (`p50`) | `1.03 ms` (`p95 25.07 ms`, `max 49.16 ms`) | Down `58x` from `59.45 ms` at legacy `1200 ms` (`>10M` cumulative queries) |
-| Resource footprint & swap | `3.65%` CPU · `388.8 MiB` RSS · `0 kB` swap | `memory.swap.max=0` / `swap.current=0` even under heavy host swap |
-| Live `SIGUSR1` `.dat` update via `SOCKS5` | `9s` total, zero OxiDNS PID change | `geoip.dat` SHA-256 skip; `geosite.dat` `.sha256sum` + `export-dat` + `.prev` + reload |
-| `v0.2.2` read-only preflight & `t=0` status | `7/7` `test --json` PASS · `0` `/data/rules` mutations | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` + `t=0` `custom_files` |
-
-#### Linux ARM64 Container (production campus preset, 32 concurrent UDP workers, 3 runs x 2s)
-
-Alpine 3.22 container (`--cap-drop=ALL --cap-add=NET_BIND_SERVICE`, non-root `sodadns`, real `geoip.dat` / `geosite.dat`, `sodadns bench`, `2.17M` total queries, `0` errors):
-
-| Workload | Median QPS | Median p50 | Median p99 | Errors |
-| --- | --- | --- | --- | --- |
-| Warm cache (`A`) | `96,131.1` | `0.208 ms` | `2.486 ms` | `0` |
-| Negative cache (`NXDOMAIN`) | `83,156.5` | — | — | `0` |
-| Blocked `AAAA` (`NODATA` + RFC 2308 `SOA`) | `95,082.8` | — | — | `0` |
-| Blocked `HTTPS` (`NODATA` + RFC 2308 `SOA`) | `84,269.3` | — | — | `0` |
-
-#### macOS Apple Silicon Loopback (Apple M1 Max, 32 concurrent UDP workers, 5 runs x 2s)
-
-Unbound `1.26.2`, OxiDNS `v1.7.1`, `sodadns bench` against `127.0.0.1` with real `geoip.dat` and `geosite.dat` loaded:
-
-| Workload | Median QPS | Range across 5 runs | Median p50 | Median p95 | Median p99 | Errors |
-| --- | --- | --- | --- | --- | --- | --- |
-| Warm cache (`A`) | `59,796.2` | `58,179.4` – `62,174.4` | `0.506 ms` | `0.740 ms` | `0.945 ms` | `0 / 600,339` |
-| Negative cache (`NXDOMAIN`) | `62,382.9` | `58,818.0` – `65,545.9` | `0.494 ms` | `0.726 ms` | `0.892 ms` | `0 / 620,087` |
-| Blocked `AAAA` (`NODATA`) | `59,311.7` | `58,314.7` – `61,146.0` | `0.511 ms` | `0.742 ms` | `0.963 ms` | `0 / 595,745` |
 
 ---
 

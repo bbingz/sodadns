@@ -9,8 +9,9 @@ All notable changes to SodaDNS are documented in reverse chronological order.
     - Split-horizon data plane (`docs/assets/architecture-split-horizon.{svg,png}`, `docs/assets/architecture-split-horizon.zh-CN.{svg,png}`)
     - Deterministic validation guardrail & safe hot-reload / LKG recovery loop (`docs/assets/guardrail-hot-reload.{svg,png}`, `docs/assets/guardrail-hot-reload.zh-CN.{svg,png}`)
     - Measured container throughput & live production soak telemetry (`docs/assets/performance-benchmarks.{svg,png}`, `docs/assets/performance-benchmarks.zh-CN.{svg,png}`)
-- **Documentation & Data Refresh (`README.md`, `README.zh-CN.md`, `MEMO.md`)**:
-  - Added live GitHub Release and CI badges and updated hero copy and Highlights to reflect `v0.2.2` capabilities (strictly read-only `/data:ro` `render --validate`, Go-supervised verified `.dat` updates with `UPDATE_JITTER`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`, cgroup v2 `memswap_limit`, and boot-time `status.json`).
+    - Architecture evolution vs legacy `kkkgo/PaoPaoDNS` (`docs/assets/vs-paopaodns.{svg,png}`, `docs/assets/vs-paopaodns.zh-CN.{svg,png}`)
+- **Documentation, Layout & Data Refresh (`README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Added live GitHub Release and CI badges, updated hero copy and Highlights to reflect `v0.2.2` capabilities, promoted `Performance & Live Production Soak` and `SodaDNS vs Legacy PaoPaoDNS` (with visual comparison card) to the top of both READMEs, and broke long unbreakable inline code spans in Markdown tables (`ALLOW_CLIENTS`, `OVERSEAS_UPSTREAMS`, `GEOIP_URL`/`GEOSITE_URL`, multi-variable cells) to eliminate horizontal table scrolling on GitHub.
   - Replaced ASCII architecture art with embedded PNG diagrams, added the Deterministic Validation Guardrail subsection, and added sanitized 2-hour high-concurrency production soak metrics (424,793 SodaDNS / 1,857,471 frontend queries, `100.00%` `lazy_refresh`, `99.97%` Unbound, `99.96%` SOCKS5 overseas DoH, `58x` expired-repeat `p50` reduction `59.45 ms -> 1.03 ms`, `388.8 MiB` RSS / `0 kB` swap).
 - **Verification Evidence**:
   - `CHECKS_RUN`: `rsvg-convert` XML/render validation and visual PNG inspection of all 6 diagrams; Markdown links, anchors, image paths, and GitHub templates check PASS; `HYGIENE_CHECK_HISTORY=1` personal-path hygiene check PASS.
