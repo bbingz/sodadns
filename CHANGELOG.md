@@ -2,6 +2,13 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-07 (Align SOCKS5_FALLBACK data-plane failover documentation with OxiDNS v1.7.1 pool retry behavior)
+
+- **Documentation & Compose Comment Alignment (`README.md`, `README.zh-CN.md`, `deploy/docker-compose.campus.yaml`, `MEMO.md`)**:
+  - Corrected `SOCKS5_FALLBACK` data-plane wording following two-node live `v0.2.4` failover drill feedback and upstream `svenshi/oxidns` `v1.7.1` source verification (`src/infra/network/upstream/pool/pipeline.rs:242-248` and `src/infra/network/upstream/pool/reuse.rs:259-265`).
+  - Clarified that while mid-flight errors on an already-open pooled connection fail over immediately, on an empty connection pool OxiDNS `v1.7.1` retries dial failures (including TCP `ECONNREFUSED`) every `10ms` (`POOL_RETRY_BACKOFF`) until `QUERY_TIMEOUT` expires; consequently both a refused/down primary and a blackholed primary hedge to `forward_overseas_backup` after `FallbackThresholdMs` (`1500ms` at default `QUERY_TIMEOUT=3s`) and cancel the primary before timeout (leaving primary error counters at `0`). Rule updates (`rules_updater`) continue to fail over immediately on `ECONNREFUSED` with a 15s shared handshake cap on blackholes and per-`runOnce` stickiness.
+  - No Go code, config rendering, or runtime behavior changed.
+
 ## 2026-12-07 (Native SOCKS5 primary/backup failover via SOCKS5_FALLBACK, Closes #21)
 
 - **Configuration, Validation & Redaction (`internal/config/config.go`, `internal/config/config_test.go`)**:
@@ -10,7 +17,7 @@ All notable changes to SodaDNS are documented in reverse chronological order.
   - Added `Config.EffectiveSOCKS5Fallback()` (comparing full normalized strings including credentials) and a `DetectConfigWarnings` warning when `SOCKS5_FALLBACK` duplicates `SOCKS5` (ignoring the duplicate without crash-looping and without printing either proxy value).
 - **OxiDNS Data-Plane Hedged Failover (`internal/render/oxidns.go`, `internal/render/render_test.go`)**:
   - When `EffectiveSOCKS5Fallback()` is non-empty, renders `network.outbound.profiles.overseas_proxy_backup`, `forward_overseas_backup`, and `fallback_overseas` (`primary: forward_overseas`, `secondary: forward_overseas_backup`, `threshold: FallbackThresholdMs(cfg.QueryTimeout)`), and routes both `prefer_ipv4_overseas` (`probe_executor`) and `resolve_overseas` through `fallback_overseas`.
-  - Proxy crashes / TCP refusals fail over immediately via `PrimaryState::Failed`; a silently blackholed primary hedges to backup after `FallbackThresholdMs` (documented as hedged failover without circuit breaking).
+  - Mid-flight errors on an already-open connection fail over immediately via `PrimaryState::Failed`; on an empty pool OxiDNS v1.7.1's `PipelinePool`/`ReusePool` retries failed dials (including `ECONNREFUSED`) every `10ms` until `QUERY_TIMEOUT`, so both refused/down and blackholed primaries hedge to backup after `FallbackThresholdMs` without circuit breaking.
 - **Rule Updater Request-Level Failover (`internal/supervisor/rules_updater.go`, `internal/supervisor/rules_updater_test.go`)**:
   - Added secondary `http.Client` for `SOCKS5_FALLBACK` (closing idle connections on both transports on exit), lowered `socks5DialTimeout` to `15s`, and bounded combined TCP connect + SOCKS5 handshake in `dialSOCKS5Context` to one shared deadline `min(ctx deadline, now + dialTimeout)` so a stalling blackhole proxy cannot burn the 60s download budget.
   - Added `errRedirectPolicy` sentinel, `retryableTransferError`, and `trackingWriter` so only network/proxy/stream-read errors trigger backup retry (never parent cancellation, local staging write errors, HTTP status errors, SHA-256 mismatch, size limits, or redirect security errors), with per-`runOnce` stickiness, fresh per-attempt timeouts, and `primary:` / `backup:` labeled redacted error reporting.

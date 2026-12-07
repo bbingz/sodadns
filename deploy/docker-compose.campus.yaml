@@ -64,7 +64,7 @@ services:
       API_PASS: "${API_PASS:-}"
       SOCKS5: "${SOCKS5:-}"
       # Optional backup SOCKS5 proxy for cross-node HA (requires SOCKS5).
-      # Data plane uses OxiDNS hedged fallback (instant failover on proxy error/RST; hedges after FallbackThresholdMs on silent blackhole).
+      # Data plane uses OxiDNS hedged fallback (hedges after FallbackThresholdMs when primary pool is empty/refused or blackholed; instant only on mid-flight error of an open conn).
       # Rule updates retry via SOCKS5_FALLBACK on proxy transfer failure (sticky for the rest of that update cycle).
       SOCKS5_FALLBACK: "${SOCKS5_FALLBACK:-}"
       # Client CIDR allowlist for DNS queries.
