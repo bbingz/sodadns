@@ -25,8 +25,9 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 - **Two-process Rust + C runtime, stdlib-only Go controller**: `oxidns` + `unbound` supervised by a single zero-dependency Go binary (`sodadns`), shipping as a ~70 MB multi-arch (`linux/amd64`, `linux/arm64`) Alpine 3.22 image with SBOM and provenance attestations.
 - **Proven throughput & low tail latency**: `96.1k QPS` (`p50 0.208 ms`) in container benchmarks with zero errors, and `0.69 ms` overnight wake `p50` (`100% <= 45 ms`) / `1.05 ms` peak expired-repeat `p50` (`56x` lower than legacy `1200 ms`) across `16.5h` (`15.44M` frontend / `6.25M` SodaDNS queries) with `99.9998%` `lazy_refresh` success, flat `476 MiB` peak RSS (zero leak), and zero external probe failures (`SERVE_EXPIRED_CLIENT_TIMEOUT=0`).
 - **Privacy-preserving split-horizon routing**: Local domains (`*.lan`, `*.local`, `home.arpa`, `invalid`, `internal`, complete RFC1918, CGNAT `100.64.0.0/10`, loopback, link-local, and ULA reverse zones, plus `unbound_custom.conf` zones, authoritative `local-zone`s, and `local-data` overrides), optional `PTR_LOCAL_ONLY=yes` for public reverse lookups, local `NXDOMAIN`, and local `NODATA` stay strictly local and never leak overseas. `geoip_cn` checks strictly `["cn"]` (never `"private"`) to defeat private-IP poisoning.
+- **Native lock-free SOCKS5 active circuit breaker (`SOCKS5_FALLBACK`)**: Cross-node primary/backup SOCKS5 HA for overseas DoH/DoT and rule updates with zero external proxy load balancer and full credential redaction (including passwords containing `@`, `:`, `/`, and `,`). With `API_ENABLE=yes`, `sodadns` probes primary via lightweight RFC 1928/1929 handshake (`5s` interval, zero external traffic) and toggles OxiDNS's lock-free `socks5_use_backup` matcher (`AtomicU8` store — zero `/api/reload`, zero cache flush, zero Go data-plane proxy), cutting tripped backup cold latency **`22.4x`** (`1572 ms -> 70.3 ms` in live production drill) while surviving `/api/reload` and in-place `/api/restart` and auto-recovering after `3` healthy probes (`15s` hysteresis).
 - **Deterministic validation guardrail & LKG self-healing**: `/data/custom/*` is never overwritten. `sodadns render --validate` runs strictly read-only on both `DATA_DIR` and `RUN_DIR` (safe for `/data:ro` pre-upgrade checks). Live edits (`WATCH_CUSTOM=yes` or `SIGHUP`) and Go-supervised rule updates (`UPDATE` with per-host `UPDATE_JITTER`, or `SIGUSR1`) stage into isolated temp dirs, verify via `unbound-checkconf`, `oxidns check`, `.sha256sum` + `oxidns export-dat`, and an ephemeral loopback `oxidns start` probe before atomic promotion under `apiMu`, rolling back `.prev` on failure and falling back to `/data/.sodadns-lkg/custom/` on reboot.
-- **Hardened & HA-ready by default**: Non-root `sodadns` (`10001:10001`) with `cap_drop: [ALL]` and `cap_add: [NET_BIND_SERVICE]`; private/loopback `ALLOW_CLIENTS` default (`REFUSED` otherwise); comma-separated multi-address `LISTEN_ADDR`; mandatory HTTP Basic Auth for non-loopback `API_LISTEN`; redacted error logs; boot-time zero-idle-write `${RUN_DIR}/status.json` (`sodadns status --json`) and `sodadns test --json`.
+- **Hardened & HA-ready by default**: Non-root `sodadns` (`10001:10001`) with `cap_drop: [ALL]` and `cap_add: [NET_BIND_SERVICE]`; private/loopback `ALLOW_CLIENTS` default (`REFUSED` otherwise); comma-separated multi-address `LISTEN_ADDR`; mandatory HTTP Basic Auth for non-loopback `API_LISTEN`; redacted error logs; boot-time zero-idle-write `${RUN_DIR}/status.json` (`sodadns status --json`, including live `swap_current_bytes` and `socks5_active`) and `sodadns test --json`.
 - **Resource-aware auto-sizing**: Reads real `RLIMIT_NOFILE` and Linux cgroup v1/v2 CPU/memory limits to tune Unbound threads, slabs, TCP concurrency, `stream-wait-size`, and OxiDNS cache capacity automatically.
 
 ---
@@ -68,6 +69,18 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 | Resource footprint & status churn | `4.80%` CPU (peak `9.24%`) · `286.5 MiB` RSS | `mem_peak` flat at `476.4 MiB` (`10h` zero growth); `status.json` frozen all `16.5h` (zero idle writes) |
 | Live `SIGUSR1` `.dat` update & preflight | `9s` `SOCKS5` reload (PID unchanged) · `7/7` `test --json` | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` mutated `0` files in `/data/rules` |
 
+### Live `v0.2.5` Two-Node Cross-HA & Active SOCKS5 Circuit-Breaker Drill (Linux amd64)
+
+Sanitized production rollout and zero-downtime isolated failover drill across two active-active `v0.2.5` nodes (`SOCKS5` + cross-node `SOCKS5_FALLBACK`, loopback `API_ENABLE=yes`, `PTR_LOCAL_ONLY=yes`, `cgroup_parent: sodadns.slice` on `runc 1.5.x`):
+
+| Verification Scenario | Observed Result | Notes |
+| --- | --- | --- |
+| Dual-node steady state & rolling upgrade | `0` client drops · `0` backup overflow · `0` `PTR` overflow | `forward_overseas_backup=0`, `fallback_non_a_aaaa secondary=0`; `status.json` `mtime` frozen nanosecond-flat across `5s` probe ticks |
+| Live cgroup v2 swap cap & telemetry | `swap_current_bytes: 0` · `memory.swap.max=0` | `sodadns.slice` persisted across live `systemctl daemon-reload` on both hosts (`runc 1.5.2` & `1.5.3`) |
+| Isolated dead-primary failover (`ECONNREFUSED`) | Tripped in `2s` · `cloudflare.com` **`70.3 ms`** | **`22.4x` faster** than `v0.2.4` threshold hedge (`1572 ms`); `openai.com` `180 ms`, `github.com` `240 ms`, `forward_overseas=0` wasted attempts |
+| In-place `POST /api/restart` self-healing | Reconciled to `always_true` in `<= 8s` · **`188 ms`** | Cold overseas query after `execve` restart stayed on backup directly (`forward_overseas=0`) |
+| Tripped `SIGUSR1` update & adversarial redaction | Skipped dead primary directly · `0` secret leaks | Password with `/`, `@`, `:`, `,` never appeared in logs or `status.json` |
+
 ### Container & Loopback Throughput Benchmarks (`sodadns bench`)
 
 #### Linux ARM64 Container (campus preset, 32 concurrent UDP workers, 3 runs x 2s, `2.17M` queries, `0` errors)
@@ -102,10 +115,11 @@ SodaDNS is a ground-up Go/Rust successor to legacy `kkkgo/PaoPaoDNS` (last code 
 | Expired-cache latency | No native `SERVE_EXPIRED_CLIENT_TIMEOUT=0` + `lazy_refresh` coordination | Native `SERVE_EXPIRED_CLIENT_TIMEOUT=0` + `lazy_refresh` -> **`0.69 ms` wake / `1.05 ms` peak repeat `p50`** (`56x–86x` faster than `1200 ms`) |
 | Split-horizon privacy | Non-`A`/`AAAA` queries and negative replies can leak overseas | `local_domains` (all RFC1918/CGNAT/ULA/link-local reverse zones + auto-extracted `unbound_custom.conf` zones & `local-data`), optional `PTR_LOCAL_ONLY=yes`, `NXDOMAIN`, and `NODATA` stay strictly local; `geoip_cn` checks `["cn"]` only |
 | Fallback resilience | Forward timeout aborts the sequence or fails open | OxiDNS `fallback` wraps Unbound paths (`fallback_unclassified`, `fallback_non_a_aaaa`, `fallback_cn` with non-racing DNSSEC threshold) so stalled Unbound fails over cleanly |
+| Overseas proxy HA | Single `SOCKS5` endpoint only; proxy outage breaks all overseas resolution and rule updates | Native cross-node `SOCKS5` + `SOCKS5_FALLBACK` with lock-free `MatcherRuntimeControl` circuit breaker (`2s` trip, `70.3 ms` backup cold latency, `0` reload/cache flush, `/api/restart` self-healing, `15s` recovery hysteresis, shared with `rules_updater`) |
 | Security posture | Runs as `root` open resolver in host network with unauthenticated API | Non-root `10001:10001`, `cap_drop: ALL` + `NET_BIND_SERVICE`, private/loopback `ALLOW_CLIENTS` default, Basic Auth on non-loopback API, redacted errors |
 | Resource & swap sizing | `ulimit -SHn 1048576` fails silently; concurrency divided twice; no cgroup v2 swap cap | Reads real `RLIMIT_NOFILE` + cgroup v1/v2 CPU/RAM once; campus preset adds `memswap_limit: 8g` + optional `sodadns.slice` (`VmSwap=0 kB` on `runc >= 1.6.0` or slice) |
 | Hot-reload, rules & LKG | Upgrades can wipe `/data/*`; `watch_list.sh` kills `mosdns`; corrupt `.dat` crash-loops | Strictly read-only `/data:ro` `render --validate`; `/data/custom/*` never overwritten; loopback dry-run + `.dat.prev` + `UPDATE_JITTER` + `/data/.sodadns-lkg/custom/` reboot fallback |
-| Process supervision & telemetry | `tail -f /dev/null` hides dead child processes; no structured health CLI | Offline `localhost. A` readiness gate, sibling crash teardown, ordered `SIGTERM`, zero-idle-write `status.json` + live `swap_current_bytes` (`sodadns status --json`), and `sodadns test --json` |
+| Process supervision & telemetry | `tail -f /dev/null` hides dead child processes; no structured health CLI | Offline `localhost. A` readiness gate, sibling crash teardown, ordered `SIGTERM`, zero-idle-write `status.json` + live `swap_current_bytes` & `socks5_active` (`sodadns status --json`), and `sodadns test --json` |
 
 ---
 
@@ -155,7 +169,7 @@ docker exec sodadns sodadns test
 
 ### Option 2: Docker Compose (high-concurrency campus / enterprise / AdGuardHome upstream)
 
-Use [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) for deployments behind AdGuardHome or serving thousands of concurrent clients. It configures `nofile=65536`, `mem_limit: 8g`, `memswap_limit: 8g`, `stop_grace_period: 20s`, `CNFALL=no`, `PTR_LOCAL_ONLY=yes`, `MIN_TTL=30`, `MAX_TTL=600`, `NEG_CACHE_TTL=300`, `LAZY_CACHE_TTL=300`, `SERVE_EXPIRED_TTL=86400`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`, optional `LISTEN_ADDR`, loopback Prometheus metrics at `http://127.0.0.1:9199/api/metrics` (with optional `API_USER`/`API_PASS`), and optional `SOCKS5` upstream proxying:
+Use [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) for deployments behind AdGuardHome or serving thousands of concurrent clients. It configures `nofile=65536`, `mem_limit: 8g`, `memswap_limit: 8g`, `stop_grace_period: 20s`, `CNFALL=no`, `PTR_LOCAL_ONLY=yes`, `MIN_TTL=30`, `MAX_TTL=600`, `NEG_CACHE_TTL=300`, `LAZY_CACHE_TTL=300`, `SERVE_EXPIRED_TTL=86400`, `SERVE_EXPIRED_CLIENT_TIMEOUT=0`, optional `LISTEN_ADDR`, loopback Prometheus metrics at `http://127.0.0.1:9199/api/metrics` (with optional `API_USER`/`API_PASS`), and optional `SOCKS5` + `SOCKS5_FALLBACK` active circuit-breaker proxying:
 
 ```sh
 LISTEN_ADDR=192.168.1.2 API_USER=admin API_PASS=change-me \

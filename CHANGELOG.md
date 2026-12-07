@@ -2,6 +2,12 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-07 (README Highlights, PaoPaoDNS comparison, and v0.2.5 live production failover telemetry refresh)
+
+- **Bilingual README Showcase Refresh (`README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Promoted native lock-free `SOCKS5_FALLBACK` active circuit breaking to top-level Highlights, Quick Start campus preset summary, and the `SodaDNS vs Legacy PaoPaoDNS` comparison table (adding an `Overseas proxy HA` row and `socks5_active` telemetry coverage).
+  - Added sanitized `v0.2.5` two-node production rollout and isolated failover drill results (`2s` automatic trip, `70.3 ms` backup cold latency — `22.4x` faster than `v0.2.4`'s `1572 ms` hedge, `forward_overseas=0` wasted attempts, `<= 8s` `POST /api/restart` self-healing, `swap_current_bytes: 0` surviving live `systemctl daemon-reload`, nanosecond-flat `status.json` `mtime`, and zero credential leaks).
+
 ## 2026-12-07 (Active lock-free SOCKS5 circuit breaker via OxiDNS MatcherRuntimeControl, Closes #23)
 
 - **Lock-Free OxiDNS Dispatch & Config Warning (`internal/render/oxidns.go`, `internal/render/render_test.go`, `internal/config/config.go`, `internal/config/config_test.go`)**:
