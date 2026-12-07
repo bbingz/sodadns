@@ -41,6 +41,8 @@ services:
       IPV6: "no"
       UNBOUND_IPV6: "no"
       BLOCK_HTTPS: "yes"
+      # Keep public reverse PTR lookups local to Unbound so lame delegations do not overflow overseas DoH/SOCKS5.
+      PTR_LOCAL_ONLY: "yes"
       DNSSEC: "no"
       UPDATE: weekly
       WATCH_CUSTOM: "yes"

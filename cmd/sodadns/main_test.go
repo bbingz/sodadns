@@ -1850,4 +1850,99 @@ func TestStatusSubcommand(t *testing.T) {
 			t.Fatalf("--run-dir override healthy: got exit %d, want 0 (stderr=%q)", code, stderr.String())
 		}
 	})
+
+	t.Run("live_swap_current_bytes_informational_and_zero_disk_write", func(t *testing.T) {
+		runDir := t.TempDir()
+		writeTestStatus(t, runDir, supervisor.RuntimeStatus{
+			Healthy:       true,
+			State:         supervisor.StateHealthy,
+			BootMode:      supervisor.BootModeNormal,
+			StartedAt:     now,
+			UpdatedAt:     now,
+			ControllerPID: os.Getpid(),
+			UnboundPID:    1001,
+			OxiDNSPID:     1002,
+		})
+		statusPath := supervisor.StatusFilePath(runDir)
+		rawBefore, err := os.ReadFile(statusPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		origReader := readControllerSwapBytes
+		t.Cleanup(func() { readControllerSwapBytes = origReader })
+
+		var calledPID int
+		readControllerSwapBytes = func(pid int) (int64, bool) {
+			calledPID = pid
+			return 62914560, true
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"status", "--json", "--run-dir", runDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("non-zero swap must remain healthy (exit 0), got %d (stderr=%q)", code, stderr.String())
+		}
+		if calledPID != os.Getpid() {
+			t.Fatalf("readControllerSwapBytes called with pid=%d, want %d", calledPID, os.Getpid())
+		}
+		var got supervisor.RuntimeStatus
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.Healthy || got.State != supervisor.StateHealthy || len(got.DegradedReasons) != 0 {
+			t.Fatalf("swap_current_bytes must never degrade healthy status, got %+v", got)
+		}
+		if got.SwapCurrentBytes == nil || *got.SwapCurrentBytes != 62914560 {
+			t.Fatalf("SwapCurrentBytes = %v, want 62914560", got.SwapCurrentBytes)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"status", "--run-dir", runDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("text status with non-zero swap: got %d, want 0", code)
+		}
+		if !strings.Contains(stdout.String(), "swap_current_bytes: 62914560\n") {
+			t.Fatalf("expected swap_current_bytes in text output, got:\n%s", stdout.String())
+		}
+
+		rawAfter, err := os.ReadFile(statusPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(rawBefore, rawAfter) {
+			t.Fatalf("sodadns status mutated status.json on disk")
+		}
+		if strings.Contains(string(rawAfter), "swap_current_bytes") {
+			t.Fatalf("status.json on disk should remain event-driven without swap_current_bytes")
+		}
+
+		staleSwap := int64(999)
+		deadDir := t.TempDir()
+		deadPID := spawnReapedDeadPID(t)
+		writeTestStatus(t, deadDir, supervisor.RuntimeStatus{
+			Healthy:          true,
+			State:            supervisor.StateHealthy,
+			BootMode:         supervisor.BootModeNormal,
+			StartedAt:        now,
+			UpdatedAt:        now,
+			ControllerPID:    deadPID,
+			SwapCurrentBytes: &staleSwap,
+		})
+		calledOnDead := false
+		readControllerSwapBytes = func(int) (int64, bool) {
+			calledOnDead = true
+			return 0, true
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"status", "--json", "--run-dir", deadDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("dead controller status: got %d, want 1", code)
+		}
+		if calledOnDead {
+			t.Fatalf("readControllerSwapBytes must not be called for a dead controller PID")
+		}
+		if strings.Contains(stdout.String(), "swap_current_bytes") {
+			t.Fatalf("dead controller JSON should omit swap_current_bytes, got:\n%s", stdout.String())
+		}
+	})
 }

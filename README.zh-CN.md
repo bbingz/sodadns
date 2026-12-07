@@ -25,8 +25,8 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 ## 核心特性
 
 - **双进程极简架构**：Rust 热路径（`oxidns`）+ 本地根递归（`unbound`），由纯标准库 Go 控制器（`sodadns`）统一托管；多架构 Alpine 3.22 镜像（`linux/amd64`、`linux/arm64`）约 70 MB，附带 SBOM 与 provenance 证明。
-- **高吞吐与低长尾延迟**：容器压测 `96.1k QPS`（`p50 0.208 ms`，零错误）；高并发现网（前置 AdGuardHome）开启 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` 与 `memswap_limit` 后，过期重复 `A` 查询 `p50` 从 `59.45 ms` 降至 `1.03 ms`（降幅 `58×`），`lazy_refresh` 成功率 `100.00%`，`VmSwap=0 kB`。
-- **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、完整 RFC1918/CGNAT `100.64.0.0/10`/环回/链路本地/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的内网与纯拦截区）、本地 `NXDOMAIN` 与 `NODATA` 均严格留在本地，永不泄露至境外上游；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
+- **高吞吐与低长尾延迟**：容器压测 `96.1k QPS`（`p50 0.208 ms`，零错误）；16.5h 跨夜高并发现网实测（前置 AdGuardHome，累计 1,544 万前端 / 625 万 SodaDNS 查询）开启 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` 后，跨夜唤醒 `p50` 仅 `0.69 ms`（2,674/2,674 全部 `<= 45 ms`），晚高峰过期重复 `A` `p50` 从 `59.45 ms` 降至 `1.05 ms`（降幅 `56×`），`lazy_refresh` 成功率 `99.9998%`，峰值 RSS 锁死 `476.4 MiB` 零泄漏，外网探针 0 失败。
+- **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、完整 RFC1918/CGNAT `100.64.0.0/10`/环回/链路本地/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的权威 `local-zone` 与全量 `local-data` 覆盖）、可选 `PTR_LOCAL_ONLY=yes` 公网反向查询本地收敛、本地 `NXDOMAIN` 与 `NODATA` 均严格留在本地，永不泄露至境外上游；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
 - **确定性校验护栏、只读预检与 LKG 自愈**：永不覆盖 `/data/custom/*`。`sodadns render --validate` 对 `DATA_DIR` 与 `RUN_DIR` 均严格只读（可直接用于 `/data:ro` 升级前预检）；自定义规则热重载（`WATCH_CUSTOM=yes` 或 `SIGHUP`）与 Go 托管规则更新（`UPDATE` 叠加主机错峰 `UPDATE_JITTER` 或 `SIGUSR1`）均先在临时目录经 `unbound-checkconf`、`oxidns check`、`.sha256sum` + `oxidns export-dat` 与独立环回 `oxidns start` 干跑校验再持 `apiMu` 原子晋升，失败回滚 `.prev`，损坏重启自动回退 `/data/.sodadns-lkg/custom/`。
 - **默认最小权限与 HA 就绪**：以非 root 用户 `sodadns`（`10001:10001`）运行，仅授予 `NET_BIND_SERVICE`（`cap_drop: [ALL]`）；默认内网 `ALLOW_CLIENTS`；支持多地址 `LISTEN_ADDR`；非环回 `API_LISTEN` 强制 Basic Auth；启动 `t=0` 即写入零空转写盘的 `${RUN_DIR}/status.json`（`sodadns status --json`）并内置 `sodadns test --json`。
 - **资源自适应 sizing**：自动读取宿主机/容器 `RLIMIT_NOFILE` 与 Linux cgroup v1/v2 CPU/内存配额，统一计算 Unbound 线程、slab、TCP 并发、`stream-wait-size` 与 OxiDNS 缓存容量。
@@ -39,19 +39,19 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
   <img alt="SodaDNS 实测吞吐基准与现网浸泡表现" src="docs/assets/performance-benchmarks.zh-CN.png" width="100%">
 </p>
 
-### 高并发现网浸泡观测（Linux amd64，前置 AdGuardHome）
+### 16.5h 跨夜高并发现网实测（Linux amd64，前置 AdGuardHome）
 
-使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 预设（`network_mode: host`、环回 `API_ENABLE=yes` + Basic Auth、`SOCKS5`、`mem_limit: 8g` + `memswap_limit: 8g`、`MAX_TTL=600`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`）连续 2 小时实网流量观测：
+使用 `v0.2.2` 与 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 预设（`network_mode: host`、环回 `API_ENABLE=yes` + Basic Auth、`SOCKS5`、`mem_limit: 8g` + `memswap_limit: 8g`、`MAX_TTL=600`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`）连续 16.5 小时跨夜实测（含晚高峰满载与次日跨夜唤醒）：
 
 | 指标 | 实测结果 | 说明 |
 | --- | --- | --- |
-| 2h 实时查询量 | SodaDNS `424,793` / 前端 `1,857,471` | 错包率 `0.015%`（63 条上游黑洞域超时），`0` 条 `ERROR` 日志 |
-| `cache_main` 与 `lazy_refresh` | 命中 `80.17%`（5,828 条）/ 刷新 `100.00%` | 后台刷新 `271,362 / 271,362` 全部成功（`failed=0`） |
-| `forward_unbound` / `forward_overseas` | `99.97%`（均 `13.29 ms`）/ `99.96%`（均 `139.8 ms`） | 本地根递归 + 经 `SOCKS5` 加密 DoH |
-| 过期重复 `A` 查询延迟（`p50`） | `1.03 ms`（`p95 25.07 ms`，`max 49.16 ms`） | 较旧默认 `1200 ms` 下的 `59.45 ms` 降低 `58×`（累计 >1,000 万查询） |
-| 资源占用与防 Swap | CPU `3.65%` · RSS `388.8 MiB` · Swap `0 kB` | `VmSwap=0 kB` / `swap.current=0`（`runc < 1.6.0` + `systemd` 详见下方防 Swap 说明） |
-| 实网 `SIGUSR1` 经 `SOCKS5` 热更新 | `9s` 完成，OxiDNS PID 全程不变 | `geoip.dat` SHA-256 命中跳过；`geosite.dat` 校验留 `.prev` 热重载清缓存 |
-| `v0.2.2` 只读预检与 `t=0` 状态 | `test --json` `7/7` PASS · `/data/rules` 零改动 | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` 与启动 `custom_files` |
+| 16.5h 实时查询量 | SodaDNS `6,253,242` / 前端约 `1,544 万` | 错包率 `0.0166%`（`1,036`），`0` 条 `ERROR` 日志，`0` 回落，外网探针全程 `0` 失败 |
+| `cache_main` 与 `lazy_refresh` | 命中 `81.78%` / 刷新 `99.9998%` | 后台刷新 `3,039,214 / 3,039,221` 成功（连续 `10h` 零新增失败） |
+| `forward_unbound` / `forward_overseas` | `99.95%`（均 `12.14 ms`）/ `99.85%`（均 `155.24 ms`） | 本地根递归 + 经 `SOCKS5` 加密 DoH（上游 H2 帧复位仅 `0.19%`） |
+| 晚高峰过期重复 `A`（`>=10s`, n=2,231） | `p50 1.05 ms` · `p95 25.51 ms` · `max 49.02 ms` | 较旧默认 `1200 ms` 下的 `59.45 ms` 降低 `56×`；晚高峰 100% `< 50 ms` |
+| 跨夜唤醒（`>=3h`, n=2,674） | `p50 0.69 ms` · `p95 3.30 ms` · `max 44.96 ms` | `2,674 / 2,674` 全部 `<= 45 ms`（`A` n=584：`p50 0.83 ms`，`p95 14.45 ms`） |
+| 资源占用与零空转写盘 | CPU `4.80%`（晚峰 `9.24%`）· RSS `286.5 MiB` | `mem_peak` 锁死 `476.4 MiB`（连续 `10h` 零增长）；`status.json` 16.5h 冻结零写盘 |
+| `SIGUSR1` 热更新与只读预检 | 经 `SOCKS5` `9s` 完成（PID 不变）· `7/7` PASS | `--read-only --tmpfs /tmp -v ...:/data:ro render --validate` 零改动 `/data/rules` |
 
 ### 容器压测基准（Linux ARM64，32 并发 UDP，217 万请求 0 错误）
 
@@ -70,17 +70,17 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
   <img alt="架构演进对比：Legacy PaoPaoDNS vs SodaDNS" src="docs/assets/vs-paopaodns.zh-CN.png" width="100%">
 </p>
 
-| 维度 | 原版 `kkkgo/PaoPaoDNS` (`2024-08-28`) | SodaDNS `v0.2.2` (`github.com/bbingz/sodadns`) |
+| 维度 | 原版 `kkkgo/PaoPaoDNS` (`2024-08-28`) | SodaDNS (`github.com/bbingz/sodadns`) |
 | --- | --- | --- |
 | 运行进程 | 5+ 进程（`mosdns`、2×`unbound`、2×`dnscrypt-proxy`、可选 `redis`） | **2 个 DNS 进程**（`OxiDNS` Rust + `Unbound` C），由零依赖 Go 控制器托管（精简 60%） |
 | 负缓存路径 | 跳过已缓存 `NXDOMAIN`/`NODATA`，放大至 **3× 上游请求** | `short_circuit` + `cache_negative` + 合成 RFC 2308 `SOA` -> **0× 放大**（`83.2k–95.1k QPS`） |
-| 过期缓存长尾 | 无原生 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` 与 `lazy_refresh` 协同 | 原生 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` + `lazy_refresh` -> 过期重复 `p50` **`1.03 ms`**（降 `58×`） |
-| 隐私与分流 | 非 `A`/`AAAA` 与负应答可能外泄 | 完整内网/CGNAT/ULA 反向区与 `unbound_custom.conf` 自动提取优先；`NXDOMAIN`/`NODATA` 绝不外泄；`geoip_cn` 严格仅 `["cn"]` |
-| 容错回退 | 转发超时中断序列 | Unbound 路径统一由 `fallback` 包裹，卡死/不可达平滑兜底 |
+| 过期缓存长尾 | 无原生 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` 与 `lazy_refresh` 协同 | 原生 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` + `lazy_refresh` -> 唤醒 `p50` **`0.69 ms`** / 晚峰重复 **`1.05 ms`**（降 `56×–86×`） |
+| 隐私与分流 | 非 `A`/`AAAA` 与负应答可能外泄 | 完整内网/CGNAT/ULA 反向区与 `unbound_custom.conf` 自动提取优先；可选 `PTR_LOCAL_ONLY=yes`；`NXDOMAIN`/`NODATA` 绝不外泄；`geoip_cn` 严格仅 `["cn"]` |
+| 容错回退 | 转发超时中断序列 | Unbound 路径统一由 `fallback` 包裹（`DNSSEC=yes` 下 `fallback_cn` 不与慢校验竞态），卡死/不可达平滑兜底 |
 | 安全默认 | `root` + host 开放解析 + 无认证 API | 非 root `10001:10001`、`cap_drop: ALL` + `NET_BIND_SERVICE`、内网 ACL、非环回 API 强制 Basic Auth、日志脱敏 |
-| 并发与防 Swap | 硬编码 `ulimit` 易静默失败；无 cgroup v2 防 Swap | 按真实 `RLIMIT_NOFILE` 与 cgroup v1/v2 精准计算；高并发预设提供 `memswap_limit: 8g` + 可选 `sodadns.slice`（`VmSwap=0 kB`） |
+| 并发与防 Swap | 硬编码 `ulimit` 易静默失败；无 cgroup v2 防 Swap | 按真实 `RLIMIT_NOFILE` 与 cgroup v1/v2 精准计算；高并发预设提供 `memswap_limit: 8g` + 可选 `sodadns.slice`（在 `runc >= 1.6.0` 或父 slice 下 `VmSwap=0 kB`） |
 | 热重载与 LKG 自愈 | 升级可能覆盖 `/data/*`；改规则直接杀进程；损坏 `.dat` 崩溃循环 | 严格只读 `/data:ro` 预检；`/data/custom/*` 永不覆写；环回干跑校验 + `.dat.prev` + `UPDATE_JITTER` + LKG 重启兜底 |
-| 进程托管与可观测 | `tail -f /dev/null` 掩盖死进程；无结构化状态 CLI | 离线就绪门禁、兄弟进程联动清理、启动 `t=0` `status.json`（`sodadns status --json`）与 `sodadns test --json` |
+| 进程托管与可观测 | `tail -f /dev/null` 掩盖死进程；无结构化状态 CLI | 离线就绪门禁、兄弟进程联动清理、零写盘 `status.json` + 实时 `swap_current_bytes`（`sodadns status --json`）与 `sodadns test --json` |
 
 ---
 
@@ -96,10 +96,11 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 2. **静态与专项规则**：`hosts.txt`（`USE_HOSTS=yes`）、`force_ttl_rules.txt`（静态 IP / CNAME 重定向 / 单域指定上游转发）。
 3. **查询类型过滤**：`BLOCK_HTTPS=yes` 时拦截 `SVCB`(64)/`HTTPS`(65)，`IPV6=no` 时拦截 `AAAA`（返回带 RFC 2308 `SOA` 的空 `NOERROR`）。
 4. **热路径缓存（`cache_main`）**：直接命中正/负缓存（启用 `CUSTOM_FORWARD` / `AUTO_FORWARD` 时按分支隔离缓存，避免 FakeIP 污染主缓存）。
-5. **本地域短路（`local_domains`）**：内置 `.lan`/`.local`/`home.arpa`/`invalid`/`internal`/`localhost` 及 RFC1918、CGNAT（`100.64.0.0/10`）、环回（`127.0.0.0/8`）、链路本地（`169.254.0.0/16`、`fe80::/10`）、ULA（`fc00::/7`）反向区，以及从 `unbound_custom.conf` 自动提取的 `forward-zone`/`stub-zone`/`auth-zone`、纯拦截 `local-zone`（`deny`/`refuse`/`inform_deny`/`always_*`）与私网 `local-data` 区域 -> 仅走本地 Unbound。
+5. **本地域短路（`local_domains`）**：内置 `.lan`/`.local`/`home.arpa`/`invalid`/`internal`/`localhost` 及 RFC1918、CGNAT（`100.64.0.0/10`）、环回（`127.0.0.0/8`）、链路本地（`169.254.0.0/16`、`fe80::/10`）、ULA（`fc00::/7`）反向区，以及从 `unbound_custom.conf` 自动提取的 `forward-zone`/`stub-zone`/`auth-zone`、权威/拦截型 `local-zone`（`static`/`redirect`/`inform_redirect`/`deny`/`refuse`/`inform_deny`/`always_*`）与全量 `local-data` 覆盖 -> 仅走本地 Unbound。
 6. **域名策略**：`force_forward.txt` -> `force_cn.txt` -> `force_nocn.txt` -> `geosite:cn` -> `geosite:geolocation-!cn`。
-7. **非 `A`/`AAAA` 查询**（`TXT`、`MX`、`SRV`、`PTR` 等）：走 `fallback_non_a_aaaa`（Unbound 主路径，仅超时或非 DNSSEC `SERVFAIL` 时切备用）。
-8. **未分类 `A`/`AAAA` 查询**：走 `fallback_unclassified`，保留本地 `NXDOMAIN`、本地 `NOERROR` NODATA 与命中 `geoip:cn` 的国内 IP；丢弃非 CN IP（含私网 IP 污染）并转交境外加密上游（或 `AUTO_FORWARD=yes` 时的 `CUSTOM_FORWARD`）。
+7. **公网 `PTR` 本地收敛（可选，`PTR_LOCAL_ONLY=yes`）**：未命中前置规则的 `PTR` 查询直接走 `resolve_local`（仅本地 Unbound），避免公网跛脚反查溢出境外 DoH/`SOCKS5`（高并发预设已开启；显式写入 `force_forward.txt`/`force_nocn.txt` 仍优先）。
+8. **非 `A`/`AAAA` 查询**（`TXT`、`MX`、`SRV`，及 `PTR_LOCAL_ONLY=no` 时的 `PTR` 等）：走 `fallback_non_a_aaaa`（Unbound 主路径，仅超时或非 DNSSEC `SERVFAIL` 时切备用）。
+9. **未分类 `A`/`AAAA` 查询**：走 `fallback_unclassified`，保留本地 `NXDOMAIN`、本地 `NOERROR` NODATA 与命中 `geoip:cn` 的国内 IP；丢弃非 CN IP（含私网 IP 污染）并转交境外加密上游（或 `AUTO_FORWARD=yes` 时的 `CUSTOM_FORWARD`）。
 
 ### 确定性校验护栏与零中断热重载闭环
 
@@ -122,7 +123,7 @@ docker exec sodadns sodadns test
 
 ### 方式二：Docker Compose（高并发 / 校园网 / AdGuardHome 上游预设）
 
-使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（预设 `nofile=65536`、`mem_limit: 8g`、`memswap_limit: 8g`、`stop_grace_period: 20s`、`CNFALL=no`、`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`，并开启环回 Prometheus `/api/metrics`）：
+使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（预设 `nofile=65536`、`mem_limit: 8g`、`memswap_limit: 8g`、`stop_grace_period: 20s`、`CNFALL=no`、`PTR_LOCAL_ONLY=yes`、`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`，并开启环回 Prometheus `/api/metrics`）：
 
 ```sh
 LISTEN_ADDR=192.168.1.2 API_USER=admin API_PASS=change-me \
@@ -196,7 +197,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
   # CNAME 重定向
   alias.example@@target.example
   ```
-- **`unbound_custom.conf`**（经 Unbound `include-toplevel:` 引入，每个块需自带节头；其中的 `forward-zone`/`stub-zone`/`auth-zone`、纯拦截 `local-zone`（`deny`/`refuse`/`inform_deny`/`always_*`）及私网 `local-data` 区域会自动提取进 OxiDNS `local_domains`，避免外泄；使用公网 IP 的 `static`/`redirect`/`inform_redirect` 区域默认不自动提取，如需将公网域名覆盖强制留在本地 Unbound，请将其域名显式加入 `force_cn.txt`）：
+- **`unbound_custom.conf`**（经 Unbound `include-toplevel:` 引入，每个块需自带节头；其中的 `forward-zone`/`stub-zone`/`auth-zone`、权威/拦截型 `local-zone`（`static`/`redirect`/`inform_redirect`/`deny`/`refuse`/`inform_deny`/`always_*`）与全量 `local-data` 覆盖都会自动提取进 OxiDNS `local_domains`，避免内网、公网 IP 静态覆盖或本地拦截区外泄或被 `!geoip:cn` 丢弃；根域 `"."` 及被后续 `transparent`/`typetransparent`/`inform` 覆写的区域不会误提取）：
   ```conf
   server:
     private-domain: "corp.internal"
@@ -220,12 +221,12 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 | `ALLOW_CLIENTS` | 环回 + 私网段 | 允许查询的客户端 IP/CIDR 列表（默认放行环回、RFC1918、CGNAT、ULA、链路本地；其余 `REFUSED`；填 `any` 关闭 ACL）。 |
 | `CNAUTO`<br>`CNFALL` | `yes`<br>`no` | 开启中国分流；`CNFALL=yes` 时国内递归超时回退 `CN_FALLBACK_UPSTREAMS`（`223.5.5.5`、`119.29.29.29`）。 |
 | `IPV6`<br>`UNBOUND_IPV6` | `no`<br>`no` | 客户端 `AAAA` 策略（`no`、`yes`、`cn_only`、`cn_prefer_v4`、`prefer_v4`）与 Unbound 出站 IPv6 解耦开关。 |
-| `BLOCK_HTTPS` | `yes` | 拦截 `SVCB`(64)/`HTTPS`(65) 并附带 RFC 2308 `SOA`（当 `NEG_CACHE_TTL > 0`）。 |
+| `BLOCK_HTTPS`<br>`PTR_LOCAL_ONLY` | `yes`<br>`no` | 拦截 `SVCB`(64)/`HTTPS`(65) 并附带 RFC 2308 `SOA`（当 `NEG_CACHE_TTL > 0`）；`PTR_LOCAL_ONLY=yes` 时未命中前置策略的公网 `PTR` 仅走本地 Unbound，不溢出境外 DoH/`SOCKS5`（高并发预设已开启）。 |
 | `SOCKS5` | 空 | 境外 DoH/DoT 与规则更新可选 SOCKS5 代理（支持 `host:port`、`user:pass@host:port`、`socks5://...`、`@host:port`）。 |
 | `OVERSEAS_UPSTREAMS` | Cloudflare / Google / AdGuard 固定 IP DoH | 境外上游列表（`addr[@dial_ip]`，`@IP` 用于固定拨号 IP；配置 `SOCKS5` 时须显式指定 TCP/TLS/DoH 协议头）。 |
 | `CUSTOM_FORWARD`<br>`AUTO_FORWARD`<br>`CUSTOM_FORWARD_TTL` | 空<br>`no`<br>`0` | 第三转发分支（旁路由 / FakeIP / 企业 DNS），使用独立非惰性、不持久化缓存。 |
 | `RULES_TTL`<br>`USE_HOSTS`<br>`WATCH_CUSTOM` | `0`<br>`no`<br>`yes` | `force_ttl_rules.txt` 固定 TTL、启用 `hosts.txt`、自动校验并热重载 `/data/custom/*`（向 `sodadns` 发送 `SIGHUP` 如 `docker kill -s HUP sodadns` 可随时立即触发校验重载，即使 `WATCH_CUSTOM=no`）。 |
-| `DNSSEC`<br>`UPDATE` | `no`<br>`weekly` | Unbound DNSSEC 校验开关（仅校验 Unbound 路径，与 `CNAUTO=yes` + `CNFALL=yes` 同时开启时会发出告警提示冷校验可能与 `CN_FALLBACK_UPSTREAMS` 竞态，严格 DNSSEC 场景建议设 `CNFALL=no`）；Go 控制器托管的 GeoIP/GeoSite 校验更新周期（`no`/`daily`/`weekly`/`monthly`，按 `TZ` 04:15 叠加主机确定性抖动执行，拒绝 `https` -> `http` 降级重定向，校验 `.sha256sum` 与 `oxidns export-dat`，晋升前备份 `.dat.prev` 并在重载/重启失败时自动回滚，在 `UPDATE != no` 时失败后按 `+15m`/`+60m` 有界重试；发送 `SIGUSR1` 可随时按需触发，即使 `UPDATE=no`）。 |
+| `DNSSEC`<br>`UPDATE` | `no`<br>`weekly` | Unbound DNSSEC 校验开关（仅校验 Unbound 路径，与 `CNAUTO=yes` + `CNFALL=yes` 同时开启时 `fallback_cn` 会将阈值提高至 `QUERY_TIMEOUT + 500ms` 以避免慢校验竞态未验证上游，并输出告警提示严格 DNSSEC 场景建议设 `CNFALL=no`）；Go 控制器托管的 GeoIP/GeoSite 校验更新周期（`no`/`daily`/`weekly`/`monthly`，按 `TZ` 04:15 叠加主机确定性抖动执行，拒绝 `https` -> `http` 降级重定向，校验 `.sha256sum` 与 `oxidns export-dat`，晋升前备份 `.dat.prev` 并在重载/重启失败时自动回滚，在 `UPDATE != no` 时失败后按 `+15m`/`+60m` 有界重试；发送 `SIGUSR1` 可随时按需触发，即使 `UPDATE=no`）。 |
 | `UPDATE_JITTER`<br>`RULES_REQUIRE_CHECKSUM` | `30m`<br>`no` | 基于主机名的确定性计划更新错峰偏移上限（`0`~`6h`，设 `0` 关闭），避免 HA 多节点同时拉取重载；设为 `yes` 时要求必须存在有效 `.sha256sum` 校验文件（连同 `HTTP 404`/`410` 一并失败封闭）。 |
 | `GEOIP_URL`<br>`GEOSITE_URL` | `v2ray-rules-dat` 官方地址 | 可选 `http://` 或 `https://` 规则镜像源地址（经 `SOCKS5` 代理下载，同源 `.sha256sum` 非 `404`/`410` 异常、超限、格式错误或哈希不匹配一律失败封闭，报错与日志自动脱敏路径/查询/凭据令牌）。 |
 | `CACHE_SIZE`<br>`LAZY_CACHE_TTL`<br>`CACHE_PERSIST` | `0`（自动）<br>`86400`<br>`no` | OxiDNS 缓存条目数、惰性刷新窗口（前置 AdGuardHome 建议调低至 `300`）、缓存持久化。 |
@@ -241,7 +242,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 - **高可用（HA）、滚动升级与防 Swap 建议**：多节点部署在 Keepalived / 负载均衡后端时，建议在 `network_mode: host` 下开启环回 `API_ENABLE=yes`（`127.0.0.1:9199`）并配置 `API_USER`/`API_PASS`，实现零停机规则与自定义配置热重载；保持 `UPDATE_JITTER`（默认 `30m`）使各主机自动错峰更新；Keepalived/LB 探活请按每个监听 IP 探测真实可缓存域名的数据面解析（如 `sodadns test --quick --target <node-ip>:53 --cn-domain www.baidu.com` 或内网业务域名；`localhost.` 仅覆盖容器存活短路径），将 `sodadns status --json`（启动 `t=0` 即写入初始 `custom_files`，含 `last_rule_success_at` 与 `consecutive_rule_failures`）用于运维监控告警，避免因规则镜像短暂故障或自定义文件告警误将正常解析节点摘除流量。滚动升级重建容器时 `SIGTERM` 停止 OxiDNS 可能让单节点瞬间少量在途 UDP 查询超时，HA 升级前请先摘流，并可用 `docker run --rm --read-only --tmpfs /tmp -v sodadns_data:/data:ro ... sodadns:<tag> render --validate` 做严格只读预检。
 - **共享 Linux cgroup v2 宿主机防 Swap（含 `runc < 1.6.0` + `systemd` 踩坑说明）**：
   - cgroup v2 会忽略 `mem_swappiness`，仅配 `mem_limit` 仍允许换出，建议保持 `memswap_limit` 与 `mem_limit` 相等（如 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 的 `8g`；权衡：超限时触发 OOM-kill 并由 `restart: unless-stopped` 拉起，而非落盘换页）。
-  - **已知上游问题（[`opencontainers/cgroups#74`](https://github.com/opencontainers/cgroups/issues/74)）**：在 Docker 使用 `systemd` cgroup 驱动 + cgroup v2 且 `runc < 1.6.0`（含 `1.5.x`、`1.4.x`、`1.3.x`）的宿主机上，容器启动时 `memory.swap.max` 虽为 `0`，但不会导出 `MemorySwapMax=0` 到 `docker-<CID>.scope`；Ubuntu/Debian 上常规 `apt` / `unattended-upgrades` 或其他服务触发一次 `systemctl daemon-reload` 就会把 `memory.swap.max` 静默重置为 `max`（而 `docker inspect` 仍显示 `MemorySwap == Memory`）。
+  - **已知上游问题（[`opencontainers/cgroups#74`](https://github.com/opencontainers/cgroups/issues/74)）**：在 Docker 使用 `systemd` cgroup 驱动 + cgroup v2 且 `runc < 1.6.0`（含 `1.5.x`、`1.4.x`、`1.3.x`）的宿主机上，容器启动时 `memory.swap.max` 虽为 `0`，但不会导出 `MemorySwapMax=0` 到 `docker-<CID>.scope`；Ubuntu/Debian 上常规 `apt` / `unattended-upgrades` 或其他服务触发一次 `systemctl daemon-reload` 就会把 `memory.swap.max` 静默重置为 `max`（而 `docker inspect` 仍显示 `MemorySwap == Memory`；在未规避的 `runc 1.5.2` 16.5h 跨夜实测中，宿主机一次 reload 后同机压力确曾触发 `kswapd` 换出约 `60 MiB`）。
   - **推荐处置顺序**：
     1. **首选**：将宿主机 `runc` 升级至 `>= 1.6.0`（合入 [`opencontainers/cgroups#78`](https://github.com/opencontainers/cgroups/pull/78)，Docker CE 随 `containerd.io` 发布；通过 `docker info` 或 `runc --version` 核对，升级后 `systemctl show docker-<CID>.scope -p MemorySwapMax` 应为 `0`）。
     2. **`runc < 1.6.0` 持久规避方案**：安装仓库自带的 [`deploy/systemd/sodadns.slice`](deploy/systemd/sodadns.slice)（在父 slice 层级设置 `MemorySwapMax=0`，不设 `MemoryMax`），取消 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml) 中 `cgroup_parent: sodadns.slice` 注释并重建容器（注意：`cgroup_parent` 仅在创建容器时生效，若未先安装 slice 单元或在 `cgroupfs` 驱动下会静默不生效，必须按下方命令在宿主机核验；切勿改用绑死单次 CID 的 `systemctl set-property --runtime docker-<CID>.scope`）：
@@ -282,7 +283,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
 
 - `sodadns render [--validate]`：将配置渲染到空 `RUN_DIR`；加 `--validate` 在独立系统临时目录对 `DATA_DIR` 与 `RUN_DIR` 均执行严格只读全量校验（含临时环回 `oxidns start` 干跑），绝不写入 `/data` 或 `RUN_DIR`，可直接用于 `/data:ro` 升级前预检。
 - `sodadns run [--skip-validate]`：完整启动、校验/自愈、LKG 持久化、原子写入 `${RUN_DIR}/status.json`、响应 `SIGHUP`（立即重载自定义规则，含 `WATCH_CUSTOM=no`）与 `SIGUSR1`（规则更新），并托管双进程。
-- `sodadns status [--json] [--run-dir <dir>]`：读取 `${RUN_DIR}/status.json`（默认 `RUN_DIR` 环境变量或 `/run/sodadns`）并检查主控 PID 存活，输出文本或 JSON（含规则新鲜度 `last_rule_success_at` 与 `consecutive_rule_failures`，规则镜像瞬态故障不影响服务态 `healthy`）；处于 LKG 回退、自定义规则校验被拒/重试中、本地域同步挂起或主控已退出等降级状态时返回退出码 `1`。
+- `sodadns status [--json] [--run-dir <dir>]`：读取 `${RUN_DIR}/status.json`（默认 `RUN_DIR` 环境变量或 `/run/sodadns`）并检查主控 PID 存活，在 Linux cgroup v2 宿主机上按需实时采样只读观测字段 `swap_current_bytes`（不回写 `status.json`、不耦合 `healthy`），输出文本或 JSON（含规则新鲜度 `last_rule_success_at` 与 `consecutive_rule_failures`，规则镜像瞬态故障不影响服务态 `healthy`）；处于 LKG 回退、自定义规则校验被拒/重试中、本地域同步挂起或主控已退出等降级状态时返回退出码 `1`。
 - `sodadns test [--quick] [--json] [--overseas-domain ...] [--dnssec-bad-domain ...]`：执行自检，自动继承 `LISTEN_ADDR`、`DNSPORT`、`UNBOUND_PORT`、`CNAUTO`、`IPV6`、`BLOCK_HTTPS` 与 `DNSSEC`（`CNAUTO=no` 时默认跳过 `overseas_resolution`，显式传入 `--overseas-domain` 可覆盖；开启 `DNSSEC=yes` 时同时校验端到端 `dnssec_validation`（`--target`）与直连 `unbound_dnssec`（当 `--unbound` 非空且与 `--target` 不同时）；`--json` 输出含 `passed`/`passed_count`/`total_count`/`checks` 的 JSON 报告；容器 `HEALTHCHECK` 使用离线 `--quick --cn-domain localhost.`）。
 - `sodadns bench --workload warm|nxdomain|nodata|mixed`：内置多并发 UDP 压测工具。
 - 本地质量门禁：`./scripts/ci-check.sh`（无需 Docker）与 `./scripts/live-e2e.sh`（24 阶段真实二进制端到端测试，含严格只读 `/data:ro` 校验、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`、启动 `t=0` `custom_files`、离线 `DNSSEC=yes` 失败封闭 + `test --json`、`CACHE_PERSIST=yes` 持久化恢复、认证 `SOCKS5` + TCP 上游、`API_USER`/`API_PASS` 认证热重载，以及启动窗口 `SIGHUP`、`API_ENABLE=no` `SIGUSR1` `.dat.prev` 备份重启与 `RULES_REQUIRE_CHECKSUM=yes` 失败封闭；GitHub Actions 另跑 `--read-only` + `/data:ro` 容器烟测）。

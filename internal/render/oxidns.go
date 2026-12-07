@@ -449,7 +449,7 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 			b.WriteByte('\n')
 		}
 
-		thresholdMs := fallbackThresholdMs(cfg.QueryTimeout)
+		thresholdMs := config.FallbackThresholdMs(cfg.QueryTimeout)
 
 		b.WriteString("  - tag: resolve_local\n")
 		b.WriteString("    type: sequence\n")
@@ -460,6 +460,15 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 		b.WriteString("      - exec: \"$forward_unbound\"\n")
 		writeMinPositiveTTLStep(&b, hasTTLBounds)
 		b.WriteString("      - exec: accept\n\n")
+
+		if cfg.PTRLocalOnly && hasCustomForward && !autoForward {
+			b.WriteString("  - tag: resolve_local_uncached\n")
+			b.WriteString("    type: sequence\n")
+			b.WriteString("    args:\n")
+			b.WriteString("      - exec: \"$forward_unbound\"\n")
+			writeMinPositiveTTLStep(&b, hasTTLBounds)
+			b.WriteString("      - exec: accept\n\n")
+		}
 
 		b.WriteString("  - tag: resolve_overseas\n")
 		b.WriteString("    type: sequence\n")
@@ -490,7 +499,11 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 			b.WriteString("      - matches: has_resp\n")
 			b.WriteString("        exec: accept\n\n")
 
-			writeFallbackPlugin(&b, "fallback_cn", "try_cn_only", "forward_cn_fallback", thresholdMs)
+			cnThresholdMs := thresholdMs
+			if cfg.DNSSEC {
+				cnThresholdMs = config.DNSSECFallbackThresholdMs(cfg.QueryTimeout)
+			}
+			writeFallbackPlugin(&b, "fallback_cn", "try_cn_only", "forward_cn_fallback", cnThresholdMs)
 
 			b.WriteString("  - tag: resolve_cn\n")
 			b.WriteString("    type: sequence\n")
@@ -681,6 +694,14 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 		} else {
 			b.WriteString("        exec: goto resolve_overseas\n")
 		}
+		if cfg.PTRLocalOnly {
+			ptrTarget := "resolve_local"
+			if hasCustomForward && !autoForward {
+				ptrTarget = "resolve_local_uncached"
+			}
+			b.WriteString("      - matches: \"qtype PTR\"\n")
+			fmt.Fprintf(&b, "        exec: goto %s\n", ptrTarget)
+		}
 		b.WriteString("      - matches: \"!qtype A AAAA\"\n")
 		b.WriteString("        exec: goto resolve_non_a_aaaa\n")
 		b.WriteString("      - exec: goto resolve_unclassified\n\n")
@@ -806,10 +827,6 @@ func writeFallbackPlugin(b *strings.Builder, tag, primary, secondary string, thr
 	fmt.Fprintf(b, "      primary: %s\n", primary)
 	fmt.Fprintf(b, "      secondary: %s\n", secondary)
 	fmt.Fprintf(b, "      threshold: %d\n\n", thresholdMs)
-}
-
-func fallbackThresholdMs(d time.Duration) int {
-	return config.FallbackThresholdMs(d)
 }
 
 func yamlQuote(s string) string {

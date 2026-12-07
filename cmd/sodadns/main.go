@@ -277,12 +277,20 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	st.SwapCurrentBytes = nil
+	controllerAlive := true
 	if st.ControllerPID > 0 && !isProcessAlive(st.ControllerPID) {
+		controllerAlive = false
 		st.Healthy = false
 		st.State = supervisor.StateDegraded
 		if !slices.Contains(st.DegradedReasons, "controller_not_running") {
 			st.DegradedReasons = append(st.DegradedReasons, "controller_not_running")
 			slices.Sort(st.DegradedReasons)
+		}
+	}
+	if controllerAlive && st.ControllerPID > 0 {
+		if swapBytes, ok := readControllerSwapBytes(st.ControllerPID); ok {
+			st.SwapCurrentBytes = &swapBytes
 		}
 	}
 
@@ -311,6 +319,8 @@ func defaultStatusRunDir() string {
 	}
 	return "/run/sodadns"
 }
+
+var readControllerSwapBytes = supervisor.ReadCgroupV2SwapCurrentBytes
 
 func isProcessAlive(pid int) bool {
 	err := syscall.Kill(pid, 0)
