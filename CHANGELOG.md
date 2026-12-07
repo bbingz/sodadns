@@ -2,6 +2,30 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-07 (Backlog closeout #12/#13/#15, live swap_current_bytes observability #19, and 16.5h overnight soak README/diagram refresh)
+
+- **Unbound Authoritative `local-zone` & `local-data` Extraction (Closes #12)**:
+  - Simplified `ParseUnboundCustomLocalDomainsWithBaseDir` (`internal/render/unbound.go`) to extract all authoritative/intercepting `local-zone` types (`static`, `redirect`, `inform_redirect`, `deny`, `refuse`, `inform_deny`, `always_*`) as `domain:<zone>` and all valid `local-data` owners (public or private, `A`/`AAAA`/`CNAME`/`TXT`, etc.) as `full:<owner>` when not already covered by an authoritative zone, while preserving last-directive-wins overrides to non-authoritative zones (`transparent`, `typetransparent`, `inform`) and rejecting root `"."` or wildcard `*` names.
+  - Fixed `unquoteUnboundString` to handle backslash-escaped quotes inside `local-data:` strings (e.g. `TXT` records).
+  - Decoupled `scripts/live-e2e.sh` offline Internet simulation fixtures from `static` `local-zone`s onto a local `mock_root` UDP responder behind `forward-zone: "."` (with `do-not-query-localhost: no`), and added live E2E coverage in Stage 6 for public-IP `static` overrides, empty `static` block zones beating `force_nocn.txt`, and public-IP `local-data` under `transparent` zones.
+- **Non-Racing `DNSSEC=yes + CNFALL=yes` CN Fallback (Closes #13)**:
+  - Verified OxiDNS `v1.7.1` `src/plugin/executor/fallback.rs` (`threshold: 0` starts secondary immediately, whereas `always_standby: false` cancels secondary on `PrimaryState::Success` and wakes it immediately on `PrimaryState::Failed`).
+  - Added `config.DNSSECFallbackThresholdMs` (`QUERY_TIMEOUT + 500ms`) and applied it to `fallback_cn` when `DNSSEC=yes + CNFALL=yes` (`internal/render/oxidns.go`) so slow cold DNSSEC validations finish on Unbound without racing unvalidated `CN_FALLBACK_UPSTREAMS`, while Unbound failure/timeout still fails over immediately. Updated `DetectConfigWarnings` wording accordingly and removed the redundant `fallbackThresholdMs` wrapper.
+  - Added Stage 12 live E2E coverage in `scripts/live-e2e.sh` (`cn-slow-dnssec.example` delayed `1.8s` with `infra-cache-min-rtt: 2500`, asserting `SERVFAIL` with `0` hits on `MOCK_CN_PORT`).
+- **Optional Local-Only Public `PTR` Routing (`PTR_LOCAL_ONLY`, Closes #15)**:
+  - Added `PTR_LOCAL_ONLY` boolean env var (`internal/config/config.go`, default `no` for backward compatibility; enabled in `deploy/docker-compose.campus.yaml`).
+  - When `PTR_LOCAL_ONLY=yes` under `CNAUTO=yes`, routes unmatched `qtype PTR` queries directly to Unbound ahead of `!qtype A AAAA` (`resolve_local`, or `resolve_local_uncached` when `CUSTOM_FORWARD` is set with `AUTO_FORWARD=no` so `$cache_main` never executes twice along the PTR path), preventing lame public reverse delegations from overflowing overseas DoH/`SOCKS5` while letting explicit `force_forward.txt`/`force_nocn.txt` overrides still win.
+  - Added unit tests for all cache-topology combinations and live E2E coverage in Stages 6 and 11.
+- **Live Read-Only `swap_current_bytes` Observability in `sodadns status` (Closes #19)**:
+  - Added optional `SwapCurrentBytes *int64` (`json:"swap_current_bytes,omitempty"`) and `ReadCgroupV2SwapCurrentBytes` (`internal/supervisor/status.go`) resolving `/proc/<controller_pid>/cgroup` (`0::<relpath>`) -> `/sys/fs/cgroup/<relpath>/memory.swap.current` on Linux with traversal checks.
+  - Sampled live on demand inside `cmd/sodadns` `runStatus` only when the controller PID is alive (clearing any stale field read from disk first), keeping `${RUN_DIR}/status.json` strictly zero-idle-write and never coupling swap usage to `healthy`/`state`/`degraded_reasons`.
+- **16.5h Overnight Soak Documentation & Diagram Refresh (`README.md`, `README.zh-CN.md`, `AGENTS.md`, `docs/assets/*.{svg,png}`, `MEMO.md`)**:
+  - Upgraded sanitized live production telemetry across both READMEs and EN/zh-CN `performance-benchmarks` + `vs-paopaodns` diagrams from the 2h snapshot to the completed `16.5h` overnight soak (`6,253,242` SodaDNS / `~15.44M` frontend queries, `99.9998%` `lazy_refresh`, `1.05 ms` peak expired-repeat `p50` with `100% < 50 ms`, `0.69 ms` overnight wake `p50` with `2,674/2,674 <= 45 ms`, flat `476.4 MiB` peak RSS zero leak, `16.5h` frozen `status.json`, and `0` external probe drops), plus empirical note on unmitigated `runc 1.5.2` `~60 MiB` swap after `daemon-reload`.
+  - Documented `#12`, `#13`, `PTR_LOCAL_ONLY`, and `swap_current_bytes` across `README.md`, `README.zh-CN.md`, and `AGENTS.md`.
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8 YAML files, `actionlint`, full-history hygiene); local Unbound 1.26.2 `unbound-checkconf` syntax check on new `forward-zone: "."` + `infra-cache-min-rtt: 2500`; `live-e2e.sh` 72/72 embedded Python AST PASS; Markdown links/anchors, table width (max unbroken code token `32` EN / `30` zh-CN), visual PNG inspection of updated diagrams, and `comment-sicko` static audit (all 6 findings resolved).
+  - `CHECKS_NOT_RUN`: Full 24-stage `./scripts/live-e2e.sh` and `--read-only` Docker smoke run locally (no local `oxidns` binary and Docker is banned on this host; deferred to GitHub Actions CI on the PR).
+
 ## 2026-12-06 (systemd cgroup v2 swap-cap durability workaround and docs for runc < 1.6.0, Closes #17)
 
 - **Dedicated Systemd Parent Slice & Compose Option (`deploy/systemd/sodadns.slice`, `deploy/docker-compose.campus.yaml`)**:

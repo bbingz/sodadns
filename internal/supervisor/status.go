@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +47,7 @@ type RuntimeStatus struct {
 	ControllerPID           int                         `json:"controller_pid"`
 	UnboundPID              int                         `json:"unbound_pid,omitempty"`
 	OxiDNSPID               int                         `json:"oxidns_pid,omitempty"`
+	SwapCurrentBytes        *int64                      `json:"swap_current_bytes,omitempty"`
 	WatchCustom             bool                        `json:"watch_custom"`
 	LastScanAt              string                      `json:"last_scan_at,omitempty"`
 	LastReloadAt            string                      `json:"last_reload_at,omitempty"`
@@ -98,6 +101,9 @@ func (st RuntimeStatus) FormatText() string {
 		fmt.Fprintf(&b, "lkg_files: %s\n", strings.Join(st.LKGFiles, ", "))
 	}
 	fmt.Fprintf(&b, "pids: controller=%d unbound=%d oxidns=%d\n", st.ControllerPID, st.UnboundPID, st.OxiDNSPID)
+	if st.SwapCurrentBytes != nil {
+		fmt.Fprintf(&b, "swap_current_bytes: %d\n", *st.SwapCurrentBytes)
+	}
 	fmt.Fprintf(&b, "watch_custom: %t\n", st.WatchCustom)
 	if st.StartedAt != "" {
 		fmt.Fprintf(&b, "started_at: %s\n", st.StartedAt)
@@ -403,4 +409,68 @@ func writeStatusAtomic(path string, data []byte) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func ReadCgroupV2SwapCurrentBytes(pid int) (int64, bool) {
+	if runtime.GOOS != "linux" {
+		return 0, false
+	}
+	return readCgroupV2SwapCurrentBytesFrom("/proc", "/sys/fs/cgroup", pid)
+}
+
+func readCgroupV2SwapCurrentBytesFrom(procRoot, cgroupRoot string, pid int) (int64, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	cgRaw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return 0, false
+	}
+	relPath, ok := parseCgroupV2RelPath(string(cgRaw))
+	if !ok {
+		return 0, false
+	}
+	swapPath := filepath.Join(cgroupRoot, "memory.swap.current")
+	if relPath != "" {
+		swapPath = filepath.Join(cgroupRoot, relPath, "memory.swap.current")
+	}
+	raw, err := os.ReadFile(swapPath)
+	if err != nil {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseCgroupV2RelPath(raw string) (string, bool) {
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(line, "0::") {
+			continue
+		}
+		rel := strings.TrimSpace(strings.TrimPrefix(line, "0::"))
+		if rel == "" || strings.ContainsRune(rel, '\x00') {
+			return "", false
+		}
+		rel = strings.TrimPrefix(rel, "/")
+		if rel == "" {
+			return "", true
+		}
+		for _, seg := range strings.Split(rel, "/") {
+			if seg == ".." {
+				return "", false
+			}
+		}
+		cleanRel := filepath.Clean(rel)
+		if cleanRel == "." {
+			return "", true
+		}
+		if cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+			return "", false
+		}
+		return cleanRel, true
+	}
+	return "", false
 }

@@ -61,7 +61,7 @@
   <rect x="386" y="112" width="150" height="26" rx="13" fill="#FEF2F2" stroke="#FECACA" stroke-width="1"/>
   <text x="461" y="129.5" text-anchor="middle" class="t-sans" font-size="11.5" font-weight="500" fill="#B91C1C">停更于 2024-08-28</text>
   <rect x="644" y="98" width="514" height="426" rx="20" fill="#F8FBFF" stroke="#93C5FD" stroke-width="1.5" filter="url(#blue-glow)"/>
-  <text x="666" y="132" class="t-sans" font-size="17" font-weight="600" fill="#1E3A8A">SodaDNS v0.2.2</text>
+  <text x="666" y="132" class="t-sans" font-size="17" font-weight="600" fill="#1E3A8A">SodaDNS</text>
   <rect x="1008" y="112" width="128" height="26" rx="13" fill="#E8F2FF" stroke="#BFDBFE" stroke-width="1"/>
   <text x="1072" y="129.5" text-anchor="middle" class="t-sans" font-size="11.5" font-weight="600" fill="#1D4ED8">Go 1.27 + Rust + C</text>
   <path d="M 564 210 L 636 210" fill="none" stroke="#2563EB" stroke-width="2" marker-end="url(#chev-blue)"/>
@@ -107,7 +107,7 @@
   <rect x="664" y="274" width="474" height="50" rx="14" fill="#FFFFFF" stroke="#DBEAFE" stroke-width="1.1"/>
   <circle cx="682" cy="299" r="4.5" fill="#2563EB"/>
   <text x="697" y="295" class="t-sans" font-size="12.8" font-weight="600" fill="#1E3A8A">0× 负缓存放大 · 96.1k QPS</text>
-  <text x="697" y="313" class="t-sans" font-size="11.3" fill="#475569">short_circuit 亚毫秒命中 + 合成 SOA · 过期重复 p50 1.03 ms</text>
+  <text x="697" y="313" class="t-sans" font-size="11.3" fill="#475569">short_circuit + 合成 SOA · 唤醒 p50 0.69 ms / 峰值 1.05 ms</text>
   <rect x="664" y="333" width="474" height="50" rx="14" fill="#FFFFFF" stroke="#DBEAFE" stroke-width="1.1"/>
   <circle cx="682" cy="358" r="4.5" fill="#2563EB"/>
   <text x="697" y="354" class="t-sans" font-size="12.8" font-weight="600" fill="#1E3A8A">确定性护栏 + LKG 自愈</text>
@@ -119,11 +119,11 @@
   <rect x="664" y="451" width="474" height="50" rx="14" fill="#FFFFFF" stroke="#DBEAFE" stroke-width="1.1"/>
   <circle cx="682" cy="476" r="4.5" fill="#2563EB"/>
   <text x="697" y="472" class="t-sans" font-size="12.8" font-weight="600" fill="#1E3A8A">零空转可观测与 HA 就绪</text>
-  <text x="697" y="490" class="t-sans" font-size="11.3" fill="#475569">启动 t=0 status.json · test --json · 错峰抖动 · memswap 禁 Swap</text>
+  <text x="697" y="490" class="t-sans" font-size="11.3" fill="#475569">t=0 status.json + 实时 swap_current_bytes · 错峰与防 Swap</text>
   <line x1="44" y1="542" x2="1156" y2="542" stroke="#ECEEF2" stroke-width="1"/>
   <circle cx="56" cy="569" r="6" fill="#FEF2F2" stroke="#F87171" stroke-width="1.5"/>
   <text x="70" y="573.5" class="t-sans" font-size="12.5" fill="#52525B">历史痛点 / 能力瓶颈</text>
   <circle cx="242" cy="569" r="6" fill="url(#blue-pill-grad)" stroke="#3B82F6" stroke-width="1.5"/>
   <text x="256" y="573.5" class="t-sans" font-size="12.5" fill="#52525B">SodaDNS 已验证改进</text>
-  <text x="1156" y="573.5" text-anchor="end" class="t-sans" font-size="12" font-style="italic" fill="#9CA3AF">SodaDNS v0.2.2 · Factual Architecture &amp; Verified Telemetry Comparison</text>
+  <text x="1156" y="573.5" text-anchor="end" class="t-sans" font-size="12" font-style="italic" fill="#9CA3AF">SodaDNS · Factual Architecture &amp; Verified Telemetry Comparison</text>
 </svg>

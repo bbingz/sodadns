@@ -3,7 +3,6 @@ package render
 import (
 	"bufio"
 	"fmt"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -85,7 +84,7 @@ func RenderUnboundConfigWithCustomDir(cfg config.Config, customDir string) strin
 		if replyTTL < 1 {
 			replyTTL = 30
 		}
-		clientTimeoutMs := max(200, fallbackThresholdMs(cfg.QueryTimeout)-300)
+		clientTimeoutMs := max(200, config.FallbackThresholdMs(cfg.QueryTimeout)-300)
 		if cfg.ServeExpiredClientTimeout != nil && *cfg.ServeExpiredClientTimeout >= 0 {
 			clientTimeoutMs = *cfg.ServeExpiredClientTimeout
 		}
@@ -107,30 +106,30 @@ func ParseUnboundCustomLocalDomains(path string) []string {
 
 func ParseUnboundCustomLocalDomainsWithBaseDir(path, baseDir string) []string {
 	localZones := make(map[string]string)
-	privateOwners := make(map[string]struct{})
+	localDataOwners := make(map[string]struct{})
 	domainRules := make(map[string]struct{})
 	visited := make(map[string]struct{})
 
-	parseUnboundCustomFile(path, baseDir, 0, visited, localZones, privateOwners, domainRules)
+	parseUnboundCustomFile(path, baseDir, 0, visited, localZones, localDataOwners, domainRules)
 
-	outSet := make(map[string]struct{}, len(domainRules)+len(localZones)+len(privateOwners))
+	outSet := make(map[string]struct{}, len(domainRules)+len(localZones)+len(localDataOwners))
 	for rule := range domainRules {
 		outSet[rule] = struct{}{}
 	}
 	for zone, zoneType := range localZones {
-		if classifyLocalZoneType(zoneType) == localZonePureBlocking {
+		if isAuthoritativeLocalZoneType(zoneType) {
 			outSet["domain:"+zone] = struct{}{}
 		}
 	}
-	for owner := range privateOwners {
+	for owner := range localDataOwners {
 		coveredByAuthZone := false
 		for zone, zoneType := range localZones {
-			if classifyLocalZoneType(zoneType) == localZoneNonAuthoritative {
+			if !isAuthoritativeLocalZoneType(zoneType) {
 				continue
 			}
 			if owner == zone || strings.HasSuffix(owner, "."+zone) {
-				outSet["domain:"+zone] = struct{}{}
 				coveredByAuthZone = true
+				break
 			}
 		}
 		if !coveredByAuthZone {
@@ -155,7 +154,7 @@ func parseUnboundCustomFile(
 	depth int,
 	visited map[string]struct{},
 	localZones map[string]string,
-	privateOwners map[string]struct{},
+	localDataOwners map[string]struct{},
 	domainRules map[string]struct{},
 ) {
 	if depth > 4 || path == "" {
@@ -229,12 +228,12 @@ func parseUnboundCustomFile(
 				if err == nil && len(matches) > 0 {
 					sort.Strings(matches)
 					for _, m := range matches {
-						parseUnboundCustomFile(m, baseDir, depth+1, visited, localZones, privateOwners, domainRules)
+						parseUnboundCustomFile(m, baseDir, depth+1, visited, localZones, localDataOwners, domainRules)
 					}
 					break
 				}
 				if _, stErr := os.Stat(pat); stErr == nil {
-					parseUnboundCustomFile(pat, baseDir, depth+1, visited, localZones, privateOwners, domainRules)
+					parseUnboundCustomFile(pat, baseDir, depth+1, visited, localZones, localDataOwners, domainRules)
 					break
 				}
 			}
@@ -251,37 +250,30 @@ func parseUnboundCustomFile(
 			}
 		case "local-data":
 			rr := unquoteUnboundString(val)
-			if owner, ok := parsePrivateLocalDataOwner(rr); ok {
-				privateOwners[owner] = struct{}{}
+			if owner, ok := parseLocalDataOwner(rr); ok {
+				localDataOwners[owner] = struct{}{}
 			}
 		}
 	}
 }
 
-type localZonePolicy uint8
-
-const (
-	localZoneNonAuthoritative localZonePolicy = iota
-	localZoneDataBacked
-	localZonePureBlocking
-)
-
-var localZonePolicies = map[string]localZonePolicy{
-	"static":          localZoneDataBacked,
-	"redirect":        localZoneDataBacked,
-	"inform_redirect": localZoneDataBacked,
-	"deny":            localZonePureBlocking,
-	"refuse":          localZonePureBlocking,
-	"inform_deny":     localZonePureBlocking,
-	"always_deny":     localZonePureBlocking,
-	"always_refuse":   localZonePureBlocking,
-	"always_nxdomain": localZonePureBlocking,
-	"always_nodata":   localZonePureBlocking,
-	"always_null":     localZonePureBlocking,
+var authoritativeLocalZoneTypes = map[string]struct{}{
+	"static":          {},
+	"redirect":        {},
+	"inform_redirect": {},
+	"deny":            {},
+	"refuse":          {},
+	"inform_deny":     {},
+	"always_deny":     {},
+	"always_refuse":   {},
+	"always_nxdomain": {},
+	"always_nodata":   {},
+	"always_null":     {},
 }
 
-func classifyLocalZoneType(zoneType string) localZonePolicy {
-	return localZonePolicies[strings.ToLower(strings.TrimSpace(zoneType))]
+func isAuthoritativeLocalZoneType(zoneType string) bool {
+	_, ok := authoritativeLocalZoneTypes[strings.ToLower(strings.TrimSpace(zoneType))]
+	return ok
 }
 
 func stripUnboundComment(line string) string {
@@ -347,9 +339,29 @@ func unquoteUnboundString(val string) string {
 	val = strings.TrimSpace(val)
 	if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') {
 		q := val[0]
-		if end := strings.IndexByte(val[1:], q); end >= 0 {
-			return val[1 : 1+end]
+		var b strings.Builder
+		b.Grow(len(val) - 2)
+		escaped := false
+		for i := 1; i < len(val); i++ {
+			c := val[i]
+			if escaped {
+				b.WriteByte(c)
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == q {
+				return b.String()
+			}
+			b.WriteByte(c)
 		}
+		if escaped {
+			b.WriteByte('\\')
+		}
+		return b.String()
 	}
 	return strings.Trim(val, `"'`)
 }
@@ -357,13 +369,13 @@ func unquoteUnboundString(val string) string {
 func normalizeUnboundZoneName(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = strings.TrimSuffix(s, ".")
-	if s == "" || s == "*" || strings.ContainsAny(s, " \t/\\\"'") {
+	if s == "" || strings.ContainsAny(s, " \t/\\\"'*") {
 		return ""
 	}
 	return s
 }
 
-func parsePrivateLocalDataOwner(rr string) (string, bool) {
+func parseLocalDataOwner(rr string) (string, bool) {
 	fields := strings.Fields(rr)
 	if len(fields) < 3 {
 		return "", false
@@ -372,34 +384,30 @@ func parsePrivateLocalDataOwner(rr string) (string, bool) {
 	if owner == "" {
 		return "", false
 	}
-	for i := 1; i < len(fields)-1; i++ {
-		rrType := strings.ToUpper(fields[i])
-		if rrType == "A" || rrType == "AAAA" {
-			ip, err := netip.ParseAddr(fields[i+1])
-			if err != nil {
-				return "", false
+	idx := 1
+	seenTTL, seenClass := false, false
+	for idx < len(fields) && (!seenTTL || !seenClass) {
+		if !seenTTL {
+			if _, err := strconv.Atoi(fields[idx]); err == nil {
+				seenTTL = true
+				idx++
+				continue
 			}
-			if isPrivateOrLocalIP(ip.Unmap()) {
-				return owner, true
-			}
-			return "", false
 		}
+		if !seenClass {
+			switch strings.ToUpper(fields[idx]) {
+			case "IN", "CH", "HS", "CS":
+				seenClass = true
+				idx++
+				continue
+			}
+		}
+		break
 	}
-	return "", false
-}
-
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-
-func isPrivateOrLocalIP(ip netip.Addr) bool {
-	if !ip.IsValid() {
-		return false
+	if idx+1 >= len(fields) {
+		return "", false
 	}
-	return ip.IsPrivate() ||
-		ip.IsLoopback() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() ||
-		cgnatPrefix.Contains(ip)
+	return owner, true
 }
 
 func unboundVerbosity(level config.LogLevel) int {

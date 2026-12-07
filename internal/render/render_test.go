@@ -214,8 +214,8 @@ func TestFallbackThresholdMs(t *testing.T) {
 		{in: 10 * time.Second, want: 2000},
 	}
 	for _, tc := range cases {
-		if got := fallbackThresholdMs(tc.in); got != tc.want {
-			t.Errorf("fallbackThresholdMs(%s) = %d, want %d", tc.in, got, tc.want)
+		if got := config.FallbackThresholdMs(tc.in); got != tc.want {
+			t.Errorf("FallbackThresholdMs(%s) = %d, want %d", tc.in, got, tc.want)
 		}
 	}
 }
@@ -714,8 +714,75 @@ func TestRenderOxiDNSConfigMatrix(t *testing.T) {
 		mustContain(t, tryUnclass, "matches: \"rcode SERVFAIL\"\n        exec: accept")
 		tryCN := gotDNSSEC[strings.Index(gotDNSSEC, "tag: try_cn_only"):strings.Index(gotDNSSEC, "tag: fallback_cn")]
 		mustNotContain(t, tryCN, `matches: "rcode SERVFAIL"`)
+		fbCN := gotDNSSEC[strings.Index(gotDNSSEC, "tag: fallback_cn"):strings.Index(gotDNSSEC, "tag: resolve_cn")]
+		mustContain(t, fbCN, "threshold: 3500")
+		fbNonA := gotDNSSEC[strings.Index(gotDNSSEC, "tag: fallback_non_a_aaaa"):strings.Index(gotDNSSEC, "tag: resolve_non_a_aaaa")]
+		mustContain(t, fbNonA, "threshold: 1500")
+		fbUnclass := gotDNSSEC[strings.Index(gotDNSSEC, "tag: fallback_unclassified"):strings.Index(gotDNSSEC, "tag: resolve_unclassified")]
+		mustContain(t, fbUnclass, "threshold: 1500")
 		tryNonA := gotDNSSEC[strings.Index(gotDNSSEC, "tag: try_non_a_unbound"):strings.Index(gotDNSSEC, "tag: fallback_non_a_aaaa")]
 		mustNotContain(t, tryNonA, `matches: "rcode SERVFAIL"`)
+
+		cfgDNSSECShort := baseTestConfig(t, map[string]string{
+			"DNSSEC":        "yes",
+			"CNFALL":        "yes",
+			"QUERY_TIMEOUT": "2s",
+		}, res)
+		gotDNSSECShort := RenderOxiDNSConfig(cfgDNSSECShort)
+		fbCNShort := gotDNSSECShort[strings.Index(gotDNSSECShort, "tag: fallback_cn"):strings.Index(gotDNSSECShort, "tag: resolve_cn")]
+		mustContain(t, fbCNShort, "threshold: 2500")
+		fbUnclassShort := gotDNSSECShort[strings.Index(gotDNSSECShort, "tag: fallback_unclassified"):strings.Index(gotDNSSECShort, "tag: resolve_unclassified")]
+		mustContain(t, fbUnclassShort, "threshold: 1000")
+	})
+
+	t.Run("ptr_local_only_routes_ptr_before_non_a_fallback", func(t *testing.T) {
+		cfgDefault := baseTestConfig(t, nil, res)
+		gotDefault := RenderOxiDNSConfig(cfgDefault)
+		mustNotContain(t, gotDefault, `matches: "qtype PTR"`)
+
+		cfgPtrLocal := baseTestConfig(t, map[string]string{
+			"PTR_LOCAL_ONLY": "yes",
+		}, res)
+		gotPtrLocal := RenderOxiDNSConfig(cfgPtrLocal)
+		mainSeq := gotPtrLocal[strings.Index(gotPtrLocal, "tag: main_sequence"):]
+		idxGeositeNoCN := strings.Index(mainSeq, `matches: "qname $geosite_nocn"`)
+		idxPtr := strings.Index(mainSeq, "matches: \"qtype PTR\"\n        exec: goto resolve_local")
+		idxNonA := strings.Index(mainSeq, `matches: "!qtype A AAAA"`)
+		if idxGeositeNoCN < 0 || idxPtr < 0 || idxNonA < 0 {
+			t.Fatalf("missing expected sequence rules in main_sequence:\n%s", mainSeq)
+		}
+		if !(idxGeositeNoCN < idxPtr && idxPtr < idxNonA) {
+			t.Fatalf("expected geosite_nocn (%d) < qtype PTR (%d) < !qtype A AAAA (%d)", idxGeositeNoCN, idxPtr, idxNonA)
+		}
+
+		cfgPtrCNAutoOff := baseTestConfig(t, map[string]string{
+			"CNAUTO":         "no",
+			"PTR_LOCAL_ONLY": "yes",
+		}, res)
+		mustNotContain(t, RenderOxiDNSConfig(cfgPtrCNAutoOff), `matches: "qtype PTR"`)
+
+		cfgPtrCustomForward := baseTestConfig(t, map[string]string{
+			"PTR_LOCAL_ONLY": "yes",
+			"CUSTOM_FORWARD": "udp://192.168.1.2:53",
+			"AUTO_FORWARD":   "no",
+		}, res)
+		gotPtrCF := RenderOxiDNSConfig(cfgPtrCustomForward)
+		mustContain(t, gotPtrCF, "tag: resolve_local_uncached")
+		ptrUncachedSeq := gotPtrCF[strings.Index(gotPtrCF, "tag: resolve_local_uncached"):strings.Index(gotPtrCF, "tag: resolve_overseas")]
+		mustNotContain(t, ptrUncachedSeq, "$cache_main")
+		mustContain(t, ptrUncachedSeq, "$forward_unbound")
+		mainSeqCF := gotPtrCF[strings.Index(gotPtrCF, "tag: main_sequence"):]
+		mustContain(t, mainSeqCF, "matches: \"qtype PTR\"\n        exec: goto resolve_local_uncached")
+
+		cfgPtrAutoForward := baseTestConfig(t, map[string]string{
+			"PTR_LOCAL_ONLY": "yes",
+			"CUSTOM_FORWARD": "udp://192.168.1.2:53",
+			"AUTO_FORWARD":   "yes",
+		}, res)
+		gotPtrAF := RenderOxiDNSConfig(cfgPtrAutoForward)
+		mustNotContain(t, gotPtrAF, "tag: resolve_local_uncached")
+		mainSeqAF := gotPtrAF[strings.Index(gotPtrAF, "tag: main_sequence"):]
+		mustContain(t, mainSeqAF, "matches: \"qtype PTR\"\n        exec: goto resolve_local")
 	})
 }
 
@@ -1562,13 +1629,19 @@ server:
   local-data: "a.ad.example. 60 IN A 10.9.0.3"
   local-zone: "trans.example." transparent
   local-data: 'priv.trans.example. 60 IN A 192.168.2.50'
+  local-data: "pub.trans.example. 60 IN A 203.0.113.9"
+  local-data: "txt.trans.example. IN TXT \"v=1\""
   local-zone: "inf.example." inform
   local-data: "priv.inf.example. 60 IN A 192.168.3.50"
   local-data: "bare.office.example. 60 IN A 10.20.30.40"
   local-data: "cgnat.office.example. 60 IN A 100.64.1.2"
   local-data: "ula.office.example. 60 IN AAAA fd12::1"
-  local-zone: "public-mock.example." static
-  local-data: "public-mock.example. 60 IN A 93.184.216.34"
+  local-data: "pub-bare.office.example. IN 60 A 203.0.113.10"
+  local-data: "truncated.office.example. 60 IN"
+  local-zone: "public-override.example." static
+  local-data: "public-override.example. 60 IN A 203.0.113.5"
+  local-zone: "empty-static.example." static
+  local-zone: "empty-redirect.example." redirect
   include: "rel-extra.conf"
 forward-zone:
   name: "intranet.example."
@@ -1590,14 +1663,20 @@ stub-zone:
 		"domain:auth.example",
 		"domain:campus.example",
 		"domain:corp.example",
+		"domain:empty-redirect.example",
+		"domain:empty-static.example",
 		"domain:id.example",
 		"domain:inline.example",
 		"domain:intranet.example",
 		"domain:ir.example",
+		"domain:public-override.example",
 		"full:bare.office.example",
 		"full:cgnat.office.example",
 		"full:priv.inf.example",
 		"full:priv.trans.example",
+		"full:pub-bare.office.example",
+		"full:pub.trans.example",
+		"full:txt.trans.example",
 		"full:ula.office.example",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
@@ -1605,7 +1684,7 @@ stub-zone:
 	}
 }
 
-func TestParseUnboundCustomPureBlockingLocalZones(t *testing.T) {
+func TestParseUnboundCustomAuthoritativeLocalZones(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "unbound_custom.conf")
 	content := `
 server:
@@ -1619,12 +1698,15 @@ server:
   local-zone: "ideny.example." inform_deny
   local-zone: "canceled.example." always_nxdomain
   local-zone: "canceled.example." transparent
+  local-zone: "canceled-static.example." static
+  local-zone: "canceled-static.example." typetransparent
   local-zone: "." always_nxdomain
+  local-zone: "." static
   local-zone: "bare-static.example." static
   local-zone: "bare-redirect.example." redirect
   local-zone: "bare-inform-redirect.example." inform_redirect
-  local-zone: "public-mock.example." static
-  local-data: "public-mock.example. 60 IN A 93.184.216.34"
+  local-zone: "public-override.example." static
+  local-data: "public-override.example. 60 IN A 203.0.113.5"
 `
 	mustWrite(t, path, content)
 
@@ -1632,15 +1714,23 @@ server:
 	want := []string{
 		"domain:adeny.example",
 		"domain:aref.example",
+		"domain:bare-inform-redirect.example",
+		"domain:bare-redirect.example",
+		"domain:bare-static.example",
 		"domain:deny.example",
 		"domain:ideny.example",
 		"domain:nodata.example",
 		"domain:null.example",
 		"domain:nx.example",
+		"domain:public-override.example",
 		"domain:refuse.example",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("ParseUnboundCustomLocalDomains() = %v, want %v", got, want)
+	}
+
+	if uq := unquoteUnboundString(`"txt.trans.example. IN TXT \"v=1\""`); uq != `txt.trans.example. IN TXT "v=1"` {
+		t.Fatalf("unquoteUnboundString escaped quotes = %q, want %q", uq, `txt.trans.example. IN TXT "v=1"`)
 	}
 }
 

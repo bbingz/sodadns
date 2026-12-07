@@ -459,8 +459,8 @@ SODADNS_BIN="${WORK_DIR}/sodadns"
 "${SODADNS_BIN}" version
 
 step "Allocating free localhost ports"
-read -r DNS_PORT UB_PORT API_PORT MOCK_OVERSEAS_PORT MOCK_CN_PORT MOCK_CF_PORT < <(alloc_ports tcpudp tcpudp tcp udp udp udp)
-echo "Ports: DNS=${DNS_PORT} UNBOUND=${UB_PORT} API=${API_PORT} MOCK_OVERSEAS=${MOCK_OVERSEAS_PORT} MOCK_CN=${MOCK_CN_PORT} MOCK_CF=${MOCK_CF_PORT}"
+read -r DNS_PORT UB_PORT API_PORT MOCK_OVERSEAS_PORT MOCK_CN_PORT MOCK_CF_PORT MOCK_ROOT_PORT < <(alloc_ports tcpudp tcpudp tcp udp udp udp udp)
+echo "Ports: DNS=${DNS_PORT} UNBOUND=${UB_PORT} API=${API_PORT} MOCK_OVERSEAS=${MOCK_OVERSEAS_PORT} MOCK_CN=${MOCK_CN_PORT} MOCK_CF=${MOCK_CF_PORT} MOCK_ROOT=${MOCK_ROOT_PORT}"
 
 step "Writing test harnesses (mock DNS responders, mock SOCKS5, blackhole TCP, DNS query helper)"
 cat > "${WORK_DIR}/mock_overseas_dns.py" <<'PY'
@@ -543,6 +543,7 @@ DNS_FLAG_QR = 0x80
 DNS_FLAG_RD = 0x01
 DNS_FLAG_RA = 0x80
 RCODE_NOERROR = 0
+RCODE_SERVFAIL = 2
 RCODE_NXDOMAIN = 3
 
 
@@ -552,6 +553,11 @@ def rr_a(ip: str, ttl: int = 120) -> bytes:
 
 def rr_aaaa(ip: str, ttl: int = 120) -> bytes:
     return b"\xc0\x0c" + struct.pack("!HHIH", 28, 1, ttl, 16) + socket.inet_pton(socket.AF_INET6, ip)
+
+
+def rr_ptr(target: str, ttl: int = 120) -> bytes:
+    rdata = encode_name(target)
+    return b"\xc0\x0c" + struct.pack("!HHIH", 12, 1, ttl, len(rdata)) + rdata
 
 
 def rr_txt(text: str, ttl: int = 120) -> bytes:
@@ -578,13 +584,44 @@ def build_response(req: bytes, qname: str, qtype: int, question: bytes) -> bytes
         header = txid + bytes([flags_hi, DNS_FLAG_RA | RCODE_NXDOMAIN]) + struct.pack("!HHHH", 1, 0, 1, 0)
         return header + question + SOA_RR
 
+    def servfail() -> bytes:
+        header = txid + bytes([flags_hi, DNS_FLAG_RA | RCODE_SERVFAIL]) + struct.pack("!HHHH", 1, 0, 0, 0)
+        return header + question
+
+    if ROLE == "mock_root":
+        if qname == "cn-local-test.example":
+            if qtype == 1:
+                return ok_answer(rr_a("223.5.5.5"))
+            if qtype == 28:
+                return ok_answer(rr_aaaa("2400:3200::1"))
+            return nodata(with_soa=True)
+        if qname == "unclassified-cn.example" and qtype == 1:
+            return ok_answer(rr_a("223.5.5.5"))
+        if qname == "unclassified-overseas.example" and qtype == 1:
+            return ok_answer(rr_a("93.184.216.34"))
+        if qname == "unclassified-nx.example":
+            return nxdomain()
+        if qname == "unclassified-nodata.example":
+            if qtype == 16:
+                return ok_answer(rr_txt("only-txt"))
+            return nodata(with_soa=True)
+        if qname == "hotreload-nocn.example" and qtype == 1:
+            return ok_answer(rr_a("223.5.5.5"))
+        if qname == "rule-update-e2e.example" and qtype == 1:
+            return ok_answer(rr_a("93.184.216.34"))
+        if qname == "8.8.8.8.in-addr.arpa" and qtype == 12:
+            return servfail()
+        return nxdomain()
+
     if ROLE == "dnssec_unsigned":
+        if qname == "cn-slow-dnssec.example" and qtype == 1:
+            time.sleep(1.8)
         if qtype == 1:
             return ok_answer(rr_a("93.184.216.34", ttl=60))
         return nodata(with_soa=False)
 
     if ROLE == "cn_fallback":
-        if qname == "cn-local-test.example" and qtype == 1:
+        if qname in ("cn-local-test.example", "cn-slow-dnssec.example") and qtype == 1:
             return ok_answer(rr_a("223.5.5.5"))
         return nxdomain()
 
@@ -627,6 +664,9 @@ def build_response(req: bytes, qname: str, qtype: int, question: bytes) -> bytes
 
     if qname == "unclassified-timeout.example" and qtype == 1:
         return ok_answer(rr_a("198.51.100.88"))
+
+    if qname == "8.8.8.8.in-addr.arpa" and qtype == 12:
+        return ok_answer(rr_ptr("dns.google"))
 
     if (
         qname == "nx-e2e.example"
@@ -1156,6 +1196,7 @@ for _ in range(qd):
 ips = []
 txts = []
 cnames = []
+ptrs = []
 ttls = []
 for _ in range(an):
     pos = skip_name(resp, pos)
@@ -1171,6 +1212,8 @@ for _ in range(an):
         ips.append(socket.inet_ntop(socket.AF_INET6, rdata))
     elif rrclass == 1 and rrtype == 5:
         cnames.append(decode_name(resp, rdata_start))
+    elif rrclass == 1 and rrtype == 12:
+        ptrs.append(decode_name(resp, rdata_start))
     elif rrclass == 1 and rrtype == 16:
         idx = 0
         chunks = []
@@ -1187,6 +1230,7 @@ print(json.dumps({
     "ips": ips,
     "txts": txts,
     "cnames": cnames,
+    "ptrs": ptrs,
     "min_ttl": min(ttls) if ttls else None,
     "latency_ms": round(elapsed_ms, 3),
 }))
@@ -1213,6 +1257,13 @@ MOCK_CF_PID="$!"
 track_pid "${MOCK_CF_PID}"
 wait_file "${MOCK_CF_PID}" "${MOCK_CF_READY}" "mock custom_forward DNS"
 
+MOCK_ROOT_STATS="${WORK_DIR}/mock-root-stats.json"
+MOCK_ROOT_READY="${WORK_DIR}/mock-root.ready"
+python3 "${WORK_DIR}/mock_overseas_dns.py" "${MOCK_ROOT_PORT}" "${MOCK_ROOT_STATS}" "${MOCK_ROOT_READY}" mock_root 0.002 >"${WORK_DIR}/mock-root.log" 2>&1 &
+MOCK_ROOT_PID="$!"
+track_pid "${MOCK_ROOT_PID}"
+wait_file "${MOCK_ROOT_PID}" "${MOCK_ROOT_READY}" "mock root DNS"
+
 cat > "${SEED_CUSTOM_DIR}/hosts.txt" <<'EOF'
 # E2E custom hosts entry
 192.0.2.10 local.sodadns.test
@@ -1222,24 +1273,25 @@ cat > "${SEED_CUSTOM_DIR}/force_nocn.txt" <<'EOF'
 domain:overseas-test.example
 domain:v6only-overseas.example
 domain:nx-e2e.example
+domain:corp-empty-static.example
 EOF
 cat > "${SEED_CUSTOM_DIR}/force_cn.txt" <<'EOF'
 # E2E forced CN entries
 domain:cn-local-test.example
 EOF
-cat > "${SEED_CUSTOM_DIR}/unbound_custom.conf" <<'EOF'
+cat > "${SEED_CUSTOM_DIR}/unbound_custom.conf" <<EOF
+forward-zone:
+  name: "."
+  forward-addr: 127.0.0.1@${MOCK_ROOT_PORT}
+
 server:
-  local-zone: "cn-local-test.example." static
-  local-data: "cn-local-test.example. 120 IN A 223.5.5.5"
-  local-data: "cn-local-test.example. 120 IN AAAA 2400:3200::1"
-  local-zone: "unclassified-cn.example." static
-  local-data: "unclassified-cn.example. 120 IN A 223.5.5.5"
-  local-zone: "unclassified-overseas.example." static
-  local-data: "unclassified-overseas.example. 120 IN A 93.184.216.34"
-  local-zone: "unclassified-nx.example." static
-  local-zone: "unclassified-nodata.example." static
-  local-data: "unclassified-nodata.example. 120 IN TXT \"only-txt\""
+  do-not-query-localhost: no
   local-zone: "corp-blocked.lan." static
+  local-zone: "corp-public-override.example." static
+  local-data: "corp-public-override.example. 120 IN A 203.0.113.5"
+  local-zone: "corp-empty-static.example." static
+  local-zone: "corp-trans.example." transparent
+  local-data: "api.corp-trans.example. 120 IN A 203.0.113.9"
 EOF
 
 cp -a "${SEED_CUSTOM_DIR}/." "${DATA_DIR}/custom/"
@@ -1250,7 +1302,8 @@ unset SOCKS5 API_USER API_PASS API_WEBUI CACHE_PERSIST DNSSEC CACHE_SIZE \
       CN_FALLBACK_UPSTREAMS SERVE_EXPIRED_TTL SERVE_EXPIRED_REPLY_TTL SERVE_EXPIRED_CLIENT_TIMEOUT \
       ALLOW_CLIENTS UNBOUND_IPV6 CUSTOM_FORWARD CUSTOM_FORWARD_TTL SERVER_IP \
       AUTO_FORWARD EXPIRED_FLUSH USE_MARK_DATA CN_TRACKER RULES_TTL SHUFFLE \
-      WATCH_CUSTOM GEOIP_URL GEOSITE_URL UPDATE_JITTER RULES_REQUIRE_CHECKSUM
+      WATCH_CUSTOM GEOIP_URL GEOSITE_URL UPDATE_JITTER RULES_REQUIRE_CHECKSUM \
+      PTR_LOCAL_ONLY
 
 export DATA_DIR RUN_DIR DEFAULTS_DIR UNBOUND_BIN UNBOUND_CHECK_BIN UNBOUND_ANCHOR_BIN OXIDNS_BIN
 export CNAUTO=yes
@@ -1423,9 +1476,30 @@ tot_before="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
 loc_lan="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" corp-blocked.lan A)"
 loc_home="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" printer.home.arpa A)"
 loc_ptr="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" 1.1.168.192.in-addr.arpa PTR)"
+loc_pub_static="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" corp-public-override.example A)"
+loc_empty_static="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" corp-empty-static.example A)"
+loc_pub_trans="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" api.corp-trans.example A)"
 tot_after="$(mock_stat_total "${MOCK_OVERSEAS_STATS}")"
-echo "local queries => lan=${loc_lan} home.arpa=${loc_home} ptr=${loc_ptr} (mock_delta=$((tot_after - tot_before)))"
-[[ $((tot_after - tot_before)) -eq 0 ]] || die "local/private queries leaked to mock overseas"
+echo "local queries => lan=${loc_lan} home.arpa=${loc_home} ptr=${loc_ptr} pub_static=${loc_pub_static} empty_static=${loc_empty_static} pub_trans=${loc_pub_trans} (mock_delta=$((tot_after - tot_before)))"
+[[ $((tot_after - tot_before)) -eq 0 ]] || die "local/private/static-override queries leaked to mock overseas"
+python3 - "${loc_pub_static}" "${loc_empty_static}" "${loc_pub_trans}" <<'PY'
+import json, sys
+pub_static, empty_static, pub_trans = [json.loads(a) for a in sys.argv[1:]]
+assert pub_static["rcode"] == 0 and "203.0.113.5" in pub_static["ips"], f"expected public-IP static override 203.0.113.5: {pub_static}"
+assert empty_static["rcode"] == 3, f"expected empty static block zone NXDOMAIN despite force_nocn: {empty_static}"
+assert pub_trans["rcode"] == 0 and "203.0.113.9" in pub_trans["ips"], f"expected public-IP transparent local-data 203.0.113.9: {pub_trans}"
+PY
+
+pub_ptr_before="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "8.8.8.8.in-addr.arpa")"
+pub_ptr_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DNS_PORT}" 8.8.8.8.in-addr.arpa PTR)"
+pub_ptr_after="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "8.8.8.8.in-addr.arpa")"
+echo "8.8.8.8.in-addr.arpa PTR (PTR_LOCAL_ONLY=no default) => ${pub_ptr_res} (mock_delta=$((pub_ptr_after - pub_ptr_before)))"
+python3 - "${pub_ptr_res}" "${pub_ptr_before}" "${pub_ptr_after}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "dns.google" in res["ptrs"], f"expected default public PTR fallback to dns.google: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) >= 1, "expected default public PTR SERVFAIL to fall back to mock overseas"
+PY
 
 step "7/24 Running full sodadns test (7 checks PASS)"
 selftest_out="$("${SODADNS_BIN}" test \
@@ -1596,6 +1670,7 @@ UNBOUND_PORT="${V6A_UB_PORT}" \
 API_LISTEN="127.0.0.1:${V6A_API_PORT}" \
 CNAUTO=yes \
 IPV6=cn_only \
+PTR_LOCAL_ONLY=yes \
 "${SODADNS_BIN}" run >"${WORK_DIR}/v6-cn-only.log" 2>&1 &
 V6A_PID="$!"
 track_pid "${V6A_PID}"
@@ -1610,6 +1685,17 @@ cn = json.loads(sys.argv[1])
 ov = json.loads(sys.argv[2])
 assert cn["rcode"] == 0 and "2400:3200::1" in cn["ips"], f"expected CN AAAA 2400:3200::1: {cn}"
 assert ov["rcode"] == 0 and ov["answers"] == 0, f"expected overseas AAAA suppressed (NOERROR 0 answers): {ov}"
+PY
+
+ptr_loc_before="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "8.8.8.8.in-addr.arpa")"
+ptr_loc_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${V6A_DNS_PORT}" 8.8.8.8.in-addr.arpa PTR)"
+ptr_loc_after="$(mock_stat_qname "${MOCK_OVERSEAS_STATS}" "8.8.8.8.in-addr.arpa")"
+echo "8.8.8.8.in-addr.arpa PTR (PTR_LOCAL_ONLY=yes) => ${ptr_loc_res} (mock_delta=$((ptr_loc_after - ptr_loc_before)))"
+python3 - "${ptr_loc_res}" "${ptr_loc_before}" "${ptr_loc_after}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 2 and res["answers"] == 0, f"expected PTR_LOCAL_ONLY=yes to return local SERVFAIL without overseas fallback: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "PTR_LOCAL_ONLY=yes leaked public PTR to mock overseas"
 PY
 stop_clean_and_verify "${V6A_PID}" "${V6A_RUN_DIR}" "sodadns IPV6=cn_only" 1
 
@@ -1661,6 +1747,7 @@ cp -a "${SEED_CUSTOM_DIR}/." "${DS_DATA_DIR}/custom/"
 cat > "${DS_DATA_DIR}/custom/unbound_custom.conf" <<EOF
 server:
   do-not-query-localhost: no
+  infra-cache-min-rtt: 2500
   local-zone: "cn-local-test.example." static
   local-data: "cn-local-test.example. 120 IN A 223.5.5.5"
 
@@ -1671,6 +1758,7 @@ EOF
 cat > "${DS_DATA_DIR}/custom/force_cn.txt" <<'EOF'
 domain:cn-local-test.example
 domain:cn-bogus-dnssec.example
+domain:cn-slow-dnssec.example
 EOF
 cat > "${DS_DATA_DIR}/custom/force_nocn.txt" <<'EOF'
 domain:overseas-test.example
@@ -1747,14 +1835,28 @@ PY
 
 ds_mock_bogus="$(mock_stat_qname "${DS_MOCK_STATS}" "dnssec-bogus.example")"
 ds_mock_cn_bogus="$(mock_stat_qname "${DS_MOCK_STATS}" "cn-bogus-dnssec.example")"
+ds_cn_slow_before="$(mock_stat_total "${MOCK_CN_STATS}")"
+ds_slow_cn="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${DS_DNS_PORT}" cn-slow-dnssec.example A 5.0)"
+ds_cn_slow_after="$(mock_stat_total "${MOCK_CN_STATS}")"
+ds_mock_cn_slow="$(mock_stat_qname "${DS_MOCK_STATS}" "cn-slow-dnssec.example")"
+echo "cn-slow-dnssec.example A (1.8s > 1.5s default threshold, DNSSEC=yes + CNFALL=yes) => ${ds_slow_cn} (mock_cn_tot_delta=$((ds_cn_slow_after - ds_cn_slow_before)))"
+python3 - "${ds_slow_cn}" "${ds_cn_slow_before}" "${ds_cn_slow_after}" "${ds_mock_cn_slow}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 2 and res["answers"] == 0, f"expected SERVFAIL (2) with 0 answers on slow DNSSEC validation: {res}"
+assert res["latency_ms"] >= 1500.0, f"expected slow DNSSEC validation >=1500ms to exceed default fallback threshold: {res}"
+assert int(sys.argv[3]) - int(sys.argv[2]) == 0, "slow DNSSEC validation raced unvalidated mock CN fallback"
+assert int(sys.argv[4]) >= 1, f"expected Unbound to query cn-slow-dnssec.example at unsigned mock, got {sys.argv[4]}"
+PY
 ds_mock_tot="$(mock_stat_total "${DS_MOCK_STATS}")"
-echo "dnssec_unsigned mock hits: total=${ds_mock_tot} dnssec-bogus=${ds_mock_bogus} cn-bogus-dnssec=${ds_mock_cn_bogus}"
-python3 - "${ds_mock_tot}" "${ds_mock_bogus}" "${ds_mock_cn_bogus}" <<'PY'
+echo "dnssec_unsigned mock hits: total=${ds_mock_tot} dnssec-bogus=${ds_mock_bogus} cn-bogus-dnssec=${ds_mock_cn_bogus} cn-slow-dnssec=${ds_mock_cn_slow}"
+python3 - "${ds_mock_tot}" "${ds_mock_bogus}" "${ds_mock_cn_bogus}" "${ds_mock_cn_slow}" <<'PY'
 import sys
-tot, bogus, cn_bogus = [int(a) for a in sys.argv[1:]]
-assert tot >= 2, f"expected dnssec_unsigned mock total >= 2, got {tot}"
+tot, bogus, cn_bogus, cn_slow = [int(a) for a in sys.argv[1:]]
+assert tot >= 3, f"expected dnssec_unsigned mock total >= 3, got {tot}"
 assert bogus >= 1, f"expected Unbound to query dnssec-bogus.example at unsigned mock, got {bogus}"
 assert cn_bogus >= 1, f"expected Unbound to query cn-bogus-dnssec.example at unsigned mock, got {cn_bogus}"
+assert cn_slow >= 1, f"expected Unbound to query cn-slow-dnssec.example at unsigned mock, got {cn_slow}"
 PY
 
 set +e
@@ -1947,12 +2049,6 @@ mkdir -p "${TTL_DATA_DIR}/custom" "${TTL_RUN_DIR}"
 cp -a "${SEED_CUSTOM_DIR}/." "${TTL_DATA_DIR}/custom/"
 cat >> "${TTL_DATA_DIR}/custom/force_nocn.txt" <<'EOF'
 domain:short-ttl.example
-EOF
-cat >> "${TTL_DATA_DIR}/custom/unbound_custom.conf" <<'EOF'
-  local-zone: "exact-live.example." static
-  local-zone: "hotreload-nocn.example." static
-  local-data: "hotreload-nocn.example. 60 IN A 223.5.5.5"
-  local-zone: "hot-static.example." static
 EOF
 cat > "${TTL_DATA_DIR}/custom/force_ttl_rules.txt" <<EOF
 ddns-live.example@127.0.0.1:${MOCK_CF_PORT}
@@ -2446,10 +2542,6 @@ RU_RUN_DIR="${WORK_DIR}/ru-run"
 RU_MIRROR_DIR="${WORK_DIR}/ru-mirror"
 mkdir -p "${RU_DATA_DIR}/custom" "${RU_RUN_DIR}" "${RU_MIRROR_DIR}"
 cp -a "${SEED_CUSTOM_DIR}/." "${RU_DATA_DIR}/custom/"
-cat >> "${RU_DATA_DIR}/custom/unbound_custom.conf" <<'EOF'
-  local-zone: "rule-update-e2e.example." static
-  local-data: "rule-update-e2e.example. 120 IN A 93.184.216.34"
-EOF
 
 cat > "${WORK_DIR}/rule_mirror_http.py" <<'PY'
 import functools
@@ -2844,10 +2936,12 @@ done
 [[ "${st_file_ready}" -eq 1 ]] || die "Stage 20 did not create ${ST_RUN_DIR}/status.json"
 
 st_ok_json="$("${SODADNS_BIN}" status --json --run-dir "${ST_RUN_DIR}")"
-python3 - "${st_ok_json}" "${ST_PID}" <<'PY'
+python3 - "${st_ok_json}" "${ST_PID}" "${ST_RUN_DIR}/status.json" <<'PY'
 import json, sys
 st = json.loads(sys.argv[1])
 expected_pid = int(sys.argv[2])
+with open(sys.argv[3], "r", encoding="utf-8") as fh:
+    disk_st = json.load(fh)
 assert st["healthy"] is True, f"expected healthy=true: {st}"
 assert st["state"] == "healthy", f"expected state=healthy: {st}"
 assert st["boot_mode"] == "normal", f"expected boot_mode=normal: {st}"
@@ -2855,6 +2949,9 @@ assert st["lkg_active"] is False, f"expected lkg_active=false: {st}"
 assert st["watch_custom"] is False, f"expected watch_custom=false: {st}"
 assert st["controller_pid"] == expected_pid, f"expected controller_pid={expected_pid}: {st}"
 assert st.get("unbound_pid", 0) > 0 and st.get("oxidns_pid", 0) > 0, f"expected live child PIDs: {st}"
+assert "swap_current_bytes" not in disk_st, f"status.json on disk must stay event-driven without swap_current_bytes: {disk_st}"
+if "swap_current_bytes" in st:
+    assert isinstance(st["swap_current_bytes"], int) and st["swap_current_bytes"] >= 0, f"invalid swap_current_bytes: {st}"
 cf = st.get("custom_files", {})
 for req_file in ("hosts.txt", "unbound_custom.conf", "force_ttl_rules.txt", "force_cn.txt", "force_nocn.txt"):
     assert cf.get(req_file, {}).get("state") == "ok", f"expected t=0 custom_files[{req_file}]=ok: {st}"
@@ -3198,11 +3295,6 @@ AUTH_DATA_DIR="${WORK_DIR}/auth-data"
 AUTH_RUN_DIR="${WORK_DIR}/auth-run"
 mkdir -p "${AUTH_DATA_DIR}/custom" "${AUTH_RUN_DIR}"
 cp -a "${SEED_CUSTOM_DIR}/." "${AUTH_DATA_DIR}/custom/"
-cat >> "${AUTH_DATA_DIR}/custom/unbound_custom.conf" <<'EOF'
-  local-zone: "hotreload-nocn.example." static
-  local-data: "hotreload-nocn.example. 60 IN A 223.5.5.5"
-  local-zone: "auth-hot-static.example." static
-EOF
 cat > "${AUTH_DATA_DIR}/custom/force_ttl_rules.txt" <<'EOF'
 # E2E authenticated hot-reload TTL rules
 EOF
@@ -3336,10 +3428,6 @@ HA_RUN_DIR="${WORK_DIR}/ha-run"
 HA_MIRROR_DIR="${WORK_DIR}/ha-mirror"
 mkdir -p "${HA_DATA_DIR}/custom" "${HA_RUN_DIR}" "${HA_MIRROR_DIR}"
 cp -a "${SEED_CUSTOM_DIR}/." "${HA_DATA_DIR}/custom/"
-cat >> "${HA_DATA_DIR}/custom/unbound_custom.conf" <<'EOF'
-  local-zone: "rule-update-e2e.example." static
-  local-data: "rule-update-e2e.example. 120 IN A 93.184.216.34"
-EOF
 cp "${RU_MIRROR_DIR}/geoip.dat" "${RU_MIRROR_DIR}/geoip.dat.sha256sum" \
    "${RU_MIRROR_DIR}/geosite.dat" "${RU_MIRROR_DIR}/geosite.dat.sha256sum" \
    "${HA_MIRROR_DIR}/"

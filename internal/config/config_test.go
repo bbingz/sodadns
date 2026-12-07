@@ -2374,7 +2374,10 @@ func TestUpdateScheduleNextRunWithOffset(t *testing.T) {
 func TestDetectConfigWarningsDNSSECCNFall(t *testing.T) {
 	hasDNSSECWarning := func(warnings []string) bool {
 		for _, w := range warnings {
-			if strings.Contains(w, "DNSSEC=yes") && strings.Contains(w, "CN_FALLBACK_UPSTREAMS") && strings.Contains(w, "CNFALL=no") {
+			if strings.Contains(w, "DNSSEC=yes") &&
+				strings.Contains(w, "waits for Unbound failure/timeout") &&
+				strings.Contains(w, "CN_FALLBACK_UPSTREAMS") &&
+				strings.Contains(w, "CNFALL=no") {
 				return true
 			}
 		}
@@ -2417,6 +2420,24 @@ func TestDetectConfigWarningsDNSSECCNFall(t *testing.T) {
 				t.Errorf("hasDNSSECWarning = %v, want %v (warnings=%v)", got, tc.wantWarn, warnings)
 			}
 		})
+	}
+}
+
+func TestDNSSECFallbackThresholdMs(t *testing.T) {
+	for _, tc := range []struct {
+		timeout time.Duration
+		want    int
+	}{
+		{0, 3500},
+		{-time.Second, 3500},
+		{500 * time.Millisecond, 1000},
+		{2 * time.Second, 2500},
+		{3 * time.Second, 3500},
+		{10 * time.Second, 10500},
+	} {
+		if got := config.DNSSECFallbackThresholdMs(tc.timeout); got != tc.want {
+			t.Errorf("DNSSECFallbackThresholdMs(%v) = %d, want %d", tc.timeout, got, tc.want)
+		}
 	}
 }
 
@@ -2560,4 +2581,26 @@ func TestServeExpiredClientTimeoutAndWarnings(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPTRLocalOnlyOption(t *testing.T) {
+	cfgDef, err := config.LoadFromEnv(envMap(nil), defaultLinuxRes)
+	if err != nil {
+		t.Fatalf("LoadFromEnv(default) failed: %v", err)
+	}
+	if cfgDef.PTRLocalOnly {
+		t.Fatalf("PTRLocalOnly default = true, want false")
+	}
+
+	cfgOn, err := config.LoadFromEnv(envMap(map[string]string{"PTR_LOCAL_ONLY": "yes"}), defaultLinuxRes)
+	if err != nil {
+		t.Fatalf("LoadFromEnv(yes) failed: %v", err)
+	}
+	if !cfgOn.PTRLocalOnly {
+		t.Fatalf("PTRLocalOnly(yes) = false, want true")
+	}
+
+	if _, err := config.LoadFromEnv(envMap(map[string]string{"PTR_LOCAL_ONLY": "maybe"}), defaultLinuxRes); err == nil {
+		t.Fatalf("expected error for invalid PTR_LOCAL_ONLY")
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -628,6 +629,124 @@ func TestInitialStatusSeedsCustomFilesNormalAndLKG(t *testing.T) {
 		}
 		if stRec.CustomFiles["hosts.txt"].State != FileStateOK || stRec.CustomFiles["hosts.txt"].Error != "" {
 			t.Fatalf("expected hosts.txt ok after revert, got %+v", stRec.CustomFiles["hosts.txt"])
+		}
+	})
+}
+
+func TestReadCgroupV2SwapCurrentBytes(t *testing.T) {
+	t.Run("container_cgroupns_root", func(t *testing.T) {
+		procRoot := t.TempDir()
+		cgRoot := t.TempDir()
+		pidDir := filepath.Join(procRoot, "123")
+		if err := os.MkdirAll(pidDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "cgroup"), []byte("0::/\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cgRoot, "memory.swap.current"), []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		got, ok := readCgroupV2SwapCurrentBytesFrom(procRoot, cgRoot, 123)
+		if !ok || got != 0 {
+			t.Fatalf("readCgroupV2SwapCurrentBytesFrom(0) = (%d, %v), want (0, true)", got, ok)
+		}
+
+		if err := os.WriteFile(filepath.Join(cgRoot, "memory.swap.current"), []byte("62914560\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, ok = readCgroupV2SwapCurrentBytesFrom(procRoot, cgRoot, 123)
+		if !ok || got != 62914560 {
+			t.Fatalf("readCgroupV2SwapCurrentBytesFrom(60MiB) = (%d, %v), want (62914560, true)", got, ok)
+		}
+	})
+
+	t.Run("nested_host_scope_and_hybrid_lines", func(t *testing.T) {
+		procRoot := t.TempDir()
+		cgRoot := t.TempDir()
+		pidDir := filepath.Join(procRoot, "456")
+		scopeDir := filepath.Join(cgRoot, "system.slice", "docker-abc.scope")
+		if err := os.MkdirAll(pidDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(scopeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cgData := "1:name=systemd:/system.slice/docker-abc.scope\n0::/system.slice/docker-abc.scope\n"
+		if err := os.WriteFile(filepath.Join(pidDir, "cgroup"), []byte(cgData), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(scopeDir, "memory.swap.current"), []byte("4096\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		got, ok := readCgroupV2SwapCurrentBytesFrom(procRoot, cgRoot, 456)
+		if !ok || got != 4096 {
+			t.Fatalf("readCgroupV2SwapCurrentBytesFrom(nested) = (%d, %v), want (4096, true)", got, ok)
+		}
+	})
+
+	t.Run("invalid_missing_v1_and_traversal", func(t *testing.T) {
+		procRoot := t.TempDir()
+		cgRoot := t.TempDir()
+		for _, tc := range []struct {
+			pid     int
+			cgText  string
+			swapVal string
+			mkSwap  bool
+		}{
+			{0, "", "", false},
+			{10, "1:memory:/docker/abc\n", "", false},
+			{11, "0::/../../etc\n", "0\n", false},
+			{12, "0::/\n", "max\n", true},
+			{13, "0::/\n", "-1\n", true},
+			{14, "0::/missing.scope\n", "", false},
+		} {
+			if tc.pid > 0 {
+				pidDir := filepath.Join(procRoot, strconv.Itoa(tc.pid))
+				if err := os.MkdirAll(pidDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(pidDir, "cgroup"), []byte(tc.cgText), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if tc.mkSwap {
+					if err := os.WriteFile(filepath.Join(cgRoot, "memory.swap.current"), []byte(tc.swapVal), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if got, ok := readCgroupV2SwapCurrentBytesFrom(procRoot, cgRoot, tc.pid); ok {
+				t.Fatalf("pid=%d expected unavailable, got (%d, true)", tc.pid, got)
+			}
+		}
+	})
+
+	t.Run("format_json_and_text_swap_optional", func(t *testing.T) {
+		stNil := RuntimeStatus{Healthy: true, State: StateHealthy, BootMode: BootModeNormal}
+		rawNil, err := stNil.FormatJSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rawNil), "swap_current_bytes") {
+			t.Fatalf("expected swap_current_bytes omitted when nil, got:\n%s", rawNil)
+		}
+		if strings.Contains(stNil.FormatText(), "swap_current_bytes") {
+			t.Fatalf("expected swap_current_bytes omitted in text when nil, got:\n%s", stNil.FormatText())
+		}
+
+		zero := int64(0)
+		stZero := RuntimeStatus{Healthy: true, State: StateHealthy, BootMode: BootModeNormal, SwapCurrentBytes: &zero}
+		rawZero, err := stZero.FormatJSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rawZero), `"swap_current_bytes": 0`) {
+			t.Fatalf("expected swap_current_bytes: 0 in JSON, got:\n%s", rawZero)
+		}
+		if !strings.Contains(stZero.FormatText(), "swap_current_bytes: 0\n") {
+			t.Fatalf("expected swap_current_bytes: 0 in text, got:\n%s", stZero.FormatText())
 		}
 	})
 }

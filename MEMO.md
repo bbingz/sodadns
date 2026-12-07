@@ -2,6 +2,16 @@
 
 ## Changelog Memo
 
+### 2026-12-07
+
+- [修复] 完成全部 3 项历史 Backlog 并新增实时 Swap 观测（Closes #12、#13、#15、#19）：
+  - `#12`：重构 `ParseUnboundCustomLocalDomainsWithBaseDir` 自动提取全部权威/拦截 `local-zone`（含公网 IP / 空 `static`、`redirect`、`inform_redirect`）与全量 `local-data` 属主，修复 `unquoteUnboundString` 含转义引号截断，并将 `live-e2e.sh` 离线测试桩迁至独立 `mock_root` `forward-zone: "."`（含 Stage 6 实测）。
+  - `#13`：基于 OxiDNS v1.7.1 `fallback.rs` 源码行为，在 `DNSSEC=yes + CNFALL=yes` 下将 `fallback_cn` 阈值提升至 `QUERY_TIMEOUT + 500ms`（避免慢校验竞态未验证 CN 兜底，仅在 Unbound 失败/超时后即时切换），补充 Stage 12 `1.8s` 慢校验零竞态断言（配 `infra-cache-min-rtt: 2500`）。
+  - `#15`：新增向后兼容开关 `PTR_LOCAL_ONLY`（默认 `no`，`deploy/docker-compose.campus.yaml` 预设 `yes`），开启后未命中前置策略的公网 `PTR` 直走本地 Unbound（并在 `CUSTOM_FORWARD` + `AUTO_FORWARD=no` 时使用 `resolve_local_uncached` 避免双次 `$cache_main`），补充 Stage 6/11 E2E。
+  - `#19`：`sodadns status` 按需实时读取 Linux cgroup v2 `memory.swap.current` 输出只读 `swap_current_bytes`（不回写 `status.json`、不耦合 `healthy`、忽略已退出主控与陈旧磁盘值），补充单元测试与 Stage 20 校验。
+- [变更] 将中英文 README 与 `docs/assets/` 双语图表升级为脱敏后的 **16.5h 跨夜高并发实测**（625 万 SodaDNS / 1,544 万前端查询、跨夜唤醒 `p50 0.69 ms` 且 2,674/2,674 `<= 45 ms`、峰值 RSS 锁死 `476.4 MiB` 零泄漏、`lazy_refresh 99.9998%`、`status.json` 16.5h 零写盘），同步更新 `AGENTS.md` 与 `runc < 1.6.0` 实测换出说明。
+- [验证] 本地 `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 全绿、本地 Unbound 1.26.2 `unbound-checkconf` 与 `live-e2e.sh` 72/72 嵌入 Python AST、文档链接/表格宽度与更新图表逐张视觉核验通过，`comment-sicko` 6 项检出全部闭环；真实 `oxidns` 24 阶段 Live E2E 与 Docker 烟测交由 PR GitHub Actions CI 验证。详见 [CHANGELOG.md](./CHANGELOG.md)。
+
 ### 2026-12-06
 
 - [修复] 补齐 Linux `systemd` cgroup v2 + `runc < 1.6.0` 宿主机在 `systemctl daemon-reload` 后 `memswap_limit` 静默重置为 `max`（`opencontainers/cgroups#74`，`runc v1.6.0` 已修复）的持久化规避方案与文档说明（Closes #17）：新增 `deploy/systemd/sodadns.slice`（仅设层级 `MemorySwapMax=0`，不设 `MemoryMax`），在 `deploy/docker-compose.campus.yaml` 补充注释态 `cgroup_parent: sodadns.slice`（含未装单元/`cgroupfs` 静默不生效与 `--force-recreate` 提示），同步修正中英文 README 表述并补充首选升级 `runc >= 1.6.0`、次选父 slice 方案及宿主机核验命令（含容器内 `memory.swap.max=max` 非故障说明）；不改动 Go 控制器代码。详见 [CHANGELOG.md](./CHANGELOG.md)。

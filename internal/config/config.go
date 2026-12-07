@@ -228,6 +228,7 @@ type Config struct {
 	CNFallbackUpstreams       []string
 	IPv6                      IPv6Mode
 	BlockHTTPS                bool
+	PTRLocalOnly              bool
 	SOCKS5                    string
 	OverseasUpstreams         []UpstreamEndpoint
 	CustomForwardUpstreams    []UpstreamEndpoint
@@ -395,6 +396,9 @@ func LoadFromEnv(lookup func(string) (string, bool), res SystemResources) (Confi
 		cfg.IPv6 = mode
 	}
 	if cfg.BlockHTTPS, err = env.boolOr("BLOCK_HTTPS", cfg.BlockHTTPS); err != nil {
+		return Config{}, err
+	}
+	if cfg.PTRLocalOnly, err = env.boolOr("PTR_LOCAL_ONLY", cfg.PTRLocalOnly); err != nil {
 		return Config{}, err
 	}
 	if raw, ok := env.get("SOCKS5"); ok {
@@ -792,6 +796,13 @@ func FallbackThresholdMs(d time.Duration) int {
 		return 2000
 	}
 	return ms
+}
+
+func DNSSECFallbackThresholdMs(d time.Duration) int {
+	if d <= 0 {
+		d = 3 * time.Second
+	}
+	return int(d.Milliseconds()) + 500
 }
 
 func (e envReader) nonNegIntOr(key string, def int) (int, error) {
@@ -1699,7 +1710,7 @@ func DetectConfigWarnings(cfg Config) []string {
 	check("CUSTOM_FORWARD", cfg.CustomForwardUpstreams)
 	if cfg.DNSSEC && cfg.CNAuto && cfg.CNFall {
 		warnings = append(warnings,
-			"DNSSEC=yes validates the Unbound path only; with CNFALL=yes, slow cold validations may race CN_FALLBACK_UPSTREAMS (set CNFALL=no when strict DNSSEC is required)",
+			"DNSSEC=yes validates the Unbound path only; with CNFALL=yes, fallback_cn waits for Unbound failure/timeout before querying unvalidated CN_FALLBACK_UPSTREAMS (set CNFALL=no when strict DNSSEC is required)",
 		)
 	}
 	if cfg.ServeExpiredClientTimeout != nil {
