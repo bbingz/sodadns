@@ -63,9 +63,9 @@ services:
       API_USER: "${API_USER:-}"
       API_PASS: "${API_PASS:-}"
       SOCKS5: "${SOCKS5:-}"
-      # Optional backup SOCKS5 proxy for cross-node HA (requires SOCKS5).
-      # Data plane uses OxiDNS hedged fallback (hedges after FallbackThresholdMs when primary pool is empty/refused or blackholed; instant only on mid-flight error of an open conn).
-      # Rule updates retry via SOCKS5_FALLBACK on proxy transfer failure (sticky for the rest of that update cycle).
+      # Optional backup SOCKS5 proxy for cross-node HA (requires SOCKS5; prefer IP literals).
+      # With API_ENABLE=yes (enabled above), sodadns actively probes primary (5s handshake) and flips OxiDNS's lock-free socks5_use_backup matcher (zero reload/cache flush) so tripped outages route straight to backup; fallback_overseas hedges the brief detection window.
+      # Rule updates share the breaker state and retry the peer proxy once on retryable transport failure.
       SOCKS5_FALLBACK: "${SOCKS5_FALLBACK:-}"
       # Client CIDR allowlist for DNS queries.
       # Safe default allows loopback, RFC1918 private LANs, CGNAT (100.64.0.0/10), IPv6 ULA (fc00::/7), and link-local (fe80::/10).

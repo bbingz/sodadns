@@ -91,6 +91,7 @@ type ruleUpdater struct {
 	sigTrigger         <-chan os.Signal
 	manualTrigger      <-chan struct{}
 	status             *statusStore
+	preferBackup       func() bool
 	now                func() time.Time
 	jitterOffset       time.Duration
 	retryDelays        []time.Duration
@@ -274,7 +275,9 @@ func (u *ruleUpdater) runOnce(ctx context.Context) bool {
 		}
 	}()
 
-	useBackup := false
+	proxyState := &ruleProxyState{
+		preferBackup: u.preferBackup != nil && u.preferBackup(),
+	}
 	for _, target := range u.targets() {
 		if ctx.Err() != nil {
 			return true
@@ -282,7 +285,7 @@ func (u *ruleUpdater) runOnce(ctx context.Context) bool {
 		if strings.TrimSpace(target.url) == "" {
 			continue
 		}
-		cand, tmpDir, changed, err := u.stageTarget(ctx, target, &useBackup)
+		cand, tmpDir, changed, err := u.stageTarget(ctx, target, proxyState)
 		if tmpDir != "" {
 			cleanupDirs = append(cleanupDirs, tmpDir)
 		}
@@ -339,19 +342,25 @@ func (u *ruleUpdater) effectiveChecksumTimeout() time.Duration {
 	return ruleChecksumTimeout
 }
 
-func (u *ruleUpdater) stageTarget(ctx context.Context, target ruleDownloadTarget, useBackup *bool) (stagedRuleCandidate, string, bool, error) {
+type ruleProxyState struct {
+	preferBackup  bool
+	primaryFailed bool
+	backupFailed  bool
+}
+
+func (u *ruleUpdater) stageTarget(ctx context.Context, target ruleDownloadTarget, proxyState *ruleProxyState) (stagedRuleCandidate, string, bool, error) {
 	tmpDir, err := u.createStagingDir()
 	if err != nil {
 		return stagedRuleCandidate{}, "", false, fmt.Errorf("create staging dir: %w", err)
 	}
 
 	stagedPath := filepath.Join(tmpDir, target.name)
-	actualHex, err := u.downloadFileWithFallback(ctx, target.name, target.url, stagedPath, maxDatRuleBytes, useBackup)
+	actualHex, err := u.downloadFileWithFallback(ctx, target.name, target.url, stagedPath, maxDatRuleBytes, proxyState)
 	if err != nil {
 		return stagedRuleCandidate{}, tmpDir, false, err
 	}
 
-	if err := u.verifyOptionalChecksumWithFallback(ctx, target, actualHex, useBackup); err != nil {
+	if err := u.verifyOptionalChecksumWithFallback(ctx, target, actualHex, proxyState); err != nil {
 		return stagedRuleCandidate{}, tmpDir, false, err
 	}
 
@@ -372,60 +381,99 @@ func (u *ruleUpdater) stageTarget(ctx context.Context, target ruleDownloadTarget
 	}, tmpDir, true, nil
 }
 
-func (u *ruleUpdater) downloadFileWithFallback(parentCtx context.Context, targetName, rawURL, dstPath string, maxBytes int64, useBackup *bool) (string, error) {
-	attempt := func(client *http.Client) (string, error) {
-		attemptCtx, cancel := context.WithTimeout(parentCtx, u.effectiveDownloadTimeout())
-		defer cancel()
-		return u.downloadFileToPath(attemptCtx, client, rawURL, dstPath, maxBytes)
+func doWithSOCKS5Fallback[T any](
+	u *ruleUpdater,
+	parentCtx context.Context,
+	opDesc string,
+	cancelPrefix string,
+	state *ruleProxyState,
+	attempt func(*http.Client) (T, error),
+) (T, error) {
+	var zero T
+	wrapCancel := func(err error) error {
+		if cancelPrefix != "" {
+			return fmt.Errorf("%s: %w", cancelPrefix, err)
+		}
+		return err
 	}
 
 	if u.fallbackHTTPClient == nil {
-		hexSum, err := attempt(u.httpClient)
+		res, err := attempt(u.httpClient)
 		if err != nil {
 			if parentCtx.Err() != nil {
-				return "", parentCtx.Err()
+				return zero, wrapCancel(parentCtx.Err())
 			}
-			return "", errors.New(config.RedactSecretsInText(err.Error()))
+			return zero, errors.New(config.RedactSecretsInText(err.Error()))
 		}
-		return hexSum, nil
+		return res, nil
 	}
 
-	if useBackup != nil && *useBackup {
-		hexSum, err := attempt(u.fallbackHTTPClient)
-		if err != nil {
-			if parentCtx.Err() != nil {
-				return "", parentCtx.Err()
-			}
-			return "", fmt.Errorf("backup: %s", config.RedactSecretsInText(err.Error()))
-		}
-		return hexSum, nil
+	firstIsBackup := state != nil && state.preferBackup
+	firstClient, firstLabel := u.httpClient, "primary"
+	secondClient, secondLabel := u.fallbackHTTPClient, "backup"
+	if firstIsBackup {
+		firstClient, firstLabel = u.fallbackHTTPClient, "backup"
+		secondClient, secondLabel = u.httpClient, "primary"
 	}
 
-	hexSum, primaryErr := attempt(u.httpClient)
-	if primaryErr == nil {
-		return hexSum, nil
+	res, firstErr := attempt(firstClient)
+	if firstErr == nil {
+		return res, nil
 	}
 	if parentCtx.Err() != nil {
-		return "", parentCtx.Err()
+		return zero, wrapCancel(parentCtx.Err())
 	}
-	if !isRetryableTransferError(primaryErr) {
-		return "", errors.New(config.RedactSecretsInText(primaryErr.Error()))
-	}
-
-	redactedPrimary := config.RedactSecretsInText(primaryErr.Error())
-	u.logf("warning: primary SOCKS5 failed downloading %s (%s); retrying via SOCKS5_FALLBACK", targetName, redactedPrimary)
-	if useBackup != nil {
-		*useBackup = true
+	redactedFirst := config.RedactSecretsInText(firstErr.Error())
+	if !isRetryableTransferError(firstErr) {
+		return zero, errors.New(redactedFirst)
 	}
 
-	hexSum, backupErr := attempt(u.fallbackHTTPClient)
-	if backupErr == nil {
-		return hexSum, nil
+	otherFailed := false
+	if state != nil {
+		if firstIsBackup {
+			state.backupFailed = true
+			otherFailed = state.primaryFailed
+		} else {
+			state.primaryFailed = true
+			otherFailed = state.backupFailed
+		}
+	}
+	if otherFailed {
+		return zero, fmt.Errorf("%s: %s", firstLabel, redactedFirst)
+	}
+
+	if state != nil {
+		state.preferBackup = !firstIsBackup
+	}
+	if firstIsBackup {
+		u.logf("warning: backup SOCKS5 failed %s (%s); retrying via primary SOCKS5", opDesc, redactedFirst)
+	} else {
+		u.logf("warning: primary SOCKS5 failed %s (%s); retrying via SOCKS5_FALLBACK", opDesc, redactedFirst)
+	}
+
+	res, secondErr := attempt(secondClient)
+	if secondErr == nil {
+		return res, nil
 	}
 	if parentCtx.Err() != nil {
-		return "", parentCtx.Err()
+		return zero, wrapCancel(parentCtx.Err())
 	}
-	return "", fmt.Errorf("primary: %s; backup: %s", redactedPrimary, config.RedactSecretsInText(backupErr.Error()))
+	if state != nil && isRetryableTransferError(secondErr) {
+		if firstIsBackup {
+			state.primaryFailed = true
+		} else {
+			state.backupFailed = true
+		}
+	}
+	return zero, fmt.Errorf("%s: %s; %s: %s", firstLabel, redactedFirst, secondLabel, config.RedactSecretsInText(secondErr.Error()))
+}
+
+func (u *ruleUpdater) downloadFileWithFallback(parentCtx context.Context, targetName, rawURL, dstPath string, maxBytes int64, proxyState *ruleProxyState) (string, error) {
+	return doWithSOCKS5Fallback(u, parentCtx, "downloading "+targetName, "", proxyState, func(client *http.Client) (string, error) {
+		attemptCtx, cancel := context.WithTimeout(parentCtx, u.effectiveDownloadTimeout())
+		defer cancel()
+		return u.downloadFileToPath(attemptCtx, client, rawURL, dstPath, maxBytes)
+	})
 }
 
 type trackingWriter struct {
@@ -485,60 +533,13 @@ func (u *ruleUpdater) downloadFileToPath(ctx context.Context, client *http.Clien
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func (u *ruleUpdater) verifyOptionalChecksumWithFallback(parentCtx context.Context, target ruleDownloadTarget, actualHex string, useBackup *bool) error {
-	attempt := func(client *http.Client) error {
+func (u *ruleUpdater) verifyOptionalChecksumWithFallback(parentCtx context.Context, target ruleDownloadTarget, actualHex string, proxyState *ruleProxyState) error {
+	_, err := doWithSOCKS5Fallback(u, parentCtx, "fetching checksum for "+target.name, "fetch checksum", proxyState, func(client *http.Client) (struct{}, error) {
 		attemptCtx, cancel := context.WithTimeout(parentCtx, u.effectiveChecksumTimeout())
 		defer cancel()
-		return u.verifyOptionalChecksum(attemptCtx, client, target, actualHex)
-	}
-
-	if u.fallbackHTTPClient == nil {
-		err := attempt(u.httpClient)
-		if err != nil {
-			if parentCtx.Err() != nil {
-				return fmt.Errorf("fetch checksum: %w", parentCtx.Err())
-			}
-			return errors.New(config.RedactSecretsInText(err.Error()))
-		}
-		return nil
-	}
-
-	if useBackup != nil && *useBackup {
-		err := attempt(u.fallbackHTTPClient)
-		if err != nil {
-			if parentCtx.Err() != nil {
-				return fmt.Errorf("fetch checksum: %w", parentCtx.Err())
-			}
-			return fmt.Errorf("backup: %s", config.RedactSecretsInText(err.Error()))
-		}
-		return nil
-	}
-
-	primaryErr := attempt(u.httpClient)
-	if primaryErr == nil {
-		return nil
-	}
-	if parentCtx.Err() != nil {
-		return fmt.Errorf("fetch checksum: %w", parentCtx.Err())
-	}
-	if !isRetryableTransferError(primaryErr) {
-		return errors.New(config.RedactSecretsInText(primaryErr.Error()))
-	}
-
-	redactedPrimary := config.RedactSecretsInText(primaryErr.Error())
-	u.logf("warning: primary SOCKS5 failed fetching checksum for %s (%s); retrying via SOCKS5_FALLBACK", target.name, redactedPrimary)
-	if useBackup != nil {
-		*useBackup = true
-	}
-
-	backupErr := attempt(u.fallbackHTTPClient)
-	if backupErr == nil {
-		return nil
-	}
-	if parentCtx.Err() != nil {
-		return fmt.Errorf("fetch checksum: %w", parentCtx.Err())
-	}
-	return fmt.Errorf("primary: %s; backup: %s", redactedPrimary, config.RedactSecretsInText(backupErr.Error()))
+		return struct{}{}, u.verifyOptionalChecksum(attemptCtx, client, target, actualHex)
+	})
+	return err
 }
 
 func (u *ruleUpdater) verifyOptionalChecksum(ctx context.Context, client *http.Client, target ruleDownloadTarget, actualHex string) error {
@@ -955,6 +956,98 @@ func parseSOCKS5DialConfig(raw string) (proxyAddr, user, pass string, err error)
 	return proxyAddr, user, pass, nil
 }
 
+var errSOCKS5AuthRejected = errors.New("socks5 authentication failed")
+
+func socks5Handshake(conn net.Conn, user, pass string) error {
+	var greeting []byte
+	if user != "" {
+		greeting = []byte{0x05, 0x02, 0x00, 0x02}
+	} else {
+		greeting = []byte{0x05, 0x01, 0x00}
+	}
+	if _, err := conn.Write(greeting); err != nil {
+		return fmt.Errorf("socks5 greeting write: %w", err)
+	}
+
+	methodReply := make([]byte, 2)
+	if _, err := io.ReadFull(conn, methodReply); err != nil {
+		return fmt.Errorf("socks5 greeting read: %w", err)
+	}
+	if methodReply[0] != 0x05 {
+		return fmt.Errorf("socks5 unexpected version 0x%02x", methodReply[0])
+	}
+
+	switch methodReply[1] {
+	case 0x00:
+		return nil
+	case 0x02:
+		if user == "" {
+			return errors.New("socks5 proxy requires authentication")
+		}
+		authReq := make([]byte, 0, 3+len(user)+len(pass))
+		authReq = append(authReq, 0x01, byte(len(user)))
+		authReq = append(authReq, user...)
+		authReq = append(authReq, byte(len(pass)))
+		authReq = append(authReq, pass...)
+		if _, err := conn.Write(authReq); err != nil {
+			return fmt.Errorf("socks5 auth write: %w", err)
+		}
+		authReply := make([]byte, 2)
+		if _, err := io.ReadFull(conn, authReply); err != nil {
+			return fmt.Errorf("socks5 auth read: %w", err)
+		}
+		if authReply[0] != 0x01 || authReply[1] != 0x00 {
+			return errSOCKS5AuthRejected
+		}
+		return nil
+	case 0xFF:
+		return errors.New("socks5 proxy rejected all authentication methods")
+	default:
+		return fmt.Errorf("socks5 unsupported auth method 0x%02x", methodReply[1])
+	}
+}
+
+func probeSOCKS5Handshake(ctx context.Context, rawProxy string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = defaultSOCKS5ProbeTimeout
+	}
+	proxyAddr, user, pass, err := parseSOCKS5DialConfig(rawProxy)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, hasDeadline := ctx.Deadline(); hasDeadline && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	dialer := &net.Dialer{
+		Deadline: deadline,
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("socks5 dial %s: %w", proxyAddr, err)
+	}
+	defer conn.Close()
+
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
+	if err := socks5Handshake(conn, user, pass); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	return nil
+}
+
 func dialSOCKS5Context(ctx context.Context, rawProxy, network, addr string, dialTimeout time.Duration) (net.Conn, error) {
 	if dialTimeout <= 0 {
 		dialTimeout = socks5DialTimeout
@@ -1001,49 +1094,8 @@ func dialSOCKS5Context(ctx context.Context, rawProxy, network, addr string, dial
 		return nil, err
 	}
 
-	var greeting []byte
-	if user != "" {
-		greeting = []byte{0x05, 0x02, 0x00, 0x02}
-	} else {
-		greeting = []byte{0x05, 0x01, 0x00}
-	}
-	if _, err := conn.Write(greeting); err != nil {
-		return fail(fmt.Errorf("socks5 greeting write: %w", err))
-	}
-
-	methodReply := make([]byte, 2)
-	if _, err := io.ReadFull(conn, methodReply); err != nil {
-		return fail(fmt.Errorf("socks5 greeting read: %w", err))
-	}
-	if methodReply[0] != 0x05 {
-		return fail(fmt.Errorf("socks5 unexpected version 0x%02x", methodReply[0]))
-	}
-
-	switch methodReply[1] {
-	case 0x00:
-	case 0x02:
-		if user == "" {
-			return fail(errors.New("socks5 proxy requires authentication"))
-		}
-		authReq := make([]byte, 0, 3+len(user)+len(pass))
-		authReq = append(authReq, 0x01, byte(len(user)))
-		authReq = append(authReq, user...)
-		authReq = append(authReq, byte(len(pass)))
-		authReq = append(authReq, pass...)
-		if _, err := conn.Write(authReq); err != nil {
-			return fail(fmt.Errorf("socks5 auth write: %w", err))
-		}
-		authReply := make([]byte, 2)
-		if _, err := io.ReadFull(conn, authReply); err != nil {
-			return fail(fmt.Errorf("socks5 auth read: %w", err))
-		}
-		if authReply[0] != 0x01 || authReply[1] != 0x00 {
-			return fail(errors.New("socks5 authentication failed"))
-		}
-	case 0xFF:
-		return fail(errors.New("socks5 proxy rejected all authentication methods"))
-	default:
-		return fail(fmt.Errorf("socks5 unsupported auth method 0x%02x", methodReply[1]))
+	if err := socks5Handshake(conn, user, pass); err != nil {
+		return fail(err)
 	}
 
 	connectReq := make([]byte, 0, 7+len(host))

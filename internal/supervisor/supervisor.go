@@ -47,22 +47,25 @@ func (e *ProcessExitError) Unwrap() error {
 }
 
 type Supervisor struct {
-	cfg               config.Config
-	paths             render.RenderedPaths
-	log               io.Writer
-	ReadyCheck        func(ctx context.Context, addr string) error
-	OxiDNSReadyCheck  func(ctx context.Context, addr string) error
-	ReadyTimeout      time.Duration
-	ReadyInterval     time.Duration
-	ShutdownTimeout   time.Duration
-	WatchInterval     time.Duration
-	WatchDebounce     time.Duration
-	ReloadTimeout     time.Duration
-	ReloadSettle      time.Duration
-	ReloadTrigger     <-chan struct{}
-	RuleUpdateTrigger <-chan struct{}
-	CustomSigCh       <-chan os.Signal
-	RuleSigCh         <-chan os.Signal
+	cfg                 config.Config
+	paths               render.RenderedPaths
+	log                 io.Writer
+	ReadyCheck          func(ctx context.Context, addr string) error
+	OxiDNSReadyCheck    func(ctx context.Context, addr string) error
+	ReadyTimeout        time.Duration
+	ReadyInterval       time.Duration
+	ShutdownTimeout     time.Duration
+	WatchInterval       time.Duration
+	WatchDebounce       time.Duration
+	ReloadTimeout       time.Duration
+	ReloadSettle        time.Duration
+	SOCKS5ProbeInterval time.Duration
+	SOCKS5ProbeTimeout  time.Duration
+	SOCKS5ConfirmDelay  time.Duration
+	ReloadTrigger       <-chan struct{}
+	RuleUpdateTrigger   <-chan struct{}
+	CustomSigCh         <-chan os.Signal
+	RuleSigCh           <-chan os.Signal
 }
 
 func New(cfg config.Config, paths render.RenderedPaths, log io.Writer) *Supervisor {
@@ -134,9 +137,11 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		status           *statusStore
 		watcher          *customWatcher
 		updater          *ruleUpdater
+		socks5Mon        *socks5Monitor
 		bgCancel         context.CancelFunc
 		watchDone        chan struct{}
 		ruleDone         chan struct{}
+		socks5Done       chan struct{}
 		localCustomSigCh chan os.Signal
 		localRuleSigCh   chan os.Signal
 		sighupUnboundCh  chan controlReq
@@ -149,9 +154,23 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 	hasWatcher := s.cfg.Paths.CustomDir != ""
 	hasRuleUpdater := s.cfg.CNAuto && s.cfg.Paths.RulesDir != ""
+	hasSOCKS5Monitor := s.cfg.CNAuto && s.cfg.EffectiveSOCKS5Fallback() != "" && s.cfg.APIEnable
 	if hasWatcher || hasRuleUpdater {
 		restartOxiCh = make(chan controlReq)
 		checkOxiAliveCh = make(chan controlReq)
+	}
+	if hasSOCKS5Monitor {
+		socks5Mon = newSOCKS5Monitor(s.cfg, logOut, &apiMu, status)
+		if s.SOCKS5ProbeInterval > 0 {
+			socks5Mon.probeInterval = s.SOCKS5ProbeInterval
+		}
+		if s.SOCKS5ProbeTimeout > 0 {
+			socks5Mon.probeTimeout = s.SOCKS5ProbeTimeout
+		}
+		if s.SOCKS5ConfirmDelay > 0 {
+			socks5Mon.confirmDelay = s.SOCKS5ConfirmDelay
+		}
+		status.SetInitialSOCKS5Active(SOCKS5ActivePrimary)
 	}
 	if hasWatcher {
 		sighupUnboundCh = make(chan controlReq)
@@ -164,6 +183,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		watcher = newCustomWatcher(s, logOut, &apiMu, unboundAddr, sighupUnboundCh, restartOxiCh, checkOxiAliveCh, s.cfg.WatchCustom, customSigRecv, s.ReloadTrigger, status)
 		watcher.rulesGen = &rulesGen
+		if socks5Mon != nil {
+			watcher.onOxiDNSReload = socks5Mon.Kick
+		}
 	}
 	if hasRuleUpdater {
 		ruleSigRecv := s.RuleSigCh
@@ -176,6 +198,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		updater = newRuleUpdater(s.cfg, logOut, &apiMu, s.reloadTimeout(), restartOxiCh, ruleSigRecv, s.RuleUpdateTrigger)
 		updater.rulesGen = &rulesGen
 		updater.status = status
+		if socks5Mon != nil {
+			updater.preferBackup = socks5Mon.PreferBackup
+		}
 	}
 
 	oxidns, err := s.startAndVerifyOxiDNS(ctx, logOut)
@@ -200,7 +225,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 	_ = status.InitAndWriteWithFiles(bootNow, unbound.pid(), oxidns.pid(), initCustomFiles)
 
-	if watcher != nil || updater != nil {
+	if watcher != nil || updater != nil || socks5Mon != nil {
 		var bgCtx context.Context
 		bgCtx, bgCancel = context.WithCancel(ctx)
 		if watcher != nil {
@@ -223,6 +248,15 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			}()
 			logf("rule updater active (schedule=%s, jitter=%s, trigger=SIGUSR1)", s.cfg.Update, updater.jitterOffset)
 		}
+		if socks5Mon != nil {
+			socks5Done = make(chan struct{})
+			go func() {
+				defer close(socks5Done)
+				socks5Mon.run(bgCtx)
+			}()
+			logf("active SOCKS5 failover monitor enabled (primary=%s, backup=%s, interval=%s)",
+				socks5DisplayAddr(s.cfg.SOCKS5), socks5DisplayAddr(s.cfg.EffectiveSOCKS5Fallback()), socks5Mon.effectiveProbeInterval())
+		}
 	}
 
 	stopBackground := func() {
@@ -241,6 +275,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			if ruleDone != nil {
 				<-ruleDone
 				ruleDone = nil
+			}
+			if socks5Done != nil {
+				<-socks5Done
+				socks5Done = nil
 			}
 			bgCancel = nil
 		}

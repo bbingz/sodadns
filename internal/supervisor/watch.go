@@ -118,6 +118,7 @@ type customWatcher struct {
 	sighupUnboundCh       chan<- controlReq
 	restartOxiCh          chan<- controlReq
 	checkOxiAliveCh       chan<- controlReq
+	onOxiDNSReload        func()
 }
 
 func newCustomWatcher(
@@ -1044,6 +1045,12 @@ func (w *customWatcher) applyStagedOxiDNSLocked(
 	fromActive bool,
 	retryFailure func(string),
 ) bool {
+	reloadAttempted := false
+	defer func() {
+		if reloadAttempted && w.onOxiDNSReload != nil {
+			w.onOxiDNSReload()
+		}
+	}()
 	defer w.apiMu.Unlock()
 	defer staged.Close()
 
@@ -1066,6 +1073,7 @@ func (w *customWatcher) applyStagedOxiDNSLocked(
 			return false
 		}
 		beforeStatus, hasBefore := w.fetchReloadStatus(reloadCtx, baseURL)
+		reloadAttempted = true
 		status, body, err := doOxiDNSAPIRequest(reloadCtx, w.httpClient, w.cfg, http.MethodPost, baseURL+"/api/reload")
 		if err != nil {
 			_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)

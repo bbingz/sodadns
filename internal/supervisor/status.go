@@ -26,6 +26,8 @@ const (
 	FileStateOK           = "ok"
 	FileStateRejected     = "rejected"
 	FileStateRetryPending = "retry_pending"
+	SOCKS5ActivePrimary   = "primary"
+	SOCKS5ActiveBackup    = "backup"
 )
 
 type FileReloadStatus struct {
@@ -57,6 +59,8 @@ type RuntimeStatus struct {
 	LastRuleSuccessAt       string                      `json:"last_rule_success_at,omitempty"`
 	ConsecutiveRuleFailures int                         `json:"consecutive_rule_failures,omitempty"`
 	LastRuleError           string                      `json:"last_rule_error,omitempty"`
+	SOCKS5Active            string                      `json:"socks5_active,omitempty"`
+	SOCKS5LastChangeAt      string                      `json:"socks5_last_change_at,omitempty"`
 }
 
 func StatusFilePath(runDir string) string {
@@ -132,6 +136,13 @@ func (st RuntimeStatus) FormatText() string {
 	}
 	if st.LastRuleError != "" {
 		fmt.Fprintf(&b, "last_rule_error: %s\n", st.LastRuleError)
+	}
+	if st.SOCKS5Active != "" {
+		if st.SOCKS5LastChangeAt != "" {
+			fmt.Fprintf(&b, "socks5_active: %s (last_change_at=%s)\n", st.SOCKS5Active, st.SOCKS5LastChangeAt)
+		} else {
+			fmt.Fprintf(&b, "socks5_active: %s\n", st.SOCKS5Active)
+		}
 	}
 	if len(st.CustomFiles) > 0 {
 		fmt.Fprintln(&b, "custom_files:")
@@ -218,6 +229,33 @@ func (s *statusStore) InitAndWriteWithFiles(
 		s.state.CustomFiles = cloneAndRedactFileStates(fileStates)
 	}
 	s.recomputeDerivedLocked()
+	return s.writeLocked()
+}
+
+func (s *statusStore) SetInitialSOCKS5Active(active string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.SOCKS5Active = strings.TrimSpace(active)
+}
+
+func (s *statusStore) SetSOCKS5Active(now time.Time, active string) error {
+	if s == nil {
+		return nil
+	}
+	active = strings.TrimSpace(active)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.state.SOCKS5Active == active {
+		return nil
+	}
+	ts := formatStatusTime(now)
+	s.state.SOCKS5Active = active
+	s.state.SOCKS5LastChangeAt = ts
+	s.state.UpdatedAt = ts
 	return s.writeLocked()
 }
 

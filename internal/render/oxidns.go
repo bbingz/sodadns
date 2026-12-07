@@ -11,6 +11,8 @@ import (
 	"github.com/bbingz/sodadns/internal/config"
 )
 
+const SOCKS5UseBackupMatcherTag = "socks5_use_backup"
+
 var localDomainExps = buildLocalDomainExps()
 
 func buildLocalDomainExps() []string {
@@ -431,7 +433,24 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 		if socks5Fallback != "" {
 			writeOverseasForwardPlugin(&b, "forward_overseas_backup", cfg.OverseasUpstreams, "overseas_proxy_backup", timeout)
 			writeFallbackPlugin(&b, "fallback_overseas", "forward_overseas", "forward_overseas_backup", thresholdMs)
-			overseasExec = "fallback_overseas"
+			if cfg.APIEnable {
+				fmt.Fprintf(&b, "  - tag: %s\n", SOCKS5UseBackupMatcherTag)
+				b.WriteString("    type: _false\n\n")
+				writeFallbackPlugin(&b, "fallback_overseas_backup_first", "forward_overseas_backup", "forward_overseas", thresholdMs)
+				// Invariant: callers entering resolve_overseas / dispatch_overseas carry no response yet;
+				// "!has_resp" guarantees exactly one fallback runs even if socks5_use_backup flips mid-query
+				// without using "return" (which would skip outer writeMinPositiveTTLStep).
+				b.WriteString("  - tag: dispatch_overseas\n")
+				b.WriteString("    type: sequence\n")
+				b.WriteString("    args:\n")
+				fmt.Fprintf(&b, "      - matches: \"$%s\"\n", SOCKS5UseBackupMatcherTag)
+				b.WriteString("        exec: \"$fallback_overseas_backup_first\"\n")
+				b.WriteString("      - matches: \"!has_resp\"\n")
+				b.WriteString("        exec: \"$fallback_overseas\"\n\n")
+				overseasExec = "dispatch_overseas"
+			} else {
+				overseasExec = "fallback_overseas"
+			}
 		}
 
 		if cfg.IPv6 == config.IPv6CNPreferV4 || cfg.IPv6 == config.IPv6PreferV4 {
