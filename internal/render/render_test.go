@@ -805,15 +805,46 @@ func TestRenderOxiDNSConfigMatrix(t *testing.T) {
 		)
 		resOv := got[strings.Index(got, "tag: resolve_overseas"):strings.Index(got, "tag: resolve_cn")]
 		mustContain(t, resOv, `exec: "$prefer_ipv4_overseas"`, `exec: "$fallback_overseas"`)
-		mustNotContain(t, resOv, `exec: "$forward_overseas"`)
+		mustNotContain(t, resOv, `exec: "$forward_overseas"`, `exec: "$dispatch_overseas"`)
+		mustNotContain(t, got, "tag: socks5_use_backup", "tag: fallback_overseas_backup_first", "tag: dispatch_overseas")
+
+		cfgDualAPI := baseTestConfig(t, map[string]string{
+			"SOCKS5":          "socks5://u1:p@ss:1,a@198.51.100.1:1080",
+			"SOCKS5_FALLBACK": "socks5://u2:b@ck:2,b@198.51.100.2:1081",
+			"IPV6":            "cn_prefer_v4",
+			"QUERY_TIMEOUT":   "2s",
+			"API_ENABLE":      "yes",
+			"USE_HOSTS":       "yes",
+		}, res)
+		gotAPI := RenderOxiDNSConfig(cfgDualAPI)
+		mustContain(t, gotAPI,
+			"  - tag: socks5_use_backup\n    type: _false\n",
+			"  - tag: fallback_overseas\n    type: fallback\n    args:\n      primary: forward_overseas\n      secondary: forward_overseas_backup\n      threshold: 1000\n",
+			"  - tag: fallback_overseas_backup_first\n    type: fallback\n    args:\n      primary: forward_overseas_backup\n      secondary: forward_overseas\n      threshold: 1000\n",
+			"  - tag: dispatch_overseas\n    type: sequence\n    args:\n      - matches: \"$socks5_use_backup\"\n        exec: \"$fallback_overseas_backup_first\"\n      - matches: \"!has_resp\"\n        exec: \"$fallback_overseas\"\n",
+			"  - tag: prefer_ipv4_overseas\n    type: prefer_ipv4\n    args:\n      probe_executor: dispatch_overseas\n",
+		)
+		resOvAPI := gotAPI[strings.Index(gotAPI, "tag: resolve_overseas"):strings.Index(gotAPI, "tag: resolve_cn")]
+		mustContain(t, resOvAPI, `exec: "$prefer_ipv4_overseas"`, `exec: "$dispatch_overseas"`)
+		mustNotContain(t, resOvAPI, `exec: "$forward_overseas"`, `exec: "$fallback_overseas"`)
+
+		mainSeq := gotAPI[strings.Index(gotAPI, "tag: main_sequence"):]
+		mustContain(t, mainSeq,
+			"      - exec: \"$custom_hosts\"\n      - matches: has_resp\n        exec: accept\n",
+			"      - exec: \"$cache_main\"\n",
+			"      - matches: \"qtype 64 65\"\n        exec: \"$empty_nodata\"\n",
+		)
+		emptyNoData := gotAPI[strings.Index(gotAPI, "tag: empty_nodata"):strings.Index(gotAPI, "tag: cache_main")]
+		mustContain(t, emptyNoData, "type: response\n", "short_circuit: true\n")
 
 		cfgDup := baseTestConfig(t, map[string]string{
 			"SOCKS5":          "198.51.100.1:1080",
 			"SOCKS5_FALLBACK": "socks5://198.51.100.1:1080",
 			"IPV6":            "cn_prefer_v4",
+			"API_ENABLE":      "yes",
 		}, res)
 		gotDup := RenderOxiDNSConfig(cfgDup)
-		mustNotContain(t, gotDup, "overseas_proxy_backup", "forward_overseas_backup", "fallback_overseas")
+		mustNotContain(t, gotDup, "overseas_proxy_backup", "forward_overseas_backup", "fallback_overseas", "socks5_use_backup", "dispatch_overseas")
 		mustContain(t, gotDup, "probe_executor: forward_overseas")
 	})
 }
@@ -1192,6 +1223,17 @@ func TestValidateRenderedRealBinaries(t *testing.T) {
 				"SOCKS5_FALLBACK": "u2:b@ck:2,b@127.0.0.1:1081",
 				"IPV6":            "cn_prefer_v4",
 				"QUERY_TIMEOUT":   "2s",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "socks5_fallback_active_breaker_api_enable",
+			env: map[string]string{
+				"SOCKS5":          "u1:p@ss:1,a@127.0.0.1:1080",
+				"SOCKS5_FALLBACK": "u2:b@ck:2,b@127.0.0.1:1081",
+				"IPV6":            "cn_prefer_v4",
+				"QUERY_TIMEOUT":   "2s",
+				"API_ENABLE":      "yes",
 			},
 			res: darwinRes,
 		},

@@ -2,6 +2,23 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-07 (Active lock-free SOCKS5 circuit breaker via OxiDNS MatcherRuntimeControl, Closes #23)
+
+- **Lock-Free OxiDNS Dispatch & Config Warning (`internal/render/oxidns.go`, `internal/render/render_test.go`, `internal/config/config.go`, `internal/config/config_test.go`)**:
+  - When `CNAUTO=yes`, `EffectiveSOCKS5Fallback() != ""`, and `API_ENABLE=yes`, renders standalone matcher `socks5_use_backup` (`type: _false`), `fallback_overseas_backup_first` (`primary: forward_overseas_backup`, `secondary: forward_overseas`), and `dispatch_overseas` (`$socks5_use_backup -> $fallback_overseas_backup_first`, `!has_resp -> $fallback_overseas`), wiring both `prefer_ipv4_overseas` (`probe_executor`) and `resolve_overseas` to `dispatch_overseas`.
+  - Keeps `API_ENABLE=no` rendering byte-identical to `v0.2.4` and emits a secret-free `DetectConfigWarnings` notice when `SOCKS5_FALLBACK` is configured with `API_ENABLE=no` (deduplicating duplicate-proxy warning via `EffectiveSOCKS5Fallback()`).
+  - Added render unit test pinning the `!has_resp` entry precondition and a real-binary `OXIDNS_TEST_BIN` test profile with `API_ENABLE=yes` + `SOCKS5_FALLBACK` + `IPV6=cn_prefer_v4`.
+- **Active SOCKS5 Circuit Breaker Monitor & API Client (`internal/supervisor/socks5_monitor.go`, `internal/supervisor/socks5_monitor_test.go`, `internal/supervisor/oxidns_api.go`, `internal/supervisor/watch.go`, `internal/supervisor/supervisor.go`, `internal/supervisor/status.go`, `internal/supervisor/status_test.go`)**:
+  - Added JSON-body OxiDNS API helpers (`doOxiDNSAPIJSONRequest`, `getOxiDNSMatcherMode`, `setOxiDNSMatcherMode`) with per-call bounded contexts (`2s`) and Basic Auth support.
+  - Shared one RFC 1928/1929 handshake helper (`socks5Handshake` + `probeSOCKS5Handshake`) between `rules_updater` and `socks5Monitor`.
+  - Implemented `socks5Monitor` (`5s` sequential timer, `2s` probe timeout, `1s` confirm retry -> `failThreshold=2`, backup reachability gate before flipping so dead backups are never selected, `recoverThreshold=3` / `15s` hysteresis, transition-only redacted logging, and tick-level `GET /status` + locked `POST /mode` drift reconciliation in both states to survive `/api/reload` and in-place `execve` `/api/restart`).
+  - Wired non-blocking `customWatcher.onOxiDNSReload` kick after `/api/reload` releases `apiMu` (zero deadlock), shared `PreferBackup()` atomic state into `ruleUpdater`, and added `socks5_active` / `socks5_last_change_at` to `status.json` (initialized at boot, written only on confirmed API transitions, decoupled from `healthy`).
+- **Generalized `rules_updater` Stickiness (`internal/supervisor/rules_updater.go`, `internal/supervisor/rules_updater_test.go`)**:
+  - Unified `downloadFileWithFallback` and `verifyOptionalChecksumWithFallback` into `doWithSOCKS5Fallback[T]` with `ruleProxyState` (`preferBackup`, `primaryFailed`, `backupFailed`): skips a tripped primary when `preferBackup()` is `true`, stays sticky to the last-working proxy, and retries the peer proxy once unless it already failed in the same `runOnce`.
+- **Live E2E & Documentation (`scripts/live-e2e.sh`, `README.md`, `README.zh-CN.md`, `deploy/docker-compose.campus.yaml`, `MEMO.md`)**:
+  - Upgraded Stage 22 (`scripts/live-e2e.sh`) to verify `API_ENABLE=no` `>= 900ms` hedge baseline, `API_ENABLE=yes` Basic Auth matcher control (`401`/`200`), refused trip -> `< 800ms` fresh `force_nocn` backup resolution, `SIGHUP` `/api/reload` kick persistence, direct `POST /api/restart` (same PID) tick reconciliation, `3`-tick primary recovery hysteresis, blackhole trip -> `< 800ms` DNS + `< 10s` `SIGUSR1` rule update skipping 15s dial timeout, and zero secret leaks.
+  - Updated `README.md`, `README.zh-CN.md`, `deploy/docker-compose.campus.yaml`, and `MEMO.md` with active circuit-breaker semantics, accurate detection windows, `API_ENABLE=yes` requirement, and hostname-proxy circularity caveat.
+
 ## 2026-12-07 (Align SOCKS5_FALLBACK data-plane failover documentation with OxiDNS v1.7.1 pool retry behavior)
 
 - **Documentation & Compose Comment Alignment (`README.md`, `README.zh-CN.md`, `deploy/docker-compose.campus.yaml`, `MEMO.md`)**:

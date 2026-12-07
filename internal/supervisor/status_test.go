@@ -750,3 +750,54 @@ func TestReadCgroupV2SwapCurrentBytes(t *testing.T) {
 		}
 	})
 }
+
+func TestStatusStoreSOCKS5ActiveZeroIdleWriteAndDecoupledHealthy(t *testing.T) {
+	runDir := t.TempDir()
+	store := newStatusStore(runDir, render.RenderedPaths{BootMode: BootModeNormal}, 700, true, io.Discard)
+	store.SetInitialSOCKS5Active(SOCKS5ActivePrimary)
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	if err := store.InitAndWrite(t0, 701, 702); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.SOCKS5Active != SOCKS5ActivePrimary || st.SOCKS5LastChangeAt != "" || !st.Healthy {
+		t.Fatalf("unexpected initial status: %+v", st)
+	}
+
+	if err := store.SetSOCKS5Active(t0.Add(time.Minute), SOCKS5ActivePrimary); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.UpdatedAt != st.StartedAt || st2.SOCKS5LastChangeAt != "" {
+		t.Fatalf("expected no-op write on unchanged socks5_active, got %+v", st2)
+	}
+
+	t2 := t0.Add(2 * time.Minute)
+	if err := store.SetSOCKS5Active(t2, SOCKS5ActiveBackup); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := ReadRuntimeStatus(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTS := t2.Format(time.RFC3339Nano)
+	if st3.SOCKS5Active != SOCKS5ActiveBackup || st3.SOCKS5LastChangeAt != wantTS || !st3.Healthy || st3.State != StateHealthy || len(st3.DegradedReasons) != 0 {
+		t.Fatalf("unexpected backup status: %+v", st3)
+	}
+	if txt := st3.FormatText(); !strings.Contains(txt, "socks5_active: backup (last_change_at="+wantTS+")\n") {
+		t.Fatalf("missing socks5_active line in FormatText:\n%s", txt)
+	}
+
+	var nilStore *statusStore
+	nilStore.SetInitialSOCKS5Active(SOCKS5ActivePrimary)
+	if err := nilStore.SetSOCKS5Active(t2, SOCKS5ActiveBackup); err != nil {
+		t.Fatalf("nil SetSOCKS5Active returned error: %v", err)
+	}
+}

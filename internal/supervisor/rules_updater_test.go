@@ -2347,4 +2347,80 @@ func TestRuleUpdaterSOCKS5Fallback(t *testing.T) {
 			t.Fatalf("canceled parent ctx must not hit backup proxy")
 		}
 	})
+
+	t.Run("prefer_backup_skips_primary_and_retries_primary_once_if_backup_fails", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		geoipV1 := []byte("prefer-backup-geoip-v1")
+		geositeV1 := []byte("prefer-backup-geosite-v1")
+
+		primary := startMockSOCKS5Server(t, "u1", "p@ss:1,a")
+		backup := startMockSOCKS5Server(t, "u2", "b@ck:2,b")
+
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/geoip.dat":
+				_, _ = w.Write(geoipV1)
+			case "/geoip.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(geoipV1))
+			case "/geosite.dat":
+				_, _ = w.Write(geositeV1)
+			case "/geosite.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geosite.dat\n", sha256Hex(geositeV1))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:         true,
+			SOCKS5:         fmt.Sprintf("u1:p@ss:1,a@%s", primary.Addr()),
+			SOCKS5Fallback: fmt.Sprintf("u2:b@ck:2,b@%s", backup.Addr()),
+			GeoIPURL:       mirror.URL + "/geoip.dat",
+			GeoSiteURL:     mirror.URL + "/geosite.dat",
+			APIEnable:      true,
+			APIListen:      apiSrv.Listener.Addr().String(),
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		u.preferBackup = func() bool { return true }
+		if hadErr := u.runOnce(context.Background()); hadErr {
+			t.Fatalf("expected preferBackup runOnce success, logs:\n%s", logBuf.String())
+		}
+		if primary.acceptCount.Load() != 0 {
+			t.Fatalf("expected 0 primary accepts when preferBackup=true and backup healthy, got %d", primary.acceptCount.Load())
+		}
+		if backup.connectCount.Load() < 1 {
+			t.Fatalf("expected backup connects >= 1")
+		}
+
+		_ = backup.ln.Close()
+		geoipV1 = []byte("prefer-backup-geoip-v2")
+		geositeV1 = []byte("prefer-backup-geosite-v2")
+		u2 := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		u2.preferBackup = func() bool { return true }
+		if hadErr := u2.runOnce(context.Background()); hadErr {
+			t.Fatalf("expected fallback to primary when pre-seeded backup is dead, logs:\n%s", logBuf.String())
+		}
+		if primary.connectCount.Load() < 1 {
+			t.Fatalf("expected primary to serve rules when pre-seeded backup failed")
+		}
+		if !strings.Contains(logBuf.String(), "retrying via primary SOCKS5") {
+			t.Fatalf("expected backup->primary retry warning log, got:\n%s", logBuf.String())
+		}
+	})
 }

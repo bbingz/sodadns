@@ -1730,9 +1730,14 @@ func DetectConfigWarnings(cfg Config) []string {
 	}
 	check("OVERSEAS_UPSTREAMS", cfg.OverseasUpstreams)
 	check("CUSTOM_FORWARD", cfg.CustomForwardUpstreams)
-	if cfg.SOCKS5 != "" && cfg.SOCKS5Fallback != "" && cfg.SOCKS5Fallback == cfg.SOCKS5 {
+	if cfg.SOCKS5 != "" && cfg.SOCKS5Fallback != "" && cfg.EffectiveSOCKS5Fallback() == "" {
 		warnings = append(warnings,
 			"SOCKS5_FALLBACK matches SOCKS5; ignoring duplicate backup proxy",
+		)
+	}
+	if cfg.CNAuto && cfg.EffectiveSOCKS5Fallback() != "" && !cfg.APIEnable {
+		warnings = append(warnings,
+			"SOCKS5_FALLBACK active circuit breaker requires API_ENABLE=yes; falling back to threshold hedging",
 		)
 	}
 	if cfg.DNSSEC && cfg.CNAuto && cfg.CNFall {

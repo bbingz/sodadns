@@ -642,7 +642,7 @@ def build_response(req: bytes, qname: str, qtype: int, question: bytes) -> bytes
     if qname == "hotreload-nocn.example" and qtype == 1:
         return ok_answer(rr_a("198.51.100.66"))
 
-    if qname == "overseas-test.example":
+    if qname == "overseas-test.example" or qname.endswith(".overseas-test.example"):
         if qtype == 1:
             return ok_answer(rr_a("198.51.100.42"))
         if qtype == 28:
@@ -3220,7 +3220,7 @@ PY
 stop_clean_and_verify "${CP2_PID}" "${CP_RUN_DIR}" "sodadns Stage 21 boot 2" 1
 echo "CACHE_PERSIST=yes shutdown dump and restart restore verified."
 
-step "22/24 Verifying RFC 1928/1929 authenticated SOCKS5 primary/backup failover (dead + blackhole) and secret redaction"
+step "22/24 Verifying authenticated SOCKS5 active circuit breaker (dead + blackhole + reload/restart + recovery) and secret redaction"
 read -r S5_DNS_PORT S5_UB_PORT S5_API_PORT S5_PROXY_PORT S5_BACKUP_PORT S5_BH_PORT S5_TCP_DNS_PORT S5_HTTP_PORT < <(alloc_ports tcpudp tcpudp tcp tcp tcp tcp tcp tcp)
 S5_DATA_DIR="${WORK_DIR}/s5-data"
 S5_RUN_DIR="${WORK_DIR}/s5-run"
@@ -3233,6 +3233,8 @@ EOF
 
 S5_PRIMARY_PASS='p@ss:1,a'
 S5_BACKUP_PASS='b@ck:2,b'
+S5_API_USER='s5api'
+S5_API_PASS='s5-api-secret'
 
 set +e
 s5_bad_out="$(DATA_DIR="${S5_DATA_DIR}" RUN_DIR="${S5_RUN_DIR}" DNSPORT="${S5_DNS_PORT}" UNBOUND_PORT="${S5_UB_PORT}" \
@@ -3277,13 +3279,6 @@ S5_HTTP_PID="$!"
 track_pid "${S5_HTTP_PID}"
 wait_file "${S5_HTTP_PID}" "${S5_HTTP_READY}" "mock Stage 22 rule mirror HTTP"
 
-S5_PROXY_STATS="${WORK_DIR}/mock-s5-proxy-stats.json"
-S5_PROXY_READY="${WORK_DIR}/mock-s5-proxy.ready"
-python3 "${WORK_DIR}/mock_socks5.py" "${S5_PROXY_PORT}" "${S5_PROXY_STATS}" "${S5_PROXY_READY}" s5user "${S5_PRIMARY_PASS}" normal >"${WORK_DIR}/mock-s5-proxy.log" 2>&1 &
-S5_PROXY_PID="$!"
-track_pid "${S5_PROXY_PID}"
-wait_file "${S5_PROXY_PID}" "${S5_PROXY_READY}" "mock primary SOCKS5 proxy"
-
 S5_BACKUP_STATS="${WORK_DIR}/mock-s5-backup-stats.json"
 S5_BACKUP_READY="${WORK_DIR}/mock-s5-backup.ready"
 python3 "${WORK_DIR}/mock_socks5.py" "${S5_BACKUP_PORT}" "${S5_BACKUP_STATS}" "${S5_BACKUP_READY}" s5bak "${S5_BACKUP_PASS}" normal >"${WORK_DIR}/mock-s5-backup.log" 2>&1 &
@@ -3291,12 +3286,74 @@ S5_BACKUP_PID="$!"
 track_pid "${S5_BACKUP_PID}"
 wait_file "${S5_BACKUP_PID}" "${S5_BACKUP_READY}" "mock backup SOCKS5 proxy"
 
+S5_NOAPI_DATA_DIR="${WORK_DIR}/s5-noapi-data"
+S5_NOAPI_RUN_DIR="${WORK_DIR}/s5-noapi-run"
+mkdir -p "${S5_NOAPI_DATA_DIR}/custom" "${S5_NOAPI_RUN_DIR}"
+cp -a "${S5_DATA_DIR}/custom/." "${S5_NOAPI_DATA_DIR}/custom/"
+DATA_DIR="${S5_NOAPI_DATA_DIR}" \
+RUN_DIR="${S5_NOAPI_RUN_DIR}" \
+DNSPORT="${S5_DNS_PORT}" \
+UNBOUND_PORT="${S5_UB_PORT}" \
+API_ENABLE=no \
+QUERY_TIMEOUT=2s \
+SOCKS5="socks5://s5user:${S5_PRIMARY_PASS}@127.0.0.1:${S5_PROXY_PORT}" \
+SOCKS5_FALLBACK="socks5://s5bak:${S5_BACKUP_PASS}@127.0.0.1:${S5_BACKUP_PORT}" \
+OVERSEAS_UPSTREAMS="tcp://127.0.0.1:${S5_TCP_DNS_PORT}" \
+CNAUTO=yes \
+WATCH_CUSTOM=no \
+"${SODADNS_BIN}" run >"${WORK_DIR}/s5-noapi.log" 2>&1 &
+S5_NOAPI_PID="$!"
+track_pid "${S5_NOAPI_PID}"
+s5_noapi_ready=0
+for _ in $(seq 1 60); do
+  kill -0 "${S5_NOAPI_PID}" 2>/dev/null || die "Stage 22 API_ENABLE=no baseline exited during boot (log: $(tail -n 20 "${WORK_DIR}/s5-noapi.log"))"
+  if [[ -f "${S5_NOAPI_RUN_DIR}/status.json" ]]; then
+    s5_noapi_ready=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${s5_noapi_ready}" -eq 1 ]] || die "Stage 22 API_ENABLE=no baseline did not write status.json within 15s (log: $(tail -n 20 "${WORK_DIR}/s5-noapi.log"))"
+
+if grep -qF "socks5_use_backup" "${S5_NOAPI_RUN_DIR}/oxidns.yaml"; then
+  die "API_ENABLE=no must not render socks5_use_backup"
+fi
+grep -qF "API_ENABLE=yes" "${WORK_DIR}/s5-noapi.log" \
+  || die "expected API_ENABLE=yes active breaker warning in s5-noapi.log"
+s5_pre_trip_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" pre-trip.overseas-test.example A 5.0)"
+echo "(b) API_ENABLE=no refused baseline pre-trip.overseas-test.example A => ${s5_pre_trip_res}"
+python3 - "${s5_pre_trip_res}" "${S5_NOAPI_RUN_DIR}/status.json" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+st = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected 198.51.100.42 via hedge: {res}"
+assert res["latency_ms"] >= 900.0, f"expected >=900ms threshold hedge baseline with API_ENABLE=no, got {res}"
+assert "socks5_active" not in st, f"expected socks5_active omitted when API_ENABLE=no: {st}"
+PY
+if grep -qF "${S5_PRIMARY_PASS}" "${WORK_DIR}/s5-noapi.log" || grep -qF "${S5_BACKUP_PASS}" "${WORK_DIR}/s5-noapi.log"; then
+  die "Stage 22 s5-noapi.log leaked SOCKS5 credentials"
+fi
+stop_clean_and_verify "${S5_NOAPI_PID}" "${S5_NOAPI_RUN_DIR}" "sodadns Stage 22 API_ENABLE=no baseline" 1
+
+S5_PROXY_STATS="${WORK_DIR}/mock-s5-proxy-stats.json"
+S5_PROXY_READY="${WORK_DIR}/mock-s5-proxy.ready"
+python3 "${WORK_DIR}/mock_socks5.py" "${S5_PROXY_PORT}" "${S5_PROXY_STATS}" "${S5_PROXY_READY}" s5user "${S5_PRIMARY_PASS}" normal >"${WORK_DIR}/mock-s5-proxy.log" 2>&1 &
+S5_PROXY_PID="$!"
+track_pid "${S5_PROXY_PID}"
+wait_file "${S5_PROXY_PID}" "${S5_PROXY_READY}" "mock primary SOCKS5 proxy"
+
+s5_bk_accepts_base="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accepts"])' "${S5_BACKUP_STATS}")"
+s5_bk_connects_base="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["connects"])' "${S5_BACKUP_STATS}")"
+
 DATA_DIR="${S5_DATA_DIR}" \
 RUN_DIR="${S5_RUN_DIR}" \
 DNSPORT="${S5_DNS_PORT}" \
 UNBOUND_PORT="${S5_UB_PORT}" \
 API_ENABLE=yes \
 API_LISTEN="127.0.0.1:${S5_API_PORT}" \
+API_USER="${S5_API_USER}" \
+API_PASS="${S5_API_PASS}" \
+QUERY_TIMEOUT=2s \
 SOCKS5="socks5://s5user:${S5_PRIMARY_PASS}@127.0.0.1:${S5_PROXY_PORT}" \
 SOCKS5_FALLBACK="socks5://s5bak:${S5_BACKUP_PASS}@127.0.0.1:${S5_BACKUP_PORT}" \
 OVERSEAS_UPSTREAMS="tcp://127.0.0.1:${S5_TCP_DNS_PORT}" \
@@ -3307,49 +3364,79 @@ WATCH_CUSTOM=no \
 "${SODADNS_BIN}" run >"${WORK_DIR}/s5.log" 2>&1 &
 S5_PID="$!"
 track_pid "${S5_PID}"
-wait_readyz "${S5_PID}" "${S5_API_PORT}" "sodadns Stage 22 SOCKS5 dual"
+wait_readyz "${S5_PID}" "${S5_API_PORT}" "sodadns Stage 22 active circuit breaker" "${S5_API_USER}:${S5_API_PASS}"
+wait_file "${S5_PID}" "${S5_RUN_DIR}/status.json" "sodadns Stage 22 active status.json"
+
+code_noauth_mode="$(curl -sS --max-time 2 --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${S5_API_PORT}/api/plugins/socks5_use_backup/status")"
+[[ "${code_noauth_mode}" == "401" ]] || die "expected 401 on unauthenticated matcher status, got ${code_noauth_mode}"
+s5_mode_init="$(curl -sS --max-time 2 --noproxy '*' -u "${S5_API_USER}:${S5_API_PASS}" "http://127.0.0.1:${S5_API_PORT}/api/plugins/socks5_use_backup/status")"
 
 s5_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" overseas-test.example A)"
-echo "(b) healthy primary overseas-test.example A => ${s5_res}"
-python3 - "${s5_res}" "${S5_PROXY_STATS}" "${S5_BACKUP_STATS}" "${S5_TCP_DNS_STATS}" "127.0.0.1:${S5_TCP_DNS_PORT}" <<'PY'
+echo "(c) healthy primary overseas-test.example A => ${s5_res} (matcher=${s5_mode_init})"
+python3 - "${s5_res}" "${S5_PROXY_STATS}" "${S5_BACKUP_STATS}" "${S5_TCP_DNS_STATS}" "127.0.0.1:${S5_TCP_DNS_PORT}" "${S5_RUN_DIR}/status.json" "${s5_mode_init}" "${s5_bk_accepts_base}" "${s5_bk_connects_base}" <<'PY'
 import json, sys
 res = json.loads(sys.argv[1])
-with open(sys.argv[2], "r", encoding="utf-8") as fh:
-    primary_stats = json.load(fh)
-with open(sys.argv[3], "r", encoding="utf-8") as fh:
-    backup_stats = json.load(fh)
-with open(sys.argv[4], "r", encoding="utf-8") as fh:
-    dns_stats = json.load(fh)
+primary_stats = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+backup_stats = json.load(open(sys.argv[3], "r", encoding="utf-8"))
+dns_stats = json.load(open(sys.argv[4], "r", encoding="utf-8"))
 expected_target = sys.argv[5]
+st = json.load(open(sys.argv[6], "r", encoding="utf-8"))
+mode_obj = json.loads(sys.argv[7])
+bk_acc_base = int(sys.argv[8])
+bk_conn_base = int(sys.argv[9])
 assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected 198.51.100.42 via primary SOCKS5: {res}"
 assert primary_stats["auth_ok"] >= 1 and primary_stats["auth_fail"] == 0, f"primary auth unexpected: {primary_stats}"
 assert primary_stats["connects"] >= 1 and expected_target in primary_stats["targets"], f"primary connects unexpected: {primary_stats}"
-assert backup_stats["accepts"] == 0, f"backup must stay untouched while primary is healthy: {backup_stats}"
+assert backup_stats["accepts"] == bk_acc_base and backup_stats["connects"] == bk_conn_base, f"backup must stay untouched while primary is healthy: {backup_stats}"
 assert dns_stats["by_qname"].get("overseas-test.example", 0) >= 1, f"expected TCP mock DNS hit: {dns_stats}"
+assert st.get("socks5_active") == "primary" and st.get("healthy") is True, f"unexpected boot status: {st}"
+assert not st.get("socks5_last_change_at"), f"expected no change timestamp on clean boot: {st}"
+assert mode_obj.get("ok") is True and mode_obj.get("mode") == "normal", f"unexpected initial matcher status: {mode_obj}"
 PY
 
 stop_pid "${S5_PROXY_PID}"
-s5_dead_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" hotreload-nocn.example A 5.0)"
-echo "(c) killed primary hotreload-nocn.example A => ${s5_dead_res}"
-python3 - "${s5_dead_res}" "${S5_BACKUP_STATS}" "127.0.0.1:${S5_TCP_DNS_PORT}" <<'PY'
+s5_tripped=0
+for _ in $(seq 1 80); do
+  kill -0 "${S5_PID}" 2>/dev/null || die "Stage 22 sodadns died waiting for refused trip (log: $(tail -n 20 "${WORK_DIR}/s5.log"))"
+  s5_mode_cur="$(curl -sS --max-time 2 --noproxy '*' -u "${S5_API_USER}:${S5_API_PASS}" "http://127.0.0.1:${S5_API_PORT}/api/plugins/socks5_use_backup/status" 2>/dev/null || true)"
+  if [[ -n "${s5_mode_cur}" ]] && python3 - "${S5_RUN_DIR}/status.json" "${s5_mode_cur}" <<'PY' >/dev/null 2>&1
+import json, sys
+st = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+m = json.loads(sys.argv[2])
+assert st.get("socks5_active") == "backup" and st.get("healthy") is True and st.get("socks5_last_change_at"), st
+assert m.get("mode") == "always_true", m
+PY
+  then
+    s5_tripped=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${s5_tripped}" -eq 1 ]] || die "Stage 22 active monitor did not trip to backup within 20s (log: $(tail -n 30 "${WORK_DIR}/s5.log"))"
+
+bk_conn_before_trip="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["connects"])' "${S5_BACKUP_STATS}")"
+s5_dead_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" trip.overseas-test.example A 5.0)"
+echo "(d) tripped circuit breaker trip.overseas-test.example A => ${s5_dead_res}"
+python3 - "${s5_dead_res}" "${S5_BACKUP_STATS}" "127.0.0.1:${S5_TCP_DNS_PORT}" "${bk_conn_before_trip}" <<'PY'
 import json, sys
 res = json.loads(sys.argv[1])
-with open(sys.argv[2], "r", encoding="utf-8") as fh:
-    backup_stats = json.load(fh)
-assert res["rcode"] == 0 and "198.51.100.66" in res["ips"], f"expected 198.51.100.66 via backup SOCKS5: {res}"
+backup_stats = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+bk_before = int(sys.argv[4])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected 198.51.100.42 via backup SOCKS5: {res}"
+assert res["latency_ms"] < 800.0, f"expected tripped circuit breaker to bypass 1000ms threshold (<800ms), got {res}"
 assert backup_stats["auth_ok"] >= 1 and backup_stats["auth_fail"] == 0, f"backup auth unexpected: {backup_stats}"
-assert backup_stats["connects"] >= 1 and sys.argv[3] in backup_stats["targets"], f"backup connects unexpected: {backup_stats}"
+assert backup_stats["connects"] - bk_before >= 1 and sys.argv[3] in backup_stats["targets"], f"backup connects unexpected: before={bk_before} stats={backup_stats}"
 PY
 
+s5_ru_before="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("last_rule_success_at", ""))' "${S5_RUN_DIR}/status.json")"
 kill -USR1 "${S5_PID}"
 s5_ru_ok=0
 for _ in $(seq 1 80); do
   kill -0 "${S5_PID}" 2>/dev/null || die "Stage 22 sodadns died during SIGUSR1 failover (log: $(tail -n 20 "${WORK_DIR}/s5.log"))"
-  if [[ -f "${S5_RUN_DIR}/status.json" ]] && python3 - "${S5_RUN_DIR}/status.json" <<'PY' >/dev/null 2>&1
+  if python3 - "${S5_RUN_DIR}/status.json" "${s5_ru_before}" <<'PY' >/dev/null 2>&1
 import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    st = json.load(fh)
-assert st.get("last_rule_success_at"), st
+st = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert st.get("last_rule_success_at") and st.get("last_rule_success_at") != sys.argv[2], st
 assert st.get("consecutive_rule_failures", 0) == 0, st
 PY
   then
@@ -3359,15 +3446,123 @@ PY
   sleep 0.25
 done
 [[ "${s5_ru_ok}" -eq 1 ]] || die "Stage 22 SIGUSR1 rule update did not fail over to backup SOCKS5 within 20s (log: $(tail -n 20 "${WORK_DIR}/s5.log"))"
-echo "(d) SIGUSR1 rule update failed over cleanly to backup SOCKS5 after primary died"
+echo "(e) SIGUSR1 rule update succeeded directly via backup SOCKS5 while tripped"
 
-if grep -qF "${S5_PRIMARY_PASS}" "${S5_RUN_DIR}/status.json" || grep -qF "${S5_BACKUP_PASS}" "${S5_RUN_DIR}/status.json"; then
-  die "Stage 22 status.json leaked SOCKS5 credentials"
-fi
-if grep -qF "${S5_PRIMARY_PASS}" "${WORK_DIR}/s5.log" || grep -qF "${S5_BACKUP_PASS}" "${WORK_DIR}/s5.log"; then
-  die "Stage 22 s5.log leaked SOCKS5 credentials"
-fi
-stop_clean_and_verify "${S5_PID}" "${S5_RUN_DIR}" "sodadns Stage 22 SOCKS5 dual" 1
+s5_reload_before="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("last_reload_at", ""))' "${S5_RUN_DIR}/status.json")"
+s5_reapply_before="$(grep -cF "re-applied socks5_use_backup mode=always_true" "${WORK_DIR}/s5.log" || true)"
+printf 's5-reload-check.example@@192.0.2.88\n' >> "${S5_DATA_DIR}/custom/force_ttl_rules.txt"
+kill -HUP "${S5_PID}"
+s5_reload_ok=0
+for _ in $(seq 1 60); do
+  kill -0 "${S5_PID}" 2>/dev/null || die "Stage 22 sodadns died during /api/reload persistence check"
+  s5_mode_cur="$(curl -sS --max-time 2 --noproxy '*' -u "${S5_API_USER}:${S5_API_PASS}" "http://127.0.0.1:${S5_API_PORT}/api/plugins/socks5_use_backup/status" 2>/dev/null || true)"
+  s5_reapply_cur="$(grep -cF "re-applied socks5_use_backup mode=always_true" "${WORK_DIR}/s5.log" || true)"
+  if [[ "${s5_reapply_cur}" -gt "${s5_reapply_before}" ]] && [[ -n "${s5_mode_cur}" ]] && python3 - "${S5_RUN_DIR}/status.json" "${s5_reload_before}" "${s5_mode_cur}" <<'PY' >/dev/null 2>&1
+import json, sys
+st = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+m = json.loads(sys.argv[3])
+assert st.get("last_reload_at") and st.get("last_reload_at") != sys.argv[2], st
+assert m.get("mode") == "always_true", m
+PY
+  then
+    s5_reload_ok=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${s5_reload_ok}" -eq 1 ]] || die "Stage 22 mode did not restore to always_true after /api/reload (log: $(tail -n 30 "${WORK_DIR}/s5.log"))"
+s5_after_reload_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" after-reload.overseas-test.example A 5.0)"
+echo "(f) /api/reload restored always_true; after-reload.overseas-test.example A => ${s5_after_reload_res}"
+python3 - "${s5_after_reload_res}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], res
+assert res["latency_ms"] < 800.0, f"expected fast backup latency after /api/reload, got {res}"
+PY
+
+s5_oxi_pid_before="$(find_pid_by_needle "start -c ${S5_RUN_DIR}/oxidns.yaml" "oxidns before /api/restart (Stage 22)")"
+s5_reapply_before_restart="$(grep -cF "re-applied socks5_use_backup mode=always_true" "${WORK_DIR}/s5.log" || true)"
+code_restart="$(curl -sS --max-time 2 --noproxy '*' -u "${S5_API_USER}:${S5_API_PASS}" -X POST -o /dev/null -w '%{http_code}' "http://127.0.0.1:${S5_API_PORT}/api/restart")"
+[[ "${code_restart}" == "202" || "${code_restart}" == "200" ]] || die "expected 202/200 from POST /api/restart, got ${code_restart}"
+s5_restart_ok=0
+for _ in $(seq 1 80); do
+  kill -0 "${S5_PID}" 2>/dev/null || die "Stage 22 sodadns died during /api/restart persistence check"
+  s5_mode_cur="$(curl -sS --max-time 2 --noproxy '*' -u "${S5_API_USER}:${S5_API_PASS}" "http://127.0.0.1:${S5_API_PORT}/api/plugins/socks5_use_backup/status" 2>/dev/null || true)"
+  s5_reapply_cur="$(grep -cF "re-applied socks5_use_backup mode=always_true" "${WORK_DIR}/s5.log" || true)"
+  if [[ "${s5_reapply_cur}" -gt "${s5_reapply_before_restart}" ]] && [[ -n "${s5_mode_cur}" ]] && python3 - "${s5_mode_cur}" <<'PY' >/dev/null 2>&1
+import json, sys
+m = json.loads(sys.argv[1])
+assert m.get("mode") == "always_true", m
+PY
+  then
+    s5_restart_ok=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${s5_restart_ok}" -eq 1 ]] || die "Stage 22 mode did not reconcile to always_true after POST /api/restart (log: $(tail -n 30 "${WORK_DIR}/s5.log"))"
+s5_oxi_pid_after="$(find_pid_by_needle "start -c ${S5_RUN_DIR}/oxidns.yaml" "oxidns after /api/restart (Stage 22)")"
+[[ "${s5_oxi_pid_after}" == "${s5_oxi_pid_before}" ]] || die "expected /api/restart to preserve live oxidns PID (${s5_oxi_pid_before} vs ${s5_oxi_pid_after})"
+s5_after_restart_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" after-restart.overseas-test.example A 5.0)"
+echo "(g) POST /api/restart (same live PID=${s5_oxi_pid_after}) reconciled always_true; after-restart.overseas-test.example A => ${s5_after_restart_res}"
+python3 - "${s5_after_restart_res}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], res
+assert res["latency_ms"] < 800.0, f"expected fast backup latency after /api/restart, got {res}"
+PY
+
+S5_PROXY_REC_STATS="${WORK_DIR}/mock-s5-proxy-rec-stats.json"
+S5_PROXY_REC_READY="${WORK_DIR}/mock-s5-proxy-rec.ready"
+python3 "${WORK_DIR}/mock_socks5.py" "${S5_PROXY_PORT}" "${S5_PROXY_REC_STATS}" "${S5_PROXY_REC_READY}" s5user "${S5_PRIMARY_PASS}" normal >"${WORK_DIR}/mock-s5-proxy-rec.log" 2>&1 &
+S5_PROXY_REC_PID="$!"
+track_pid "${S5_PROXY_REC_PID}"
+wait_file "${S5_PROXY_REC_PID}" "${S5_PROXY_REC_READY}" "restarted mock primary SOCKS5 proxy"
+
+s5_recovered=0
+for _ in $(seq 1 120); do
+  kill -0 "${S5_PID}" 2>/dev/null || die "Stage 22 sodadns died waiting for primary recovery"
+  s5_mode_cur="$(curl -sS --max-time 2 --noproxy '*' -u "${S5_API_USER}:${S5_API_PASS}" "http://127.0.0.1:${S5_API_PORT}/api/plugins/socks5_use_backup/status" 2>/dev/null || true)"
+  if [[ -n "${s5_mode_cur}" ]] && python3 - "${S5_RUN_DIR}/status.json" "${s5_mode_cur}" <<'PY' >/dev/null 2>&1
+import json, sys
+st = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+m = json.loads(sys.argv[2])
+assert st.get("socks5_active") == "primary" and st.get("healthy") is True, st
+assert m.get("mode") == "normal", m
+PY
+  then
+    s5_recovered=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${s5_recovered}" -eq 1 ]] || die "Stage 22 active monitor did not recover to primary within 30s (log: $(tail -n 30 "${WORK_DIR}/s5.log"))"
+
+pri_conn_before_rec="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["connects"])' "${S5_PROXY_REC_STATS}")"
+bk_conn_before_rec="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["connects"])' "${S5_BACKUP_STATS}")"
+s5_rec_res="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" after-recover.overseas-test.example A 5.0)"
+echo "(h) primary recovered after hysteresis; after-recover.overseas-test.example A => ${s5_rec_res}"
+python3 - "${s5_rec_res}" "${S5_PROXY_REC_STATS}" "${S5_BACKUP_STATS}" "${pri_conn_before_rec}" "${bk_conn_before_rec}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+pri_stats = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+bk_stats = json.load(open(sys.argv[3], "r", encoding="utf-8"))
+pri_before = int(sys.argv[4])
+bk_before = int(sys.argv[5])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], res
+assert res["latency_ms"] < 800.0, f"expected fast primary latency after recovery, got {res}"
+assert pri_stats["auth_ok"] >= 3, f"expected >=3 healthy probes for recovery hysteresis: {pri_stats}"
+assert pri_stats["connects"] - pri_before >= 1, f"expected traffic returned to primary: before={pri_before} stats={pri_stats}"
+assert bk_stats["connects"] == bk_before, f"expected zero backup connects after recovery: before={bk_before} stats={bk_stats}"
+PY
+
+for secret in "${S5_PRIMARY_PASS}" "${S5_BACKUP_PASS}" "${S5_API_PASS}"; do
+  if grep -qF "${secret}" "${S5_RUN_DIR}/status.json" || grep -qF "${secret}" "${WORK_DIR}/s5.log"; then
+    die "Stage 22 status.json or s5.log leaked credential"
+  fi
+done
+stop_clean_and_verify "${S5_PID}" "${S5_RUN_DIR}" "sodadns Stage 22 active circuit breaker" 1
+stop_pid "${S5_PROXY_REC_PID}"
 
 S5_BH_STATS="${WORK_DIR}/mock-s5-bh-stats.json"
 S5_BH_READY="${WORK_DIR}/mock-s5-bh.ready"
@@ -3387,6 +3582,8 @@ DNSPORT="${S5_DNS_PORT}" \
 UNBOUND_PORT="${S5_UB_PORT}" \
 API_ENABLE=yes \
 API_LISTEN="127.0.0.1:${S5_API_PORT}" \
+API_USER="${S5_API_USER}" \
+API_PASS="${S5_API_PASS}" \
 QUERY_TIMEOUT=2s \
 SOCKS5="socks5://s5user:${S5_PRIMARY_PASS}@127.0.0.1:${S5_BH_PORT}" \
 SOCKS5_FALLBACK="socks5://s5bak:${S5_BACKUP_PASS}@127.0.0.1:${S5_BACKUP_PORT}" \
@@ -3398,18 +3595,51 @@ WATCH_CUSTOM=no \
 "${SODADNS_BIN}" run >"${WORK_DIR}/s5-bh.log" 2>&1 &
 S5_BH_PID="$!"
 track_pid "${S5_BH_PID}"
-wait_readyz "${S5_BH_PID}" "${S5_API_PORT}" "sodadns Stage 22 SOCKS5 blackhole"
+wait_readyz "${S5_BH_PID}" "${S5_API_PORT}" "sodadns Stage 22 SOCKS5 blackhole" "${S5_API_USER}:${S5_API_PASS}"
+wait_file "${S5_BH_PID}" "${S5_BH_RUN_DIR}/status.json" "sodadns Stage 22 blackhole status.json"
 
-bh_accepts_before="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accepts"])' "${S5_BH_STATS}")"
+s5_bh_tripped=0
+for _ in $(seq 1 100); do
+  kill -0 "${S5_BH_PID}" 2>/dev/null || die "Stage 22 blackhole sodadns died waiting for trip (log: $(tail -n 20 "${WORK_DIR}/s5-bh.log"))"
+  s5_bh_mode="$(curl -sS --max-time 2 --noproxy '*' -u "${S5_API_USER}:${S5_API_PASS}" "http://127.0.0.1:${S5_API_PORT}/api/plugins/socks5_use_backup/status" 2>/dev/null || true)"
+  if [[ -n "${s5_bh_mode}" ]] && python3 - "${S5_BH_RUN_DIR}/status.json" "${s5_bh_mode}" <<'PY' >/dev/null 2>&1
+import json, sys
+st = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+m = json.loads(sys.argv[2])
+assert st.get("socks5_active") == "backup" and st.get("healthy") is True, st
+assert m.get("mode") == "always_true", m
+PY
+  then
+    s5_bh_tripped=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "${s5_bh_tripped}" -eq 1 ]] || die "Stage 22 blackhole monitor did not trip to backup within 25s (log: $(tail -n 30 "${WORK_DIR}/s5-bh.log"))"
+
+backup_connects_before="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["connects"])' "${S5_BACKUP_STATS}")"
+s5_bh_dns="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" bh-trip.overseas-test.example A 5.0)"
+echo "(i) blackhole tripped bh-trip.overseas-test.example A => ${s5_bh_dns}"
+python3 - "${s5_bh_dns}" "${S5_BACKUP_STATS}" "${backup_connects_before}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+backup_stats = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+bk_before = int(sys.argv[3])
+assert res["rcode"] == 0 and "198.51.100.42" in res["ips"], f"expected 198.51.100.42 via backup under blackhole primary: {res}"
+assert res["latency_ms"] < 800.0, f"expected tripped blackhole circuit breaker <800ms, got {res}"
+assert backup_stats["connects"] - bk_before >= 1, f"expected backup to serve query under blackhole primary: before={bk_before} stats={backup_stats}"
+PY
+
+s5_bh_ru_before="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("last_rule_success_at", ""))' "${S5_BH_RUN_DIR}/status.json")"
+s5_bh_ru_start="$(python3 -c 'import time; print(time.time())')"
 kill -USR1 "${S5_BH_PID}"
 s5_bh_ru_ok=0
-for _ in $(seq 1 200); do
+for _ in $(seq 1 80); do
   kill -0 "${S5_BH_PID}" 2>/dev/null || die "Stage 22 blackhole sodadns died during SIGUSR1 failover (log: $(tail -n 20 "${WORK_DIR}/s5-bh.log"))"
-  if [[ -f "${S5_BH_RUN_DIR}/status.json" ]] && python3 - "${S5_BH_RUN_DIR}/status.json" <<'PY' >/dev/null 2>&1
+  if python3 - "${S5_BH_RUN_DIR}/status.json" "${s5_bh_ru_before}" <<'PY' >/dev/null 2>&1
 import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    st = json.load(fh)
-assert st.get("last_rule_success_at"), st
+st = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert st.get("last_rule_success_at") and st.get("last_rule_success_at") != sys.argv[2], st
 assert st.get("consecutive_rule_failures", 0) == 0, st
 PY
   then
@@ -3418,42 +3648,28 @@ PY
   fi
   sleep 0.25
 done
-[[ "${s5_bh_ru_ok}" -eq 1 ]] || die "Stage 22 SIGUSR1 rule update did not survive blackhole primary within 50s (log: $(tail -n 20 "${WORK_DIR}/s5-bh.log"))"
-bh_accepts_after="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accepts"])' "${S5_BH_STATS}")"
-[[ $((bh_accepts_after - bh_accepts_before)) -eq 1 ]] || die "expected per-runOnce stickiness (blackhole delta=1), got $((bh_accepts_after - bh_accepts_before))"
-echo "(e) blackhole primary SIGUSR1 rule update succeeded within budget with per-runOnce stickiness (bh_delta=1)"
-
-backup_connects_before="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["connects"])' "${S5_BACKUP_STATS}")"
-bh_dns_before="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accepts"])' "${S5_BH_STATS}")"
-s5_bh_dns="$(python3 "${WORK_DIR}/dns_query.py" 127.0.0.1 "${S5_DNS_PORT}" short-ttl.example A 5.0)"
-echo "(f) blackhole primary short-ttl.example A => ${s5_bh_dns}"
-python3 - "${s5_bh_dns}" "${S5_BH_STATS}" "${S5_BACKUP_STATS}" "${bh_dns_before}" "${backup_connects_before}" <<'PY'
-import json, sys
-res = json.loads(sys.argv[1])
-with open(sys.argv[2], "r", encoding="utf-8") as fh:
-    bh_stats = json.load(fh)
-with open(sys.argv[3], "r", encoding="utf-8") as fh:
-    backup_stats = json.load(fh)
-bh_before = int(sys.argv[4])
-bk_before = int(sys.argv[5])
-assert res["rcode"] == 0 and "198.51.100.77" in res["ips"], f"expected 198.51.100.77 via backup under blackhole primary: {res}"
-assert bh_stats["accepts"] - bh_before >= 1, f"expected blackhole primary to be attempted first: before={bh_before} stats={bh_stats}"
-assert backup_stats["connects"] - bk_before >= 1, f"expected backup to serve query under blackhole primary: before={bk_before} stats={backup_stats}"
+[[ "${s5_bh_ru_ok}" -eq 1 ]] || die "Stage 22 blackhole SIGUSR1 rule update did not complete within 20s (log: $(tail -n 20 "${WORK_DIR}/s5-bh.log"))"
+s5_bh_ru_elapsed="$(python3 - "${s5_bh_ru_start}" <<'PY'
+import sys, time
+elapsed = time.time() - float(sys.argv[1])
+print(f"{elapsed:.2f}")
+assert elapsed < 10.0, f"expected SIGUSR1 to skip 15s blackhole dial timeout (<10s), took {elapsed:.2f}s"
 PY
+)"
+echo "(j) blackhole tripped SIGUSR1 rule update skipped 15s primary dial wait (${s5_bh_ru_elapsed}s)"
 
-if grep -qF "${S5_PRIMARY_PASS}" "${S5_BH_RUN_DIR}/status.json" || grep -qF "${S5_BACKUP_PASS}" "${S5_BH_RUN_DIR}/status.json"; then
-  die "Stage 22 blackhole status.json leaked SOCKS5 credentials"
-fi
-if grep -qF "${S5_PRIMARY_PASS}" "${WORK_DIR}/s5-bh.log" || grep -qF "${S5_BACKUP_PASS}" "${WORK_DIR}/s5-bh.log"; then
-  die "Stage 22 s5-bh.log leaked SOCKS5 credentials"
-fi
+for secret in "${S5_PRIMARY_PASS}" "${S5_BACKUP_PASS}" "${S5_API_PASS}"; do
+  if grep -qF "${secret}" "${S5_BH_RUN_DIR}/status.json" || grep -qF "${secret}" "${WORK_DIR}/s5-bh.log"; then
+    die "Stage 22 blackhole status.json or s5-bh.log leaked credential"
+  fi
+done
 
 stop_clean_and_verify "${S5_BH_PID}" "${S5_BH_RUN_DIR}" "sodadns Stage 22 SOCKS5 blackhole" 1
 stop_pid "${S5_BH_PROXY_PID}"
 stop_pid "${S5_BACKUP_PID}"
 stop_pid "${S5_HTTP_PID}"
 stop_pid "${S5_TCP_DNS_PID}"
-echo "Authenticated SOCKS5 primary/backup failover (dead + blackhole) and secret redaction verified."
+echo "Authenticated SOCKS5 active circuit breaker (dead + blackhole + reload/restart + recovery) and secret redaction verified."
 
 step "23/24 Verifying API_USER/API_PASS Basic Auth enforcement and authenticated WATCH_CUSTOM=yes hot-reload"
 read -r AUTH_DNS_PORT AUTH_UB_PORT AUTH_API_PORT < <(alloc_ports tcpudp tcpudp tcp)

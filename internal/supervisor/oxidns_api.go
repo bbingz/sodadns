@@ -1,7 +1,9 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -45,9 +47,20 @@ func oxiDNSAPIBaseURL(listen string) (string, error) {
 }
 
 func doOxiDNSAPIRequest(ctx context.Context, client *http.Client, cfg config.Config, method, endpoint string) (int, string, error) {
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+	return doOxiDNSAPIJSONRequest(ctx, client, cfg, method, endpoint, nil)
+}
+
+func doOxiDNSAPIJSONRequest(ctx context.Context, client *http.Client, cfg config.Config, method, endpoint string, body []byte) (int, string, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
 	if err != nil {
 		return 0, "", err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	if cfg.APIUser != "" {
 		req.SetBasicAuth(cfg.APIUser, cfg.APIPass)
@@ -59,6 +72,52 @@ func doOxiDNSAPIRequest(ctx context.Context, client *http.Client, cfg config.Con
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	return resp.StatusCode, strings.TrimSpace(string(raw)), nil
+}
+
+type matcherRuntimeStatusPayload struct {
+	OK   bool   `json:"ok"`
+	Mode string `json:"mode"`
+}
+
+func getOxiDNSMatcherMode(ctx context.Context, client *http.Client, cfg config.Config, baseURL, tag string) (string, int, error) {
+	endpoint := fmt.Sprintf("%s/api/plugins/%s/status", baseURL, url.PathEscape(tag))
+	status, body, err := doOxiDNSAPIRequest(ctx, client, cfg, http.MethodGet, endpoint)
+	if err != nil {
+		return "", 0, fmt.Errorf("get matcher %s mode: %w", tag, err)
+	}
+	if status < 200 || status >= 300 {
+		return "", status, fmt.Errorf("get matcher %s mode: HTTP %d: %s", tag, status, body)
+	}
+	var payload matcherRuntimeStatusPayload
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		return "", status, fmt.Errorf("parse matcher %s status: %w", tag, err)
+	}
+	if !payload.OK {
+		return "", status, fmt.Errorf("parse matcher %s status: ok=false", tag)
+	}
+	mode := strings.TrimSpace(payload.Mode)
+	if mode == "" {
+		return "", status, fmt.Errorf("parse matcher %s status: missing mode", tag)
+	}
+	return mode, status, nil
+}
+
+func setOxiDNSMatcherMode(ctx context.Context, client *http.Client, cfg config.Config, baseURL, tag, mode string) (int, error) {
+	endpoint := fmt.Sprintf("%s/api/plugins/%s/mode", baseURL, url.PathEscape(tag))
+	rawBody, err := json.Marshal(struct {
+		Mode string `json:"mode"`
+	}{Mode: mode})
+	if err != nil {
+		return 0, err
+	}
+	status, body, err := doOxiDNSAPIJSONRequest(ctx, client, cfg, http.MethodPost, endpoint, rawBody)
+	if err != nil {
+		return 0, fmt.Errorf("set matcher %s mode=%s: %w", tag, mode, err)
+	}
+	if status < 200 || status >= 300 {
+		return status, fmt.Errorf("set matcher %s mode=%s: HTTP %d: %s", tag, mode, status, body)
+	}
+	return status, nil
 }
 
 func reloadOxiDNSProvider(ctx context.Context, client *http.Client, cfg config.Config, baseURL, tag string) (int, error) {

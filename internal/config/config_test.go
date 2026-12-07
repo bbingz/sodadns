@@ -2666,9 +2666,30 @@ func TestSOCKS5FallbackConfigAndWarnings(t *testing.T) {
 		if cfg.SOCKS5Fallback != "u2:b@ck:2,b@198.51.100.2:1081" || cfg.EffectiveSOCKS5Fallback() != "u2:b@ck:2,b@198.51.100.2:1081" {
 			t.Fatalf("SOCKS5Fallback = (%q, %q)", cfg.SOCKS5Fallback, cfg.EffectiveSOCKS5Fallback())
 		}
+		warnings := strings.Join(config.DetectConfigWarnings(cfg), "\n")
+		if !strings.Contains(warnings, "API_ENABLE=yes") {
+			t.Fatalf("expected API_ENABLE=yes active circuit breaker warning when API_ENABLE=no, got %q", warnings)
+		}
+		if strings.Contains(warnings, "duplicate") {
+			t.Fatalf("unexpected duplicate SOCKS5_FALLBACK warning: %q", warnings)
+		}
+		if strings.Contains(warnings, "p@ss") || strings.Contains(warnings, "b@ck") || strings.Contains(warnings, "198.51.100.") {
+			t.Fatalf("SOCKS5_FALLBACK warning leaked proxy value or secret: %q", warnings)
+		}
+	})
+
+	t.Run("active_fallback_with_api_enabled_emits_no_socks5_warning", func(t *testing.T) {
+		cfg, err := config.LoadFromEnv(envMap(map[string]string{
+			"SOCKS5":          "socks5://u1:p@ss:1,a@198.51.100.1:1080",
+			"SOCKS5_FALLBACK": "@u2:b@ck:2,b@198.51.100.2:1081",
+			"API_ENABLE":      "yes",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
 		for _, w := range config.DetectConfigWarnings(cfg) {
 			if strings.Contains(w, "SOCKS5_FALLBACK") {
-				t.Fatalf("unexpected SOCKS5_FALLBACK warning: %q", w)
+				t.Fatalf("unexpected SOCKS5_FALLBACK warning with API_ENABLE=yes: %q", w)
 			}
 		}
 	})
@@ -2688,6 +2709,9 @@ func TestSOCKS5FallbackConfigAndWarnings(t *testing.T) {
 		if !strings.Contains(warnings, "SOCKS5_FALLBACK") || !strings.Contains(warnings, "duplicate") {
 			t.Fatalf("expected duplicate SOCKS5_FALLBACK warning, got %q", warnings)
 		}
+		if strings.Contains(warnings, "API_ENABLE=yes") {
+			t.Fatalf("duplicate SOCKS5_FALLBACK should not emit active-breaker API warning: %q", warnings)
+		}
 		if strings.Contains(warnings, "DUPSECRET") || strings.Contains(warnings, "198.51.100.1") {
 			t.Fatalf("duplicate warning leaked proxy value or secret: %q", warnings)
 		}
@@ -2697,6 +2721,7 @@ func TestSOCKS5FallbackConfigAndWarnings(t *testing.T) {
 		cfg, err := config.LoadFromEnv(envMap(map[string]string{
 			"SOCKS5":          "egress-a:s1@198.51.100.1:1080",
 			"SOCKS5_FALLBACK": "egress-b:s2@198.51.100.1:1080",
+			"API_ENABLE":      "yes",
 		}), defaultLinuxRes)
 		if err != nil {
 			t.Fatalf("LoadFromEnv failed: %v", err)
@@ -2706,7 +2731,7 @@ func TestSOCKS5FallbackConfigAndWarnings(t *testing.T) {
 		}
 		for _, w := range config.DetectConfigWarnings(cfg) {
 			if strings.Contains(w, "SOCKS5_FALLBACK") {
-				t.Fatalf("unexpected duplicate warning for distinct credentials: %q", w)
+				t.Fatalf("unexpected SOCKS5_FALLBACK warning for distinct credentials with API_ENABLE=yes: %q", w)
 			}
 		}
 	})
