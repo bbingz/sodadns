@@ -784,6 +784,38 @@ func TestRenderOxiDNSConfigMatrix(t *testing.T) {
 		mainSeqAF := gotPtrAF[strings.Index(gotPtrAF, "tag: main_sequence"):]
 		mustContain(t, mainSeqAF, "matches: \"qtype PTR\"\n        exec: goto resolve_local")
 	})
+
+	t.Run("socks5_fallback_renders_backup_profile_fallback_and_prefer_ipv4", func(t *testing.T) {
+		cfgDual := baseTestConfig(t, map[string]string{
+			"SOCKS5":          "socks5://u1:p@ss:1,a@198.51.100.1:1080",
+			"SOCKS5_FALLBACK": "socks5://u2:b@ck:2,b@198.51.100.2:1081",
+			"IPV6":            "cn_prefer_v4",
+			"QUERY_TIMEOUT":   "2s",
+		}, res)
+		got := RenderOxiDNSConfig(cfgDual)
+		mustContain(t, got,
+			"      overseas_proxy:\n        proxy:\n          socks5: \"u1:p@ss:1,a@198.51.100.1:1080\"\n",
+			"      overseas_proxy_backup:\n        proxy:\n          socks5: \"u2:b@ck:2,b@198.51.100.2:1081\"\n",
+			"tag: forward_overseas\n",
+			"tag: forward_overseas_backup\n",
+			"outbound: overseas_proxy\n",
+			"outbound: overseas_proxy_backup\n",
+			"  - tag: fallback_overseas\n    type: fallback\n    args:\n      primary: forward_overseas\n      secondary: forward_overseas_backup\n      threshold: 1000\n",
+			"  - tag: prefer_ipv4_overseas\n    type: prefer_ipv4\n    args:\n      probe_executor: fallback_overseas\n",
+		)
+		resOv := got[strings.Index(got, "tag: resolve_overseas"):strings.Index(got, "tag: resolve_cn")]
+		mustContain(t, resOv, `exec: "$prefer_ipv4_overseas"`, `exec: "$fallback_overseas"`)
+		mustNotContain(t, resOv, `exec: "$forward_overseas"`)
+
+		cfgDup := baseTestConfig(t, map[string]string{
+			"SOCKS5":          "198.51.100.1:1080",
+			"SOCKS5_FALLBACK": "socks5://198.51.100.1:1080",
+			"IPV6":            "cn_prefer_v4",
+		}, res)
+		gotDup := RenderOxiDNSConfig(cfgDup)
+		mustNotContain(t, gotDup, "overseas_proxy_backup", "forward_overseas_backup", "fallback_overseas")
+		mustContain(t, gotDup, "probe_executor: forward_overseas")
+	})
 }
 
 func TestMaterializeIdempotencyRefreshAndDNSSEC(t *testing.T) {
@@ -1150,6 +1182,16 @@ func TestValidateRenderedRealBinaries(t *testing.T) {
 			name: "ipv6_cn_prefer_v4_yes_only6",
 			env: map[string]string{
 				"IPV6": "yes_only6",
+			},
+			res: darwinRes,
+		},
+		{
+			name: "socks5_fallback_with_ipv6_cn_prefer_v4",
+			env: map[string]string{
+				"SOCKS5":          "u1:p@ss:1,a@127.0.0.1:1080",
+				"SOCKS5_FALLBACK": "u2:b@ck:2,b@127.0.0.1:1081",
+				"IPV6":            "cn_prefer_v4",
+				"QUERY_TIMEOUT":   "2s",
 			},
 			res: darwinRes,
 		},

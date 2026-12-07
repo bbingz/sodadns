@@ -4,6 +4,7 @@
 
 ### 2026-12-07
 
+- [新增] 完成 Issue #21（原生单节点 SOCKS5 代理主备高可用 `SOCKS5_FALLBACK`）：新增独立环境变量 `SOCKS5_FALLBACK`（兼容含 `@`/`:`/`,` 密码与全链路脱敏、缺主代理 fail-fast、主备相同经 `EffectiveSOCKS5Fallback()` 告警去重）；OxiDNS 渲染 `overseas_proxy_backup` + `forward_overseas_backup` + `fallback_overseas` 并同步接管 `prefer_ipv4_overseas` 与 `resolve_overseas`；`rules_updater` 将 SOCKS5 握手超时收紧至 `min(ctx, 15s)`、引入 `errRedirectPolicy` 哨兵与 `retryableTransferError` 实现请求级主备切换及 `runOnce` 级粘性回落；同步扩展 `live-e2e.sh` Stage 22（含关停与黑洞双故障及 `SIGUSR1` 粘性验证）、`deploy/docker-compose.campus.yaml` 与中英文 README。详见 [CHANGELOG.md](./CHANGELOG.md)。
 - [修复] 完成全部 3 项历史 Backlog 并新增实时 Swap 观测（Closes #12、#13、#15、#19）：
   - `#12`：重构 `ParseUnboundCustomLocalDomainsWithBaseDir` 自动提取全部权威/拦截 `local-zone`（含公网 IP / 空 `static`、`redirect`、`inform_redirect`）与全量 `local-data` 属主，修复 `unquoteUnboundString` 含转义引号截断，并将 `live-e2e.sh` 离线测试桩迁至独立 `mock_root` `forward-zone: "."`（含 Stage 6 实测）。
   - `#13`：基于 OxiDNS v1.7.1 `fallback.rs` 源码行为，在 `DNSSEC=yes + CNFALL=yes` 下将 `fallback_cn` 阈值提升至 `QUERY_TIMEOUT + 500ms`（避免慢校验竞态未验证 CN 兜底，仅在 Unbound 失败/超时后即时切换），补充 Stage 12 `1.8s` 慢校验零竞态断言（配 `infra-cache-min-rtt: 2500`）。

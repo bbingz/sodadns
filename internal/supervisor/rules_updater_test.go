@@ -55,6 +55,8 @@ type mockSOCKS5Server struct {
 	ln           net.Listener
 	requireUser  string
 	requirePass  string
+	blackhole    atomic.Bool
+	acceptCount  atomic.Int32
 	connectCount atomic.Int32
 	authCount    atomic.Int32
 }
@@ -91,6 +93,12 @@ func (s *mockSOCKS5Server) serve() {
 
 func (s *mockSOCKS5Server) handle(conn net.Conn) {
 	defer conn.Close()
+	s.acceptCount.Add(1)
+	if s.blackhole.Load() {
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.Copy(io.Discard, conn)
+		return
+	}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	hdr := make([]byte, 2)
@@ -1988,6 +1996,355 @@ func TestRuleUpdaterCacheFlushUsesFreshContextAndReportsFailure(t *testing.T) {
 		}
 		if st.ConsecutiveRuleFailures != 1 || !strings.Contains(st.LastRuleError, "flush caches") {
 			t.Fatalf("expected flush caches error recorded in status, got: %+v", st)
+		}
+	})
+}
+
+func TestRuleUpdaterSOCKS5Fallback(t *testing.T) {
+	newMirror := func(t *testing.T, geoipPayload, geositePayload []byte) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/geoip.dat":
+				_, _ = w.Write(geoipPayload)
+			case "/geoip.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(geoipPayload))
+			case "/geosite.dat":
+				_, _ = w.Write(geositePayload)
+			case "/geosite.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geosite.dat\n", sha256Hex(geositePayload))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	t.Run("healthy_primary_does_not_touch_backup", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		geoipV2 := []byte("dual-primary-geoip")
+		geositeV2 := []byte("dual-primary-geosite")
+		mirror := newMirror(t, geoipV2, geositeV2)
+		defer mirror.Close()
+
+		primary := startMockSOCKS5Server(t, "u1", "p@ss:1,a")
+		backup := startMockSOCKS5Server(t, "u2", "b@ck:2,b")
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:         true,
+			SOCKS5:         fmt.Sprintf("u1:p@ss:1,a@%s", primary.Addr()),
+			SOCKS5Fallback: fmt.Sprintf("u2:b@ck:2,b@%s", backup.Addr()),
+			GeoIPURL:       mirror.URL + "/geoip.dat",
+			GeoSiteURL:     mirror.URL + "/geosite.dat",
+			APIEnable:      true,
+			APIListen:      apiSrv.Listener.Addr().String(),
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		if hadErr := u.runOnce(context.Background()); hadErr {
+			t.Fatalf("unexpected error with healthy primary, logs:\n%s", logBuf.String())
+		}
+		if primary.connectCount.Load() < 1 {
+			t.Fatalf("expected primary connectCount >= 1")
+		}
+		if backup.acceptCount.Load() != 0 {
+			t.Fatalf("expected backup untouched when primary healthy, acceptCount=%d", backup.acceptCount.Load())
+		}
+	})
+
+	t.Run("dead_primary_fails_over_to_backup_without_secret_leaks", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		geoipV2 := []byte("failover-dead-geoip")
+		geositeV2 := []byte("failover-dead-geosite")
+		mirror := newMirror(t, geoipV2, geositeV2)
+		defer mirror.Close()
+
+		deadLn, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadAddr := deadLn.Addr().String()
+		_ = deadLn.Close()
+
+		backup := startMockSOCKS5Server(t, "u2", "b@ck:2,b")
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:         true,
+			SOCKS5:         fmt.Sprintf("u1:p@ss:1,a@%s", deadAddr),
+			SOCKS5Fallback: fmt.Sprintf("u2:b@ck:2,b@%s", backup.Addr()),
+			GeoIPURL:       mirror.URL + "/geoip.dat",
+			GeoSiteURL:     mirror.URL + "/geosite.dat",
+			APIEnable:      true,
+			APIListen:      apiSrv.Listener.Addr().String(),
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		if hadErr := u.runOnce(context.Background()); hadErr {
+			t.Fatalf("expected backup failover success, logs:\n%s", logBuf.String())
+		}
+		if backup.connectCount.Load() < 1 || backup.authCount.Load() < 1 {
+			t.Fatalf("expected backup to serve authenticated requests, connects=%d auth=%d", backup.connectCount.Load(), backup.authCount.Load())
+		}
+		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geoip.dat")); string(got) != string(geoipV2) {
+			t.Fatalf("geoip.dat = %q, want %q", got, geoipV2)
+		}
+		if got, _ := os.ReadFile(filepath.Join(rulesDir, "geosite.dat")); string(got) != string(geositeV2) {
+			t.Fatalf("geosite.dat = %q, want %q", got, geositeV2)
+		}
+		logs := logBuf.String()
+		if strings.Contains(logs, "p@ss:1,a") || strings.Contains(logs, "b@ck:2,b") {
+			t.Fatalf("logs leaked SOCKS5 credentials:\n%s", logs)
+		}
+	})
+
+	t.Run("blackhole_primary_handshake_bounded_sticky_per_runOnce_and_recovers_next_run", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		geoipV2 := []byte("blackhole-geoip-v2")
+		geositeV2 := []byte("blackhole-geosite-v2")
+		mirror := newMirror(t, geoipV2, geositeV2)
+		defer mirror.Close()
+
+		primary := startMockSOCKS5Server(t, "u1", "p@ss:1,a")
+		primary.blackhole.Store(true)
+		backup := startMockSOCKS5Server(t, "u2", "b@ck:2,b")
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:         true,
+			SOCKS5:         fmt.Sprintf("u1:p@ss:1,a@%s", primary.Addr()),
+			SOCKS5Fallback: fmt.Sprintf("u2:b@ck:2,b@%s", backup.Addr()),
+			GeoIPURL:       mirror.URL + "/geoip.dat",
+			GeoSiteURL:     mirror.URL + "/geosite.dat",
+			APIEnable:      true,
+			APIListen:      apiSrv.Listener.Addr().String(),
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		u.httpClient = newRuleDownloadHTTPClientForProxy(cfg.SOCKS5, 5*time.Second, 150*time.Millisecond)
+		u.fallbackHTTPClient = newRuleDownloadHTTPClientForProxy(cfg.EffectiveSOCKS5Fallback(), 5*time.Second, 150*time.Millisecond)
+		u.downloadTimeout = 5 * time.Second
+		u.checksumTimeout = 5 * time.Second
+
+		start := time.Now()
+		if hadErr := u.runOnce(context.Background()); hadErr {
+			t.Fatalf("expected blackhole failover success, logs:\n%s", logBuf.String())
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("blackhole handshake timeout was not bounded by dial timeout: elapsed=%v", elapsed)
+		}
+		if got := primary.acceptCount.Load(); got != 1 {
+			t.Fatalf("expected per-runOnce stickiness (primary acceptCount=1), got %d", got)
+		}
+		if backup.connectCount.Load() < 1 {
+			t.Fatalf("expected backup connectCount >= 1")
+		}
+
+		primary.blackhole.Store(false)
+		backupBefore := backup.acceptCount.Load()
+		if hadErr := u.runOnce(context.Background()); hadErr {
+			t.Fatalf("expected recovery runOnce success, logs:\n%s", logBuf.String())
+		}
+		if primary.connectCount.Load() < 1 {
+			t.Fatalf("expected recovered primary to serve next runOnce, connectCount=%d", primary.connectCount.Load())
+		}
+		if backup.acceptCount.Load() != backupBefore {
+			t.Fatalf("expected backup untouched after primary recovery, before=%d after=%d", backupBefore, backup.acceptCount.Load())
+		}
+	})
+
+	t.Run("both_fail_labels_primary_and_backup_and_redacts_both_secrets", func(t *testing.T) {
+		tmp := t.TempDir()
+		runDir := filepath.Join(tmp, "run")
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(runDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mirror := newMirror(t, []byte("g"), []byte("s"))
+		defer mirror.Close()
+
+		primary := startMockSOCKS5Server(t, "u1", "CORRECT1")
+		backup := startMockSOCKS5Server(t, "u2", "CORRECT2")
+
+		cfg := config.Config{
+			CNAuto:         true,
+			SOCKS5:         fmt.Sprintf("u1:WRONG1@%s", primary.Addr()),
+			SOCKS5Fallback: fmt.Sprintf("u2:WRONG2@%s", backup.Addr()),
+			GeoIPURL:       mirror.URL + "/geoip.dat",
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				RunDir:    runDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		status := newStatusStore(runDir, render.RenderedPaths{BootMode: BootModeNormal}, os.Getpid(), false, &logBuf)
+		_ = status.InitAndWrite(time.Now().UTC(), 100, 200)
+		u := newRuleUpdater(cfg, &logBuf, nil, 2*time.Second, nil, nil, nil)
+		u.status = status
+		if hadErr := u.runOnce(context.Background()); !hadErr {
+			t.Fatalf("expected error when both proxies reject auth")
+		}
+		st, err := ReadRuntimeStatus(runDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(st.LastRuleError, "primary:") || !strings.Contains(st.LastRuleError, "backup:") {
+			t.Fatalf("expected primary/backup labeled error, got: %q", st.LastRuleError)
+		}
+		combined := logBuf.String() + "\n" + st.LastRuleError
+		if strings.Contains(combined, "WRONG1") || strings.Contains(combined, "WRONG2") {
+			t.Fatalf("secret leaked in logs or status:\n%s", combined)
+		}
+	})
+
+	t.Run("non_retryable_redirect_policy_and_http_status_do_not_hit_backup", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			handler http.HandlerFunc
+		}{
+			{
+				name: "http_500",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					http.Error(w, "upstream error", http.StatusInternalServerError)
+				},
+			},
+			{
+				name: "disallowed_redirect_scheme",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", "file:///etc/passwd")
+					w.WriteHeader(http.StatusFound)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				rulesDir := filepath.Join(tmp, "rules")
+				if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				mirror := httptest.NewServer(tc.handler)
+				defer mirror.Close()
+
+				primary := startMockSOCKS5Server(t, "", "")
+				backup := startMockSOCKS5Server(t, "", "")
+
+				cfg := config.Config{
+					CNAuto:         true,
+					SOCKS5:         primary.Addr(),
+					SOCKS5Fallback: backup.Addr(),
+					GeoIPURL:       mirror.URL + "/geoip.dat",
+					Paths: config.Paths{
+						RulesDir:  rulesDir,
+						OxiDNSBin: writeFakeExportDatBin(t, tmp),
+					},
+				}
+				var logBuf syncBuffer
+				u := newRuleUpdater(cfg, &logBuf, nil, 2*time.Second, nil, nil, nil)
+				if hadErr := u.runOnce(context.Background()); !hadErr {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+				if backup.acceptCount.Load() != 0 {
+					t.Fatalf("non-retryable %s must not touch backup proxy, acceptCount=%d", tc.name, backup.acceptCount.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("checksum_stage_failover_and_parent_cancel_no_retry", func(t *testing.T) {
+		tmp := t.TempDir()
+		rulesDir := filepath.Join(tmp, "rules")
+		if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		geoipV2 := []byte("checksum-stage-geoip")
+		primary := startMockSOCKS5Server(t, "u1", "p@ss:1,a")
+		backup := startMockSOCKS5Server(t, "u2", "b@ck:2,b")
+
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/geoip.dat":
+				_, _ = w.Write(geoipV2)
+				_ = primary.ln.Close()
+			case "/geoip.dat.sha256sum":
+				fmt.Fprintf(w, "%s  geoip.dat\n", sha256Hex(geoipV2))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer apiSrv.Close()
+
+		cfg := config.Config{
+			CNAuto:         true,
+			SOCKS5:         fmt.Sprintf("u1:p@ss:1,a@%s", primary.Addr()),
+			SOCKS5Fallback: fmt.Sprintf("u2:b@ck:2,b@%s", backup.Addr()),
+			GeoIPURL:       mirror.URL + "/geoip.dat",
+			APIEnable:      true,
+			APIListen:      apiSrv.Listener.Addr().String(),
+			Paths: config.Paths{
+				RulesDir:  rulesDir,
+				OxiDNSBin: writeFakeExportDatBin(t, tmp),
+			},
+		}
+		var logBuf syncBuffer
+		u := newRuleUpdater(cfg, &logBuf, nil, 5*time.Second, nil, nil, nil)
+		// Disable HTTP keep-alive on primary so .sha256sum dials the closed primary proxy.
+		u.httpClient.Transport.(*http.Transport).DisableKeepAlives = true
+		if hadErr := u.runOnce(context.Background()); hadErr {
+			t.Fatalf("expected checksum-stage failover success, logs:\n%s", logBuf.String())
+		}
+		if backup.connectCount.Load() < 1 {
+			t.Fatalf("expected backup to serve checksum after primary closed")
+		}
+
+		backupBefore := backup.acceptCount.Load()
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		u.runOnce(canceledCtx)
+		if backup.acceptCount.Load() != backupBefore {
+			t.Fatalf("canceled parent ctx must not hit backup proxy")
 		}
 	})
 }

@@ -2604,3 +2604,110 @@ func TestPTRLocalOnlyOption(t *testing.T) {
 		t.Fatalf("expected error for invalid PTR_LOCAL_ONLY")
 	}
 }
+
+func TestSOCKS5FallbackConfigAndWarnings(t *testing.T) {
+	t.Run("unset_and_placeholder_values", func(t *testing.T) {
+		for _, fb := range []string{"", "none", "ip:port", "@", "socks5://"} {
+			cfg, err := config.LoadFromEnv(envMap(map[string]string{
+				"SOCKS5_FALLBACK": fb,
+			}), defaultLinuxRes)
+			if err != nil {
+				t.Fatalf("SOCKS5_FALLBACK=%q unexpected error: %v", fb, err)
+			}
+			if cfg.SOCKS5Fallback != "" || cfg.EffectiveSOCKS5Fallback() != "" {
+				t.Fatalf("SOCKS5_FALLBACK=%q => (%q, %q), want empty", fb, cfg.SOCKS5Fallback, cfg.EffectiveSOCKS5Fallback())
+			}
+		}
+	})
+
+	t.Run("requires_primary_socks5_after_normalization_and_redacts", func(t *testing.T) {
+		for _, primary := range []string{"", "none", "ip:port", "@"} {
+			_, err := config.LoadFromEnv(envMap(map[string]string{
+				"SOCKS5":          primary,
+				"SOCKS5_FALLBACK": "socks5://backup:TOPSECRET,99@198.51.100.2:1080",
+			}), defaultLinuxRes)
+			assertValidationField(t, err, "SOCKS5_FALLBACK")
+			if strings.Contains(err.Error(), "TOPSECRET") {
+				t.Fatalf("SOCKS5_FALLBACK error leaked secret: %v", err)
+			}
+			if !strings.Contains(err.Error(), "***@") {
+				t.Fatalf("SOCKS5_FALLBACK error missing redaction marker: %v", err)
+			}
+		}
+	})
+
+	t.Run("invalid_fallback_reports_fallback_field_and_redacts", func(t *testing.T) {
+		for _, bad := range []string{
+			"user:MYSECRET:bad@198.51.100.2:99999",
+			"socks5://u:p/x@MYSECRET@127.0.0.1:99999",
+		} {
+			_, err := config.LoadFromEnv(envMap(map[string]string{
+				"SOCKS5":          "198.51.100.1:1080",
+				"SOCKS5_FALLBACK": bad,
+			}), defaultLinuxRes)
+			assertValidationField(t, err, "SOCKS5_FALLBACK")
+			if strings.Contains(err.Error(), "MYSECRET") {
+				t.Fatalf("invalid SOCKS5_FALLBACK=%q leaked secret: %v", bad, err)
+			}
+		}
+	})
+
+	t.Run("valid_primary_and_fallback_with_special_password_chars", func(t *testing.T) {
+		cfg, err := config.LoadFromEnv(envMap(map[string]string{
+			"SOCKS5":          "socks5://u1:p@ss:1,a@198.51.100.1:1080",
+			"SOCKS5_FALLBACK": "@u2:b@ck:2,b@198.51.100.2:1081",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		if cfg.SOCKS5 != "u1:p@ss:1,a@198.51.100.1:1080" {
+			t.Fatalf("SOCKS5 = %q", cfg.SOCKS5)
+		}
+		if cfg.SOCKS5Fallback != "u2:b@ck:2,b@198.51.100.2:1081" || cfg.EffectiveSOCKS5Fallback() != "u2:b@ck:2,b@198.51.100.2:1081" {
+			t.Fatalf("SOCKS5Fallback = (%q, %q)", cfg.SOCKS5Fallback, cfg.EffectiveSOCKS5Fallback())
+		}
+		for _, w := range config.DetectConfigWarnings(cfg) {
+			if strings.Contains(w, "SOCKS5_FALLBACK") {
+				t.Fatalf("unexpected SOCKS5_FALLBACK warning: %q", w)
+			}
+		}
+	})
+
+	t.Run("duplicate_fallback_warns_without_leaking_and_effective_returns_empty", func(t *testing.T) {
+		cfg, err := config.LoadFromEnv(envMap(map[string]string{
+			"SOCKS5":          "alice:DUPSECRET@198.51.100.1:1080",
+			"SOCKS5_FALLBACK": "socks5://alice:DUPSECRET@198.51.100.1:1080",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("duplicate SOCKS5_FALLBACK should not fail-fast: %v", err)
+		}
+		if cfg.EffectiveSOCKS5Fallback() != "" {
+			t.Fatalf("EffectiveSOCKS5Fallback() = %q, want empty on duplicate", cfg.EffectiveSOCKS5Fallback())
+		}
+		warnings := strings.Join(config.DetectConfigWarnings(cfg), "\n")
+		if !strings.Contains(warnings, "SOCKS5_FALLBACK") || !strings.Contains(warnings, "duplicate") {
+			t.Fatalf("expected duplicate SOCKS5_FALLBACK warning, got %q", warnings)
+		}
+		if strings.Contains(warnings, "DUPSECRET") || strings.Contains(warnings, "198.51.100.1") {
+			t.Fatalf("duplicate warning leaked proxy value or secret: %q", warnings)
+		}
+	})
+
+	t.Run("same_host_different_credentials_is_not_duplicate", func(t *testing.T) {
+		cfg, err := config.LoadFromEnv(envMap(map[string]string{
+			"SOCKS5":          "egress-a:s1@198.51.100.1:1080",
+			"SOCKS5_FALLBACK": "egress-b:s2@198.51.100.1:1080",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		if cfg.EffectiveSOCKS5Fallback() != "egress-b:s2@198.51.100.1:1080" {
+			t.Fatalf("EffectiveSOCKS5Fallback() = %q, want distinct credential backup", cfg.EffectiveSOCKS5Fallback())
+		}
+		for _, w := range config.DetectConfigWarnings(cfg) {
+			if strings.Contains(w, "SOCKS5_FALLBACK") {
+				t.Fatalf("unexpected duplicate warning for distinct credentials: %q", w)
+			}
+		}
+	})
+}
