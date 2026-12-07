@@ -230,6 +230,7 @@ type Config struct {
 	BlockHTTPS                bool
 	PTRLocalOnly              bool
 	SOCKS5                    string
+	SOCKS5Fallback            string
 	OverseasUpstreams         []UpstreamEndpoint
 	CustomForwardUpstreams    []UpstreamEndpoint
 	CustomForwardTTL          int
@@ -261,6 +262,13 @@ type Config struct {
 	LogLevel                  LogLevel
 	Paths                     Paths
 	Sizing                    Sizing
+}
+
+func (c Config) EffectiveSOCKS5Fallback() string {
+	if c.SOCKS5 == "" || c.SOCKS5Fallback == "" || c.SOCKS5Fallback == c.SOCKS5 {
+		return ""
+	}
+	return c.SOCKS5Fallback
 }
 
 func (c Config) EffectiveListenIPs() []string {
@@ -402,11 +410,25 @@ func LoadFromEnv(lookup func(string) (string, bool), res SystemResources) (Confi
 		return Config{}, err
 	}
 	if raw, ok := env.get("SOCKS5"); ok {
-		socks5, err := parseSOCKS5(raw)
+		socks5, err := parseSOCKS5Field("SOCKS5", raw)
 		if err != nil {
 			return Config{}, err
 		}
 		cfg.SOCKS5 = socks5
+	}
+	if raw, ok := env.get("SOCKS5_FALLBACK"); ok {
+		fallback, err := parseSOCKS5Field("SOCKS5_FALLBACK", raw)
+		if err != nil {
+			return Config{}, err
+		}
+		if fallback != "" && cfg.SOCKS5 == "" {
+			return Config{}, &ValidationError{
+				Field:   "SOCKS5_FALLBACK",
+				Value:   redactSOCKS5(raw),
+				Message: "requires SOCKS5 to be configured",
+			}
+		}
+		cfg.SOCKS5Fallback = fallback
 	}
 	if raw, ok := env.get("OVERSEAS_UPSTREAMS"); ok {
 		upstreams, err := parseOverseasUpstreams(raw)
@@ -991,7 +1013,7 @@ const (
 	socks5SchemePrefix      = "socks5://"
 )
 
-func parseSOCKS5(raw string) (string, error) {
+func parseSOCKS5Field(field, raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, legacySOCKS5Prefix)
 	if len(s) >= len(socks5SchemePrefix) && strings.EqualFold(s[:len(socks5SchemePrefix)], socks5SchemePrefix) {
@@ -1002,7 +1024,7 @@ func parseSOCKS5(raw string) (string, error) {
 	}
 	if containsWhitespace(s) || strings.Contains(s, "://") {
 		return "", &ValidationError{
-			Field:   "SOCKS5",
+			Field:   field,
 			Value:   redactSOCKS5(raw),
 			Message: "must be host:port, user:pass@host:port, or socks5://host:port",
 		}
@@ -1015,7 +1037,7 @@ func parseSOCKS5(raw string) (string, error) {
 		colon := strings.Index(userInfo, ":")
 		if colon <= 0 || colon == len(userInfo)-1 {
 			return "", &ValidationError{
-				Field:   "SOCKS5",
+				Field:   field,
 				Value:   redactSOCKS5(raw),
 				Message: "credentials must be non-empty user:pass",
 			}
@@ -1025,14 +1047,14 @@ func parseSOCKS5(raw string) (string, error) {
 	host, portStr, err := net.SplitHostPort(hostPort)
 	if err != nil || host == "" || strings.Contains(host, "/") {
 		return "", &ValidationError{
-			Field:   "SOCKS5",
+			Field:   field,
 			Value:   redactSOCKS5(raw),
 			Message: "must be host:port or user:pass@host:port",
 		}
 	}
 	if _, err := parsePort(portStr); err != nil {
 		return "", &ValidationError{
-			Field:   "SOCKS5",
+			Field:   field,
 			Value:   redactSOCKS5(raw),
 			Message: "port must be in 1..65535",
 		}
@@ -1478,7 +1500,7 @@ func redactUpstream(raw string) string {
 		return prefix + "***@" + hostPart + tail + dialSuffix
 	}
 	if firstDelim < len(rest) && strings.Contains(beforeDelim, ":") && !isDialAddressAuthority(beforeDelim) {
-		if at := strings.Index(rest, "@"); at >= 0 {
+		if at := strings.LastIndex(rest, "@"); at >= 0 {
 			hostAndTail := rest[at+1:]
 			splitIdx := firstTailDelim(hostAndTail)
 			hostPart := hostAndTail[:splitIdx]
@@ -1708,6 +1730,11 @@ func DetectConfigWarnings(cfg Config) []string {
 	}
 	check("OVERSEAS_UPSTREAMS", cfg.OverseasUpstreams)
 	check("CUSTOM_FORWARD", cfg.CustomForwardUpstreams)
+	if cfg.SOCKS5 != "" && cfg.SOCKS5Fallback != "" && cfg.SOCKS5Fallback == cfg.SOCKS5 {
+		warnings = append(warnings,
+			"SOCKS5_FALLBACK matches SOCKS5; ignoring duplicate backup proxy",
+		)
+	}
 	if cfg.DNSSEC && cfg.CNAuto && cfg.CNFall {
 		warnings = append(warnings,
 			"DNSSEC=yes validates the Unbound path only; with CNFALL=yes, fallback_cn waits for Unbound failure/timeout before querying unvalidated CN_FALLBACK_UPSTREAMS (set CNFALL=no when strict DNSSEC is required)",

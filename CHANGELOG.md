@@ -2,6 +2,25 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-07 (Native SOCKS5 primary/backup failover via SOCKS5_FALLBACK, Closes #21)
+
+- **Configuration, Validation & Redaction (`internal/config/config.go`, `internal/config/config_test.go`)**:
+  - Added optional `SOCKS5_FALLBACK` environment variable (same syntax as `SOCKS5`, supporting passwords with `@`, `:`, and `,`; keeping single-value `SOCKS5` 100% backward-compatible).
+  - Parameterized `parseSOCKS5Field` so `ValidationError` messages identify `SOCKS5_FALLBACK` accurately with full credential redaction (and fixed `redactUpstream` to split on the last `@` so passwords containing both `/` and `@` never leak), failing fast if `SOCKS5_FALLBACK` is configured without an effective primary `SOCKS5`.
+  - Added `Config.EffectiveSOCKS5Fallback()` (comparing full normalized strings including credentials) and a `DetectConfigWarnings` warning when `SOCKS5_FALLBACK` duplicates `SOCKS5` (ignoring the duplicate without crash-looping and without printing either proxy value).
+- **OxiDNS Data-Plane Hedged Failover (`internal/render/oxidns.go`, `internal/render/render_test.go`)**:
+  - When `EffectiveSOCKS5Fallback()` is non-empty, renders `network.outbound.profiles.overseas_proxy_backup`, `forward_overseas_backup`, and `fallback_overseas` (`primary: forward_overseas`, `secondary: forward_overseas_backup`, `threshold: FallbackThresholdMs(cfg.QueryTimeout)`), and routes both `prefer_ipv4_overseas` (`probe_executor`) and `resolve_overseas` through `fallback_overseas`.
+  - Proxy crashes / TCP refusals fail over immediately via `PrimaryState::Failed`; a silently blackholed primary hedges to backup after `FallbackThresholdMs` (documented as hedged failover without circuit breaking).
+- **Rule Updater Request-Level Failover (`internal/supervisor/rules_updater.go`, `internal/supervisor/rules_updater_test.go`)**:
+  - Added secondary `http.Client` for `SOCKS5_FALLBACK` (closing idle connections on both transports on exit), lowered `socks5DialTimeout` to `15s`, and bounded combined TCP connect + SOCKS5 handshake in `dialSOCKS5Context` to one shared deadline `min(ctx deadline, now + dialTimeout)` so a stalling blackhole proxy cannot burn the 60s download budget.
+  - Added `errRedirectPolicy` sentinel, `retryableTransferError`, and `trackingWriter` so only network/proxy/stream-read errors trigger backup retry (never parent cancellation, local staging write errors, HTTP status errors, SHA-256 mismatch, size limits, or redirect security errors), with per-`runOnce` stickiness, fresh per-attempt timeouts, and `primary:` / `backup:` labeled redacted error reporting.
+- **E2E, Compose Preset & Docs (`scripts/live-e2e.sh`, `deploy/docker-compose.campus.yaml`, `README.md`, `README.zh-CN.md`, `MEMO.md`)**:
+  - Extended `mock_socks5.py` with `blackhole` mode and `accepts` tracking, and upgraded Stage 22 to verify orphan `SOCKS5_FALLBACK` rejection, passwords containing `@:,`, healthy primary isolation, dead-primary failover (DNS + `SIGUSR1` rule update), blackhole-primary failover + per-`runOnce` stickiness (`bh_delta=1`), and zero secret leakage across logs and `status.json`.
+  - Added `SOCKS5_FALLBACK` wiring and HA cross-failover caveats to `deploy/docker-compose.campus.yaml`, `README.md`, and `README.zh-CN.md`.
+- **Verification Evidence**:
+  - `CHECKS_RUN`: `HYGIENE_CHECK_HISTORY=1 ./scripts/ci-check.sh` 7/7 PASS (`gofmt`, native + `linux/amd64` `go vet`, 5-package `go test -race -count=1 ./...`, `shellcheck`, 8 YAML files, `actionlint`, full-history hygiene); `live-e2e.sh` embedded Python AST, Markdown links/table widths, and `comment-sicko` static audit PASS.
+  - `CHECKS_NOT_RUN`: Full 24-stage `./scripts/live-e2e.sh` and Docker smoke locally (no local `oxidns` binary and Docker banned on this host; verified via PR GitHub Actions CI).
+
 ## 2026-12-07 (Backlog closeout #12/#13/#15, live swap_current_bytes observability #19, and 16.5h overnight soak README/diagram refresh)
 
 - **Unbound Authoritative `local-zone` & `local-data` Extraction (Closes #12)**:

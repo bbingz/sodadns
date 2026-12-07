@@ -109,6 +109,7 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 		}
 	}
 
+	socks5Fallback := cfg.EffectiveSOCKS5Fallback()
 	if cfg.SOCKS5 != "" {
 		b.WriteString("\nnetwork:\n")
 		b.WriteString("  outbound:\n")
@@ -116,6 +117,11 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 		b.WriteString("      overseas_proxy:\n")
 		b.WriteString("        proxy:\n")
 		fmt.Fprintf(&b, "          socks5: %s\n", yamlQuote(cfg.SOCKS5))
+		if socks5Fallback != "" {
+			b.WriteString("      overseas_proxy_backup:\n")
+			b.WriteString("        proxy:\n")
+			fmt.Fprintf(&b, "          socks5: %s\n", yamlQuote(socks5Fallback))
+		}
 	}
 
 	b.WriteString("\nplugins:\n")
@@ -413,26 +419,23 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 	}
 
 	if cfg.CNAuto {
-		b.WriteString("  - tag: forward_overseas\n")
-		b.WriteString("    type: forward\n")
-		b.WriteString("    args:\n")
-		fmt.Fprintf(&b, "      concurrent: %d\n", forwardConcurrent(len(cfg.OverseasUpstreams)))
-		b.WriteString("      response_selection: balanced\n")
-		b.WriteString("      upstreams:\n")
-		for _, ep := range cfg.OverseasUpstreams {
-			fmt.Fprintf(&b, "        - addr: %s\n", yamlQuote(ep.Addr))
-			if ep.DialAddr != "" {
-				fmt.Fprintf(&b, "          dial_addr: %s\n", yamlQuote(ep.DialAddr))
-			}
-			if cfg.SOCKS5 != "" {
-				b.WriteString("          outbound: overseas_proxy\n")
-			}
-			fmt.Fprintf(&b, "          timeout: %s\n", yamlQuote(timeout))
+		thresholdMs := config.FallbackThresholdMs(cfg.QueryTimeout)
+
+		primaryOutbound := ""
+		if cfg.SOCKS5 != "" {
+			primaryOutbound = "overseas_proxy"
 		}
-		b.WriteByte('\n')
+		writeOverseasForwardPlugin(&b, "forward_overseas", cfg.OverseasUpstreams, primaryOutbound, timeout)
+
+		overseasExec := "forward_overseas"
+		if socks5Fallback != "" {
+			writeOverseasForwardPlugin(&b, "forward_overseas_backup", cfg.OverseasUpstreams, "overseas_proxy_backup", timeout)
+			writeFallbackPlugin(&b, "fallback_overseas", "forward_overseas", "forward_overseas_backup", thresholdMs)
+			overseasExec = "fallback_overseas"
+		}
 
 		if cfg.IPv6 == config.IPv6CNPreferV4 || cfg.IPv6 == config.IPv6PreferV4 {
-			writePreferIPv4Plugin(&b, "prefer_ipv4_overseas", "forward_overseas")
+			writePreferIPv4Plugin(&b, "prefer_ipv4_overseas", overseasExec)
 		}
 
 		if cfg.CNFall {
@@ -448,8 +451,6 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 			}
 			b.WriteByte('\n')
 		}
-
-		thresholdMs := config.FallbackThresholdMs(cfg.QueryTimeout)
 
 		b.WriteString("  - tag: resolve_local\n")
 		b.WriteString("    type: sequence\n")
@@ -483,7 +484,7 @@ func RenderOxiDNSConfigWithOptions(cfg config.Config, ttlRules TTLSets, customDi
 		if cfg.IPv6 == config.IPv6CNPreferV4 || cfg.IPv6 == config.IPv6PreferV4 {
 			b.WriteString("      - exec: \"$prefer_ipv4_overseas\"\n")
 		}
-		b.WriteString("      - exec: \"$forward_overseas\"\n")
+		fmt.Fprintf(&b, "      - exec: \"$%s\"\n", overseasExec)
 		writeMinPositiveTTLStep(&b, hasTTLBounds)
 		b.WriteString("      - exec: accept\n\n")
 
@@ -809,6 +810,26 @@ func customForwardCacheSize(sizing config.Sizing) int {
 		return 65536
 	}
 	return n
+}
+
+func writeOverseasForwardPlugin(b *strings.Builder, tag string, upstreams []config.UpstreamEndpoint, outboundProfile, timeout string) {
+	fmt.Fprintf(b, "  - tag: %s\n", tag)
+	b.WriteString("    type: forward\n")
+	b.WriteString("    args:\n")
+	fmt.Fprintf(b, "      concurrent: %d\n", forwardConcurrent(len(upstreams)))
+	b.WriteString("      response_selection: balanced\n")
+	b.WriteString("      upstreams:\n")
+	for _, ep := range upstreams {
+		fmt.Fprintf(b, "        - addr: %s\n", yamlQuote(ep.Addr))
+		if ep.DialAddr != "" {
+			fmt.Fprintf(b, "          dial_addr: %s\n", yamlQuote(ep.DialAddr))
+		}
+		if outboundProfile != "" {
+			fmt.Fprintf(b, "          outbound: %s\n", outboundProfile)
+		}
+		fmt.Fprintf(b, "          timeout: %s\n", yamlQuote(timeout))
+	}
+	b.WriteByte('\n')
 }
 
 func writePreferIPv4Plugin(b *strings.Builder, tag, probeExecutor string) {
