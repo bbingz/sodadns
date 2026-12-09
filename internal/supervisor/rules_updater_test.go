@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -2421,6 +2422,74 @@ func TestRuleUpdaterSOCKS5Fallback(t *testing.T) {
 		}
 		if !strings.Contains(logBuf.String(), "retrying via primary SOCKS5") {
 			t.Fatalf("expected backup->primary retry warning log, got:\n%s", logBuf.String())
+		}
+	})
+}
+
+func TestRuleUpdaterRedirectSSRFGuard(t *testing.T) {
+	client := newRuleDownloadHTTPClient(config.Config{})
+	pubOrigin, _ := url.Parse("https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat")
+	lanOrigin, _ := url.Parse("http://192.168.1.50/geoip.dat")
+
+	blockedFromPublic := []string{
+		"https://127.0.0.1/geoip.dat",
+		"https://[::1]/geoip.dat",
+		"https://localhost/geoip.dat",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[::ffff:169.254.169.254]/latest/meta-data/",
+		"https://[fe80::1]/geoip.dat",
+		"https://10.0.0.1/geoip.dat",
+		"https://172.16.0.5/geoip.dat",
+		"https://192.168.1.1/geoip.dat",
+		"https://100.64.0.1/geoip.dat",
+		"https://[fd00::1]/geoip.dat",
+		"https://0.0.0.0/geoip.dat",
+		"https://metadata.internal/geoip.dat",
+	}
+	for _, target := range blockedFromPublic {
+		t.Run("public_to_"+target, func(t *testing.T) {
+			dst, err := url.Parse(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &http.Request{URL: dst}
+			gotErr := client.CheckRedirect(req, []*http.Request{{URL: pubOrigin}})
+			if !errors.Is(gotErr, errRedirectPolicy) {
+				t.Fatalf("expected errRedirectPolicy for %s -> %s, got %v", pubOrigin, target, gotErr)
+			}
+		})
+	}
+
+	t.Run("lan_origin_to_link_local_metadata_rejected", func(t *testing.T) {
+		dst, _ := url.Parse("http://169.254.169.254/latest/meta-data/")
+		req := &http.Request{URL: dst}
+		gotErr := client.CheckRedirect(req, []*http.Request{{URL: lanOrigin}})
+		if !errors.Is(gotErr, errRedirectPolicy) {
+			t.Fatalf("expected errRedirectPolicy for LAN -> metadata redirect, got %v", gotErr)
+		}
+	})
+
+	t.Run("lan_origin_to_lan_mirror_allowed", func(t *testing.T) {
+		dst, _ := url.Parse("http://192.168.1.51/rules/geoip.dat")
+		req := &http.Request{URL: dst}
+		if gotErr := client.CheckRedirect(req, []*http.Request{{URL: lanOrigin}}); gotErr != nil {
+			t.Fatalf("expected LAN -> LAN redirect allowed, got %v", gotErr)
+		}
+	})
+
+	t.Run("public_to_public_redirect_allowed_and_blocks_private_dns_dial", func(t *testing.T) {
+		dst, _ := url.Parse("https://objects.githubusercontent.com/geoip.dat")
+		req := (&http.Request{URL: dst}).WithContext(context.Background())
+		if gotErr := client.CheckRedirect(req, []*http.Request{{URL: pubOrigin}}); gotErr != nil {
+			t.Fatalf("expected public -> public redirect allowed, got %v", gotErr)
+		}
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok || tr.DialContext == nil {
+			t.Fatalf("expected custom direct DialContext for public redirect SSRF guard")
+		}
+		_, dialErr := tr.DialContext(req.Context(), "tcp", "127.0.0.1:443")
+		if !errors.Is(dialErr, errRedirectPolicy) {
+			t.Fatalf("expected direct dial of redirected loopback IP to fail with errRedirectPolicy, got %v", dialErr)
 		}
 	})
 }

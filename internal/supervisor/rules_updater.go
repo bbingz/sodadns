@@ -909,6 +909,17 @@ func newRuleDownloadHTTPClientForProxy(proxyRaw string, timeout, dialTimeout tim
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialSOCKS5Context(ctx, proxyRaw, network, addr, dialTimeout)
 		}
+	} else {
+		baseDialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if !hasPublicRedirectGuard(ctx) {
+				return baseDialer.DialContext(ctx, network, addr)
+			}
+			return dialPublicRedirectGuarded(ctx, baseDialer, network, addr)
+		}
 	}
 	return &http.Client{
 		Transport: tr,
@@ -926,9 +937,111 @@ func newRuleDownloadHTTPClientForProxy(proxyRaw string, timeout, dialTimeout tim
 					return fmt.Errorf("%w: redirect downgraded from https to %q", errRedirectPolicy, req.URL.Scheme)
 				}
 			}
+			originHost := normalizeHostForPolicy(via[0].URL.Hostname())
+			targetHost := normalizeHostForPolicy(req.URL.Hostname())
+			if ip, err := netip.ParseAddr(targetHost); err == nil && isLinkLocalOrUnspecifiedIP(ip) && targetHost != originHost {
+				return fmt.Errorf("%w: redirect to link-local or unspecified address %q is not allowed", errRedirectPolicy, targetHost)
+			}
+			if !isNonPublicHost(originHost) {
+				if isNonPublicHost(targetHost) {
+					return fmt.Errorf("%w: redirect from public URL to non-public host %q is not allowed", errRedirectPolicy, targetHost)
+				}
+				*req = *req.WithContext(withPublicRedirectGuard(req.Context()))
+			}
 			return nil
 		},
 	}
+}
+
+type publicRedirectGuardKey struct{}
+
+var cgnatRedirectPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func withPublicRedirectGuard(ctx context.Context) context.Context {
+	return context.WithValue(ctx, publicRedirectGuardKey{}, true)
+}
+
+func hasPublicRedirectGuard(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(publicRedirectGuardKey{}).(bool)
+	return v
+}
+
+func normalizeHostForPolicy(raw string) string {
+	h := strings.TrimSpace(raw)
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().String()
+	}
+	return h
+}
+
+func isLinkLocalOrUnspecifiedIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func isNonPublicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return isLinkLocalOrUnspecifiedIP(ip) ||
+		ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsMulticast() ||
+		cgnatRedirectPrefix.Contains(ip)
+}
+
+func isNonPublicHost(host string) bool {
+	h := normalizeHostForPolicy(host)
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return isNonPublicIP(ip)
+	}
+	for _, suffix := range []string{".local", ".lan", ".internal", ".home.arpa", ".invalid"} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func dialPublicRedirectGuarded(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	normalized := normalizeHostForPolicy(host)
+	if ip, parseErr := netip.ParseAddr(normalized); parseErr == nil {
+		if isNonPublicIP(ip) {
+			return nil, fmt.Errorf("%w: redirect target %s is non-public", errRedirectPolicy, ip.Unmap())
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", normalized)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for redirect host %q", normalized)
+	}
+	for _, ip := range ips {
+		if isNonPublicIP(ip) {
+			return nil, fmt.Errorf("%w: redirect host %q resolved to non-public address %s", errRedirectPolicy, normalized, ip.Unmap())
+		}
+	}
+	var lastErr error
+	for _, ip := range ips {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
 }
 
 func parseSOCKS5DialConfig(raw string) (proxyAddr, user, pass string, err error) {
