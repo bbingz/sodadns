@@ -2872,7 +2872,6 @@ func TestAuditHardeningConfigRegressions(t *testing.T) {
 			}
 		}
 
-		// Public non-tenant hosts must stay intact.
 		for _, pub := range []string{
 			"https://cloudflare-dns.com/dns-query",
 			"https://dns.google/dns-query",
@@ -2883,7 +2882,6 @@ func TestAuditHardeningConfigRegressions(t *testing.T) {
 			}
 		}
 
-		// RedactSecretsInText catches percent-encoded %40 and bare tenant hostnames too.
 		text := `dial tcp gw-secret-99.cloudflare-gateway.com:443 failed via user:SEKRIT%40proxy.example:1080 and socks5://u:PASS%4010.0.0.1:1080`
 		redacted := config.RedactSecretsInText(text)
 		for _, sec := range []string{"gw-secret-99", "SEKRIT", "PASS"} {
