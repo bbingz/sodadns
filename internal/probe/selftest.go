@@ -11,24 +11,27 @@ import (
 )
 
 const (
-	DefaultCNDomain           = "www.baidu.com"
-	DefaultOverseasDomain     = "cloudflare.com"
-	DefaultSelfTestTimeout    = 4 * time.Second
-	DefaultNegCacheMaxLatency = 25 * time.Millisecond
+	DefaultCNDomain                 = "www.baidu.com"
+	DefaultOverseasDomain           = "cloudflare.com"
+	DefaultSyntheticBlockedSOAMName = "ns.sodadns.invalid"
+	DefaultSelfTestTimeout          = 4 * time.Second
+	DefaultNegCacheMaxLatency       = 25 * time.Millisecond
 )
 
 type SelfTestOptions struct {
-	TargetAddr         string
-	UnboundAddr        string
-	Quick              bool
-	ExpectIPv6Blocked  bool
-	ExpectHTTPSBlocked bool
-	CNDomain           string
-	OverseasDomain     string
-	NXDomain           string
-	DNSSECBadDomain    string
-	Timeout            time.Duration
-	NegCacheMaxLatency time.Duration
+	TargetAddr               string
+	UnboundAddr              string
+	Quick                    bool
+	ExpectIPv6Blocked        bool
+	ExpectHTTPSBlocked       bool
+	ExpectBlockedSOAMName    string
+	ExpectBlockedNoAuthority bool
+	CNDomain                 string
+	OverseasDomain           string
+	NXDomain                 string
+	DNSSECBadDomain          string
+	Timeout                  time.Duration
+	NegCacheMaxLatency       time.Duration
 }
 
 func DefaultSelfTestOptions(targetAddr string) SelfTestOptions {
@@ -123,7 +126,7 @@ func RunSelfTest(ctx context.Context, opts SelfTestOptions) SelfTestReport {
 	overseasDomain := strings.TrimSpace(opts.OverseasDomain)
 	nxDomain := strings.TrimSpace(opts.NXDomain)
 	if nxDomain == "" {
-		nxDomain = fmt.Sprintf("nx-probe-%d.invalid", time.Now().UnixNano())
+		nxDomain = fmt.Sprintf("nx-probe-%d.example.com", time.Now().UnixNano())
 	}
 	dnssecBadDomain := strings.TrimSpace(opts.DNSSECBadDomain)
 	timeout := opts.Timeout
@@ -153,10 +156,10 @@ func RunSelfTest(ctx context.Context, opts SelfTestOptions) SelfTestReport {
 	}
 	checks = append(checks, checkNegativeCacheFastpath(ctx, targetAddr, nxDomain, timeout, negCacheMax))
 	if opts.ExpectIPv6Blocked {
-		checks = append(checks, checkBlockedQType(ctx, "ipv6_policy", targetAddr, cnDomain, TypeAAAA, timeout))
+		checks = append(checks, checkBlockedQType(ctx, "ipv6_policy", targetAddr, cnDomain, TypeAAAA, timeout, opts.ExpectBlockedSOAMName, opts.ExpectBlockedNoAuthority))
 	}
 	if opts.ExpectHTTPSBlocked {
-		checks = append(checks, checkBlockedQType(ctx, "https_qtype_policy", targetAddr, cnDomain, TypeHTTPS, timeout))
+		checks = append(checks, checkBlockedQType(ctx, "https_qtype_policy", targetAddr, cnDomain, TypeHTTPS, timeout, opts.ExpectBlockedSOAMName, opts.ExpectBlockedNoAuthority))
 	}
 	if dnssecBadDomain != "" {
 		checks = append(checks, checkDNSSECValidation(ctx, "dnssec_validation", targetAddr, dnssecBadDomain, timeout))
@@ -222,7 +225,7 @@ func checkQuickTarget(ctx context.Context, targetAddr, cnDomain string, timeout 
 			Detail: fmt.Sprintf("query %s A @ %s failed: %v", cnDomain, targetAddr, err),
 		}
 	}
-	passed := res.Rcode == RcodeNoError || res.Rcode == RcodeNXDomain
+	passed := res.Rcode == RcodeNoError && res.AnswerCount > 0
 	return CheckResult{
 		Name:    "dns_alive",
 		Passed:  passed,
@@ -352,7 +355,7 @@ func checkNegativeCacheFastpath(ctx context.Context, targetAddr, nxDomain string
 	}
 }
 
-func checkBlockedQType(ctx context.Context, name, targetAddr, domain string, qtype QType, timeout time.Duration) CheckResult {
+func checkBlockedQType(ctx context.Context, name, targetAddr, domain string, qtype QType, timeout time.Duration, expectSOAMName string, expectNoAuthority bool) CheckResult {
 	res, err := exchangeUDPWithTimeout(ctx, targetAddr, domain, qtype, timeout)
 	if err != nil {
 		return CheckResult{
@@ -361,12 +364,30 @@ func checkBlockedQType(ctx context.Context, name, targetAddr, domain string, qty
 			Detail: fmt.Sprintf("query %s %s failed: %v", domain, qtype, err),
 		}
 	}
+	wantSOA := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(expectSOAMName)), ".")
 	passed := res.Rcode == RcodeNoError && res.AnswerCount == 0
+	var reason string
+	if passed && wantSOA != "" {
+		if !strings.EqualFold(res.SOAMName, wantSOA) {
+			passed = false
+			reason = fmt.Sprintf(" (expected synthetic SOA %s)", wantSOA)
+		}
+	} else if passed && expectNoAuthority {
+		if res.AuthorityCount != 0 {
+			passed = false
+			reason = " (expected 0 authority records for synthetic NODATA)"
+		}
+	}
+	detail := fmt.Sprintf("qname=%s qtype=%s rcode=%s answers=%d authorities=%d ips=%s", domain, qtype, res.Rcode, res.AnswerCount, res.AuthorityCount, formatIPs(res.IPs))
+	if res.SOAMName != "" {
+		detail += fmt.Sprintf(" soa=%s", res.SOAMName)
+	}
+	detail += reason
 	return CheckResult{
 		Name:    name,
 		Passed:  passed,
 		Latency: res.Latency,
-		Detail:  fmt.Sprintf("qname=%s qtype=%s rcode=%s answers=%d ips=%s", domain, qtype, res.Rcode, res.AnswerCount, formatIPs(res.IPs)),
+		Detail:  detail,
 	}
 }
 

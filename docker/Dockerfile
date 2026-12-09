@@ -175,7 +175,7 @@ EXPOSE 53/udp 53/tcp 9199/tcp
 
 USER sodadns
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=6s --start-period=15s --retries=3 \
     CMD ["/usr/local/bin/sodadns", "test", "--quick", "--cn-domain", "localhost.", "--timeout", "2s"]
 
 ENTRYPOINT ["/usr/local/bin/sodadns"]

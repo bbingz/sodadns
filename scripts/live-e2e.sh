@@ -1533,6 +1533,10 @@ for check_name in unbound_alive cn_resolution overseas_resolution negative_cache
   grep -qF "[PASS] ${check_name}" <<< "${selftest_out}" \
     || die "expected [PASS] ${check_name} in self-test output"
 done
+grep -qE '\[PASS\] ipv6_policy.*soa=ns\.sodadns\.invalid' <<< "${selftest_out}" \
+  || die "expected ipv6_policy to confirm synthetic SOA ns.sodadns.invalid: ${selftest_out}"
+grep -qE '\[PASS\] https_qtype_policy.*soa=ns\.sodadns\.invalid' <<< "${selftest_out}" \
+  || die "expected https_qtype_policy to confirm synthetic SOA ns.sodadns.invalid: ${selftest_out}"
 
 step "8/24 Running sodadns bench smoke and clean SIGTERM shutdown"
 warm_bench_json="$("${SODADNS_BIN}" bench \
@@ -1783,6 +1787,7 @@ domain:cn-slow-dnssec.example
 EOF
 cat > "${DS_DATA_DIR}/custom/force_nocn.txt" <<'EOF'
 domain:overseas-test.example
+domain:nx-e2e.example
 EOF
 
 DATA_DIR="${DS_DATA_DIR}" \
@@ -1886,6 +1891,7 @@ DS_JSON_CNAUTO="$(DNSSEC=yes CNAUTO=yes "${SODADNS_BIN}" test --json \
   --unbound "127.0.0.1:${DS_UB_PORT}" \
   --cn-domain cn-local-test.example \
   --overseas-domain overseas-test.example \
+  --nx-domain nx-e2e.example \
   --dnssec-bad-domain dnssec-bogus.example)"
 ds_json_cnauto_rc=$?
 set -e
@@ -1898,6 +1904,8 @@ assert rep["passed"] is True, f"expected passed=true: {rep}"
 assert rep["total_count"] > 0 and rep["passed_count"] == rep["total_count"], f"expected all checks passed: {rep}"
 by_name = {c["name"]: c for c in rep["checks"]}
 assert by_name.get("overseas_resolution", {}).get("passed") is True, f"expected overseas_resolution pass: {rep}"
+assert "soa=ns.sodadns.invalid" in by_name.get("ipv6_policy", {}).get("detail", ""), f"expected synthetic SOA on ipv6_policy: {rep}"
+assert "soa=ns.sodadns.invalid" in by_name.get("https_qtype_policy", {}).get("detail", ""), f"expected synthetic SOA on https_qtype_policy: {rep}"
 e2e = by_name.get("dnssec_validation", {})
 ub = by_name.get("unbound_dnssec", {})
 assert e2e.get("passed") is True and target_addr in e2e.get("detail", ""), f"unexpected dnssec_validation: {e2e}"
@@ -1909,6 +1917,7 @@ DS_JSON_NOCNAUTO="$(DNSSEC=yes CNAUTO=no "${SODADNS_BIN}" test --json \
   --target "127.0.0.1:${DS_DNS_PORT}" \
   --unbound "127.0.0.1:${DS_UB_PORT}" \
   --cn-domain cn-local-test.example \
+  --nx-domain nx-e2e.cn-local-test.example \
   --dnssec-bad-domain dnssec-bogus.example)"
 ds_json_nocnauto_rc=$?
 set -e
@@ -1921,6 +1930,8 @@ assert rep["passed"] is True, f"expected passed=true: {rep}"
 assert rep["total_count"] > 0 and rep["passed_count"] == rep["total_count"], f"expected all checks passed: {rep}"
 by_name = {c["name"]: c for c in rep["checks"]}
 assert "overseas_resolution" not in by_name, f"expected overseas_resolution skipped when CNAUTO=no: {rep}"
+assert "soa=ns.sodadns.invalid" in by_name.get("ipv6_policy", {}).get("detail", ""), f"expected synthetic SOA on ipv6_policy: {rep}"
+assert "soa=ns.sodadns.invalid" in by_name.get("https_qtype_policy", {}).get("detail", ""), f"expected synthetic SOA on https_qtype_policy: {rep}"
 e2e = by_name.get("dnssec_validation", {})
 ub = by_name.get("unbound_dnssec", {})
 assert e2e.get("passed") is True and target_addr in e2e.get("detail", ""), f"unexpected dnssec_validation: {e2e}"

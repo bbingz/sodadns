@@ -98,13 +98,15 @@ var (
 )
 
 type QueryResult struct {
-	Rcode       Rcode
-	AnswerCount int
-	IPs         []netip.Addr
-	MinTTL      uint32
-	Truncated   bool
-	Latency     time.Duration
-	RawLen      int
+	Rcode          Rcode
+	AnswerCount    int
+	AuthorityCount int
+	SOAMName       string
+	IPs            []netip.Addr
+	MinTTL         uint32
+	Truncated      bool
+	Latency        time.Duration
+	RawLen         int
 }
 
 var queryIDSeq atomic.Uint32
@@ -379,13 +381,33 @@ func decodeResponse(packet []byte, expectedID uint16, extractIPs bool) (QueryRes
 		}
 	}
 
+	var soaMName string
 	if !truncated && (nsCount > 0 || arCount > 0) {
 		var err error
 		for i := 0; i < nsCount; i++ {
-			offset, err = skipRR(packet, offset)
+			offset, err = skipName(packet, offset)
 			if err != nil {
 				return QueryResult{}, fmt.Errorf("authority %d: %w", i, err)
 			}
+			if offset+10 > len(packet) {
+				return QueryResult{}, fmt.Errorf("authority %d: %w", i, ErrInvalidPacket)
+			}
+			rrType := QType(binary.BigEndian.Uint16(packet[offset : offset+2]))
+			rrClass := binary.BigEndian.Uint16(packet[offset+2 : offset+4])
+			rdLen := int(binary.BigEndian.Uint16(packet[offset+8 : offset+10]))
+			offset += 10
+			if offset+rdLen > len(packet) {
+				return QueryResult{}, fmt.Errorf("authority %d rdata: %w", i, ErrInvalidPacket)
+			}
+			rdataEnd := offset + rdLen
+			if rrClass == classIN && rrType == TypeSOA && soaMName == "" {
+				mname, nextOff, decErr := decodeName(packet, offset)
+				if decErr != nil || nextOff > rdataEnd {
+					return QueryResult{}, fmt.Errorf("authority %d SOA rdata: %w", i, ErrInvalidPacket)
+				}
+				soaMName = mname
+			}
+			offset = rdataEnd
 		}
 		for i := 0; i < arCount; i++ {
 			offset, err = skipName(packet, offset)
@@ -411,29 +433,15 @@ func decodeResponse(packet []byte, expectedID uint16, extractIPs bool) (QueryRes
 	}
 
 	return QueryResult{
-		Rcode:       rcode,
-		AnswerCount: anCount,
-		IPs:         ips,
-		MinTTL:      minTTL,
-		Truncated:   truncated,
-		RawLen:      len(packet),
+		Rcode:          rcode,
+		AnswerCount:    anCount,
+		AuthorityCount: nsCount,
+		SOAMName:       soaMName,
+		IPs:            ips,
+		MinTTL:         minTTL,
+		Truncated:      truncated,
+		RawLen:         len(packet),
 	}, nil
-}
-
-func skipRR(packet []byte, offset int) (int, error) {
-	offset, err := skipName(packet, offset)
-	if err != nil {
-		return 0, err
-	}
-	if offset+10 > len(packet) {
-		return 0, ErrInvalidPacket
-	}
-	rdLen := int(binary.BigEndian.Uint16(packet[offset+8 : offset+10]))
-	offset += 10
-	if offset+rdLen > len(packet) {
-		return 0, ErrInvalidPacket
-	}
-	return offset + rdLen, nil
 }
 
 func skipName(packet []byte, offset int) (int, error) {

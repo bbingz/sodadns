@@ -350,6 +350,7 @@ func runTest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		negMax             time.Duration
 		expectIPv6Blocked  bool
 		expectHTTPSBlocked bool
+		expectBlockedSOA   string
 	)
 
 	fs.BoolVar(&quick, "quick", false, "run quick health checks suitable for container HEALTHCHECK")
@@ -358,12 +359,13 @@ func runTest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&unboundAddr, "unbound", defaultUnbound, "Unbound host:port (pass empty string to skip)")
 	fs.StringVar(&cnDomain, "cn-domain", probe.DefaultCNDomain, "domain used for CN and listener checks")
 	fs.StringVar(&overseasDomain, "overseas-domain", defaults.OverseasDomain, "domain used for overseas check (empty skips; defaults to empty when CNAUTO=no)")
-	fs.StringVar(&nxDomain, "nx-domain", "", "domain used for negative-cache check (default: auto nonce)")
+	fs.StringVar(&nxDomain, "nx-domain", "", "domain used for negative-cache check (default: auto nonce under example.com)")
 	fs.StringVar(&dnssecBadDomain, "dnssec-bad-domain", defaults.DNSSECBadDomain, "domain expected to SERVFAIL under DNSSEC (pass empty string to skip)")
 	fs.DurationVar(&timeout, "timeout", probe.DefaultSelfTestTimeout, "per-query timeout")
 	fs.DurationVar(&negMax, "neg-max", probe.DefaultNegCacheMaxLatency, "maximum warm latency for negative-cache hit")
-	fs.BoolVar(&expectIPv6Blocked, "expect-ipv6-blocked", defaultExpectIPv6, "expect AAAA queries to return NOERROR with 0 answers")
-	fs.BoolVar(&expectHTTPSBlocked, "expect-https-blocked", defaultExpectHTTPS, "expect HTTPS/65 queries to return NOERROR with 0 answers")
+	fs.BoolVar(&expectIPv6Blocked, "expect-ipv6-blocked", defaultExpectIPv6, "expect AAAA queries to return synthetic NODATA")
+	fs.BoolVar(&expectHTTPSBlocked, "expect-https-blocked", defaultExpectHTTPS, "expect HTTPS/65 queries to return synthetic NODATA")
+	fs.StringVar(&expectBlockedSOA, "expect-blocked-soa", defaults.ExpectBlockedSOAMName, "expected authority SOA MNAME for blocked AAAA/HTTPS (empty disables SOA check)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -388,21 +390,30 @@ func runTest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	expectBlockedNoAuth := defaults.ExpectBlockedNoAuthority
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "expect-blocked-soa" {
+			expectBlockedNoAuth = false
+		}
+	})
+
 	testCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	report := probe.RunSelfTest(testCtx, probe.SelfTestOptions{
-		TargetAddr:         target,
-		UnboundAddr:        unboundAddr,
-		Quick:              quick,
-		ExpectIPv6Blocked:  expectIPv6Blocked,
-		ExpectHTTPSBlocked: expectHTTPSBlocked,
-		CNDomain:           cnDomain,
-		OverseasDomain:     overseasDomain,
-		NXDomain:           nxDomain,
-		DNSSECBadDomain:    dnssecBadDomain,
-		Timeout:            timeout,
-		NegCacheMaxLatency: negMax,
+		TargetAddr:               target,
+		UnboundAddr:              unboundAddr,
+		Quick:                    quick,
+		ExpectIPv6Blocked:        expectIPv6Blocked,
+		ExpectHTTPSBlocked:       expectHTTPSBlocked,
+		ExpectBlockedSOAMName:    expectBlockedSOA,
+		ExpectBlockedNoAuthority: expectBlockedNoAuth,
+		CNDomain:                 cnDomain,
+		OverseasDomain:           overseasDomain,
+		NXDomain:                 nxDomain,
+		DNSSECBadDomain:          dnssecBadDomain,
+		Timeout:                  timeout,
+		NegCacheMaxLatency:       negMax,
 	})
 	if emitJSON {
 		data, err := report.FormatJSON()
@@ -539,23 +550,26 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 }
 
 type probeDefaults struct {
-	ListenAddr         string
-	DNSPort            int
-	UnboundPort        int
-	ExpectIPv6Blocked  bool
-	ExpectHTTPSBlocked bool
-	OverseasDomain     string
-	DNSSECBadDomain    string
+	ListenAddr               string
+	DNSPort                  int
+	UnboundPort              int
+	ExpectIPv6Blocked        bool
+	ExpectHTTPSBlocked       bool
+	ExpectBlockedSOAMName    string
+	ExpectBlockedNoAuthority bool
+	OverseasDomain           string
+	DNSSECBadDomain          string
 }
 
 func loadProbeDefaults() probeDefaults {
 	defaults := probeDefaults{
-		ListenAddr:         "127.0.0.1",
-		DNSPort:            53,
-		UnboundPort:        5301,
-		ExpectIPv6Blocked:  true,
-		ExpectHTTPSBlocked: true,
-		OverseasDomain:     probe.DefaultOverseasDomain,
+		ListenAddr:            "127.0.0.1",
+		DNSPort:               53,
+		UnboundPort:           5301,
+		ExpectIPv6Blocked:     true,
+		ExpectHTTPSBlocked:    true,
+		ExpectBlockedSOAMName: probe.DefaultSyntheticBlockedSOAMName,
+		OverseasDomain:        probe.DefaultOverseasDomain,
 	}
 	if raw, ok := os.LookupEnv("LISTEN_ADDR"); ok {
 		if addrs, err := config.ParseListenAddrs(raw); err == nil && len(addrs) > 0 {
@@ -607,6 +621,17 @@ func loadProbeDefaults() probeDefaults {
 		switch strings.ToLower(strings.TrimSpace(raw)) {
 		case "yes", "true", "1", "on":
 			defaults.DNSSECBadDomain = "dnssec-failed.org"
+		}
+	}
+	if raw, ok := os.LookupEnv("NEG_CACHE_TTL"); ok {
+		if ttl, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && ttl >= 0 {
+			if ttl == 0 {
+				defaults.ExpectBlockedSOAMName = ""
+				defaults.ExpectBlockedNoAuthority = true
+			} else {
+				defaults.ExpectBlockedSOAMName = probe.DefaultSyntheticBlockedSOAMName
+				defaults.ExpectBlockedNoAuthority = false
+			}
 		}
 	}
 	return defaults
