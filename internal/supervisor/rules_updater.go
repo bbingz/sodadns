@@ -946,7 +946,13 @@ func newRuleDownloadHTTPClientForProxy(proxyRaw string, timeout, dialTimeout tim
 				if isNonPublicHost(targetHost) {
 					return fmt.Errorf("%w: redirect from public URL to non-public host %q is not allowed", errRedirectPolicy, targetHost)
 				}
-				*req = *req.WithContext(withPublicRedirectGuard(req.Context()))
+				proxied := proxyRaw != ""
+				if !proxied && tr.Proxy != nil {
+					if proxyURL, pErr := tr.Proxy(req); pErr == nil && proxyURL != nil {
+						proxied = true
+					}
+				}
+				*req = *req.WithContext(withPublicRedirectGuard(req.Context(), !proxied))
 			}
 			return nil
 		},
@@ -955,10 +961,16 @@ func newRuleDownloadHTTPClientForProxy(proxyRaw string, timeout, dialTimeout tim
 
 type publicRedirectGuardKey struct{}
 
-var cgnatRedirectPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	thisNetworkPrefix    = netip.MustParsePrefix("0.0.0.0/8")
+	cgnatRedirectPrefix  = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix      = netip.MustParsePrefix("198.18.0.0/15")
+	reservedV4Prefix     = netip.MustParsePrefix("240.0.0.0/4")
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+)
 
-func withPublicRedirectGuard(ctx context.Context) context.Context {
-	return context.WithValue(ctx, publicRedirectGuardKey{}, true)
+func withPublicRedirectGuard(ctx context.Context, enabled bool) context.Context {
+	return context.WithValue(ctx, publicRedirectGuardKey{}, enabled)
 }
 
 func hasPublicRedirectGuard(ctx context.Context) bool {
@@ -979,18 +991,35 @@ func normalizeHostForPolicy(raw string) string {
 	return h
 }
 
+func nat64EmbeddedV4(ip netip.Addr) (netip.Addr, bool) {
+	if !ip.Is6() || !nat64WellKnownPrefix.Contains(ip) {
+		return netip.Addr{}, false
+	}
+	b := ip.As16()
+	return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+}
+
 func isLinkLocalOrUnspecifiedIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
+	if v4, ok := nat64EmbeddedV4(ip); ok {
+		return isLinkLocalOrUnspecifiedIP(v4)
+	}
 	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 }
 
 func isNonPublicIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
+	if v4, ok := nat64EmbeddedV4(ip); ok {
+		return isNonPublicIP(v4)
+	}
 	return isLinkLocalOrUnspecifiedIP(ip) ||
 		ip.IsLoopback() ||
 		ip.IsPrivate() ||
 		ip.IsMulticast() ||
-		cgnatRedirectPrefix.Contains(ip)
+		thisNetworkPrefix.Contains(ip) ||
+		cgnatRedirectPrefix.Contains(ip) ||
+		benchmarkPrefix.Contains(ip) ||
+		reservedV4Prefix.Contains(ip)
 }
 
 func isNonPublicHost(host string) bool {
@@ -1033,9 +1062,12 @@ func dialPublicRedirectGuarded(ctx context.Context, dialer *net.Dialer, network,
 			return nil, fmt.Errorf("%w: redirect host %q resolved to non-public address %s", errRedirectPolicy, normalized, ip.Unmap())
 		}
 	}
+	const maxPerIPDialTimeout = 10 * time.Second
 	var lastErr error
 	for _, ip := range ips {
-		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		attemptCtx, cancel := context.WithTimeout(ctx, maxPerIPDialTimeout)
+		conn, dialErr := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		cancel()
 		if dialErr == nil {
 			return conn, nil
 		}

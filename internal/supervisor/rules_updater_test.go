@@ -2478,18 +2478,77 @@ func TestRuleUpdaterRedirectSSRFGuard(t *testing.T) {
 	})
 
 	t.Run("public_to_public_redirect_allowed_and_blocks_private_dns_dial", func(t *testing.T) {
-		dst, _ := url.Parse("https://objects.githubusercontent.com/geoip.dat")
-		req := (&http.Request{URL: dst}).WithContext(context.Background())
-		if gotErr := client.CheckRedirect(req, []*http.Request{{URL: pubOrigin}}); gotErr != nil {
-			t.Fatalf("expected public -> public redirect allowed, got %v", gotErr)
-		}
-		tr, ok := client.Transport.(*http.Transport)
+		directClient := newRuleDownloadHTTPClientForProxy("", 5*time.Second, 5*time.Second)
+		tr, ok := directClient.Transport.(*http.Transport)
 		if !ok || tr.DialContext == nil {
 			t.Fatalf("expected custom direct DialContext for public redirect SSRF guard")
+		}
+		tr.Proxy = nil
+
+		dst, _ := url.Parse("https://cdn.example/geoip.dat")
+		req := (&http.Request{URL: dst}).WithContext(context.Background())
+		if gotErr := directClient.CheckRedirect(req, []*http.Request{{URL: pubOrigin}}); gotErr != nil {
+			t.Fatalf("expected public -> public redirect allowed, got %v", gotErr)
 		}
 		_, dialErr := tr.DialContext(req.Context(), "tcp", "127.0.0.1:443")
 		if !errors.Is(dialErr, errRedirectPolicy) {
 			t.Fatalf("expected direct dial of redirected loopback IP to fail with errRedirectPolicy, got %v", dialErr)
+		}
+	})
+
+	t.Run("env_loopback_http_proxy_survives_public_redirect_while_still_blocking_ssrf_targets", func(t *testing.T) {
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Host + r.URL.Path {
+			case "mirror.example/geoip.dat":
+				w.Header().Set("Connection", "close")
+				http.Redirect(w, r, "http://cdn.example/final/geoip.dat", http.StatusFound)
+			case "cdn.example/final/geoip.dat":
+				_, _ = w.Write([]byte("proxied-redirect-ok"))
+			case "mirror.example/ssrf-meta":
+				w.Header().Set("Connection", "close")
+				http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer proxy.Close()
+
+		proxyURL, err := url.Parse(proxy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxiedClient := newRuleDownloadHTTPClientForProxy("", 5*time.Second, 5*time.Second)
+		proxiedClient.Transport.(*http.Transport).Proxy = http.ProxyURL(proxyURL)
+
+		resp, err := proxiedClient.Get("http://mirror.example/geoip.dat")
+		if err != nil {
+			t.Fatalf("expected public redirect via loopback HTTP proxy to succeed, got: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if string(body) != "proxied-redirect-ok" {
+			t.Fatalf("unexpected body %q, want proxied-redirect-ok", body)
+		}
+
+		_, ssrfErr := proxiedClient.Get("http://mirror.example/ssrf-meta")
+		if !errors.Is(ssrfErr, errRedirectPolicy) {
+			t.Fatalf("expected metadata redirect via HTTP proxy to still fail with errRedirectPolicy, got: %v", ssrfErr)
+		}
+	})
+
+	t.Run("additional_non_public_ip_ranges_blocked", func(t *testing.T) {
+		for _, target := range []string{
+			"https://0.1.2.3/geoip.dat",
+			"https://198.18.0.1/geoip.dat",
+			"https://240.0.0.1/geoip.dat",
+			"https://[64:ff9b::10.0.0.1]/geoip.dat",
+			"https://[64:ff9b::169.254.169.254]/geoip.dat",
+		} {
+			dst, _ := url.Parse(target)
+			req := &http.Request{URL: dst}
+			if gotErr := client.CheckRedirect(req, []*http.Request{{URL: pubOrigin}}); !errors.Is(gotErr, errRedirectPolicy) {
+				t.Fatalf("expected errRedirectPolicy for %s, got %v", target, gotErr)
+			}
 		}
 	})
 }
