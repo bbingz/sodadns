@@ -3733,3 +3733,344 @@ func TestSupervisorAPIOffReadinessRollbackPinsToPreventRestartStormAndRecoversOn
 		t.Fatalf("expected clean shutdown, got: %v", err)
 	}
 }
+
+func TestCustomWatcherSIGHUPRehashesUnchangedStat(t *testing.T) {
+	tmp := t.TempDir()
+	customDir := filepath.Join(tmp, "custom")
+	runDir := filepath.Join(tmp, "run")
+	seedEmptyCustomFiles(t, customDir)
+
+	hostsPath := filepath.Join(customDir, "hosts.txt")
+	origContent := "192.0.2.10 alpha.sodadns.test\n"
+	nextContent := "192.0.2.20 bravo.sodadns.test\n"
+	if len(origContent) != len(nextContent) {
+		t.Fatalf("test setup error: content lengths differ (%d vs %d)", len(origContent), len(nextContent))
+	}
+	if err := os.WriteFile(hostsPath, []byte(origContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Stat(hostsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reloadCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/reload":
+			reloadCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(r.URL.Path, "/api/plugins/") && strings.HasSuffix(r.URL.Path, "/reload"):
+			reloadCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, "/flush") || r.URL.Path == "/api/readyz":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	paths := render.RenderedPaths{
+		UnboundConf: filepath.Join(runDir, "unbound.conf"),
+		OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+		StagedDir:   filepath.Join(runDir, "custom"),
+	}
+	writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+	writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{})
+	seedEmptyCustomFiles(t, paths.StagedDir)
+	if err := os.WriteFile(filepath.Join(paths.StagedDir, "hosts.txt"), []byte(origContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		DNSPort:     15353,
+		ListenAddr:  "127.0.0.1",
+		UnboundPort: 15301,
+		UseHosts:    true,
+		WatchCustom: true,
+		APIEnable:   true,
+		APIListen:   srv.Listener.Addr().String(),
+		Paths: config.Paths{
+			DataDir:    filepath.Join(tmp, "data"),
+			CustomDir:  customDir,
+			RunDir:     runDir,
+			RulesDir:   filepath.Join(tmp, "rules"),
+			UnboundBin: helperBinPath,
+			OxiDNSBin:  helperBinPath,
+		},
+	}
+
+	customSigCh := make(chan os.Signal, 2)
+	var logBuf syncBuffer
+	sup := New(cfg, paths, &logBuf)
+	sup.ReadyCheck = func(context.Context, string) error { return nil }
+	sup.OxiDNSReadyCheck = func(context.Context, string) error { return nil }
+	sup.WatchInterval = 25 * time.Millisecond
+	sup.WatchDebounce = 20 * time.Millisecond
+	sup.ShutdownTimeout = 2 * time.Second
+	sup.CustomSigCh = customSigCh
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sup.Run(ctx) }()
+	cleanupSupervisor(t, cancel, errCh)
+
+	waitForCondition(t, 2*time.Second, "initial status written", func() bool {
+		st, err := ReadRuntimeStatus(runDir)
+		return err == nil && st.Healthy
+	})
+
+	if err := os.WriteFile(hostsPath, []byte(nextContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(hostsPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	customSigCh <- syscall.SIGHUP
+
+	waitForCondition(t, 3*time.Second, "SIGHUP reloads same-size same-mtime file", func() bool {
+		got, _ := os.ReadFile(filepath.Join(paths.StagedDir, "hosts.txt"))
+		return string(got) == nextContent && reloadCalls.Load() >= 1
+	})
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean shutdown, got: %v", err)
+	}
+}
+
+func TestCustomWatcherAsyncReloadRollbackReappliesPreviousConfig(t *testing.T) {
+	t.Run("rollback_reloads_prev_via_api_without_restarting_process", func(t *testing.T) {
+		tmp := t.TempDir()
+		customDir := filepath.Join(tmp, "custom")
+		runDir := filepath.Join(tmp, "run")
+		seedEmptyCustomFiles(t, customDir)
+
+		paths := render.RenderedPaths{
+			UnboundConf: filepath.Join(runDir, "unbound.conf"),
+			OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+			StagedDir:   filepath.Join(runDir, "custom"),
+		}
+		writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+		writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{"TAG": "v0"})
+		seedEmptyCustomFiles(t, paths.StagedDir)
+
+		var (
+			mu                sync.Mutex
+			reloadCalls       int
+			observedYAML      []string
+			lastReloadFailed  bool
+			rollbackReloadHit bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/api/reload":
+				reloadCalls++
+				raw, _ := os.ReadFile(paths.OxiDNSYAML)
+				content := string(raw)
+				observedYAML = append(observedYAML, content)
+				if strings.Contains(content, "bad-runtime.example") {
+					lastReloadFailed = true
+				} else {
+					lastReloadFailed = false
+					if reloadCalls >= 3 {
+						rollbackReloadHit = true
+					}
+				}
+				w.WriteHeader(http.StatusAccepted)
+			case "/api/reload/status":
+				if lastReloadFailed {
+					fmt.Fprintf(w, `{"status":"failed","pending":false,"in_progress":false,"last_completed_ms":%d,"last_error":"runtime bind failed","running_version":"v%d"}`, reloadCalls*100, reloadCalls)
+					return
+				}
+				fmt.Fprintf(w, `{"status":"ok","pending":false,"in_progress":false,"last_completed_ms":%d,"last_error":null,"running_version":"v%d"}`, reloadCalls*100, reloadCalls)
+			case "/api/readyz":
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		oxidnsPIDLog := filepath.Join(tmp, "oxidns-pids.log")
+		oxiWrapper := writeTestScript(t, filepath.Join(tmp, "fake-oxi.sh"), fmt.Sprintf(
+			"#!/bin/sh\nHELPER_PID_LOG=%q exec %q \"$@\"\n",
+			oxidnsPIDLog, helperBinPath,
+		))
+
+		cfg := config.Config{
+			DNSPort:     15353,
+			ListenAddr:  "127.0.0.1",
+			UnboundPort: 15301,
+			WatchCustom: true,
+			APIEnable:   true,
+			APIListen:   srv.Listener.Addr().String(),
+			Paths: config.Paths{
+				CustomDir:  customDir,
+				RunDir:     runDir,
+				RulesDir:   filepath.Join(tmp, "rules"),
+				UnboundBin: helperBinPath,
+				OxiDNSBin:  oxiWrapper,
+			},
+		}
+
+		var logBuf syncBuffer
+		sup := New(cfg, paths, &logBuf)
+		sup.ReadyCheck = func(context.Context, string) error { return nil }
+		sup.OxiDNSReadyCheck = func(context.Context, string) error { return nil }
+		sup.WatchInterval = 20 * time.Millisecond
+		sup.WatchDebounce = 20 * time.Millisecond
+		sup.ReloadSettle = 15 * time.Millisecond
+		sup.ShutdownTimeout = 2 * time.Second
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() { errCh <- sup.Run(ctx) }()
+		cleanupSupervisor(t, cancel, errCh)
+
+		waitForCondition(t, 2*time.Second, "oxidns initial start", func() bool {
+			return len(readLines(oxidnsPIDLog)) == 1
+		})
+
+		if err := os.WriteFile(filepath.Join(customDir, "force_ttl_rules.txt"), []byte("good-prev.example@@192.0.2.10\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 3*time.Second, "baseline good reload", func() bool {
+			return strings.Contains(logBuf.String(), "hot-reloaded oxidns config via /api/reload")
+		})
+
+		if err := os.WriteFile(filepath.Join(customDir, "force_ttl_rules.txt"), []byte("bad-runtime.example@@192.0.2.11\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 3*time.Second, "rollback re-applies previous config via /api/reload", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return rollbackReloadHit
+		})
+
+		mu.Lock()
+		lastYAML := observedYAML[len(observedYAML)-1]
+		mu.Unlock()
+		if !strings.Contains(lastYAML, "good-prev.example") || strings.Contains(lastYAML, "bad-runtime.example") {
+			t.Fatalf("expected rollback /api/reload to load good-prev.example, got:\n%s", lastYAML)
+		}
+		if gotPIDs := len(readLines(oxidnsPIDLog)); gotPIDs != 1 {
+			t.Fatalf("expected zero process restarts when rollback /api/reload succeeds, got %d PIDs", gotPIDs)
+		}
+
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Fatalf("expected clean shutdown, got: %v", err)
+		}
+	})
+
+	t.Run("rollback_falls_back_to_restart_when_rollback_reload_also_fails", func(t *testing.T) {
+		tmp := t.TempDir()
+		customDir := filepath.Join(tmp, "custom")
+		runDir := filepath.Join(tmp, "run")
+		seedEmptyCustomFiles(t, customDir)
+
+		paths := render.RenderedPaths{
+			UnboundConf: filepath.Join(runDir, "unbound.conf"),
+			OxiDNSYAML:  filepath.Join(runDir, "oxidns.yaml"),
+			StagedDir:   filepath.Join(runDir, "custom"),
+		}
+		writeHelperConfig(t, paths.UnboundConf, map[string]string{})
+		writeHelperConfig(t, paths.OxiDNSYAML, map[string]string{"TAG": "v0"})
+		seedEmptyCustomFiles(t, paths.StagedDir)
+
+		var (
+			mu         sync.Mutex
+			failAlways bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/api/reload":
+				w.WriteHeader(http.StatusAccepted)
+			case "/api/reload/status":
+				if failAlways {
+					_, _ = w.Write([]byte(`{"status":"failed","pending":false,"in_progress":false,"last_completed_ms":200,"last_error":"wedged reload","running_version":"v1"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"status":"ok","pending":false,"in_progress":false,"last_completed_ms":100,"last_error":null,"running_version":"v1"}`))
+			case "/api/readyz":
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		oxidnsPIDLog := filepath.Join(tmp, "oxidns-pids.log")
+		oxiWrapper := writeTestScript(t, filepath.Join(tmp, "fake-oxi.sh"), fmt.Sprintf(
+			"#!/bin/sh\nHELPER_PID_LOG=%q exec %q \"$@\"\n",
+			oxidnsPIDLog, helperBinPath,
+		))
+
+		cfg := config.Config{
+			DNSPort:     15353,
+			ListenAddr:  "127.0.0.1",
+			UnboundPort: 15301,
+			WatchCustom: true,
+			APIEnable:   true,
+			APIListen:   srv.Listener.Addr().String(),
+			Paths: config.Paths{
+				CustomDir:  customDir,
+				RunDir:     runDir,
+				RulesDir:   filepath.Join(tmp, "rules"),
+				UnboundBin: helperBinPath,
+				OxiDNSBin:  oxiWrapper,
+			},
+		}
+
+		var logBuf syncBuffer
+		sup := New(cfg, paths, &logBuf)
+		sup.ReadyCheck = func(context.Context, string) error { return nil }
+		sup.OxiDNSReadyCheck = func(context.Context, string) error { return nil }
+		sup.WatchInterval = 20 * time.Millisecond
+		sup.WatchDebounce = 20 * time.Millisecond
+		sup.ReloadSettle = 15 * time.Millisecond
+		sup.ShutdownTimeout = 2 * time.Second
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() { errCh <- sup.Run(ctx) }()
+		cleanupSupervisor(t, cancel, errCh)
+
+		waitForCondition(t, 2*time.Second, "oxidns initial start", func() bool {
+			return len(readLines(oxidnsPIDLog)) == 1
+		})
+
+		if err := os.WriteFile(filepath.Join(customDir, "force_ttl_rules.txt"), []byte("good-prev.example@@192.0.2.10\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 3*time.Second, "baseline good reload", func() bool {
+			return strings.Contains(logBuf.String(), "hot-reloaded oxidns config via /api/reload")
+		})
+
+		mu.Lock()
+		failAlways = true
+		mu.Unlock()
+		if err := os.WriteFile(filepath.Join(customDir, "force_ttl_rules.txt"), []byte("bad-wedged.example@@192.0.2.11\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 3*time.Second, "fallback restart after rollback reload failure", func() bool {
+			return len(readLines(oxidnsPIDLog)) >= 2
+		})
+
+		if gotYAML := string(mustReadFile(t, paths.OxiDNSYAML)); !strings.Contains(gotYAML, "good-prev.example") || strings.Contains(gotYAML, "bad-wedged.example") {
+			t.Fatalf("expected oxidns.yaml restored to good-prev.example, got:\n%s", gotYAML)
+		}
+
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Fatalf("expected clean shutdown, got: %v", err)
+		}
+	})
+}

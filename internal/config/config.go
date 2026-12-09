@@ -980,7 +980,14 @@ func parseAllowClients(raw string) ([]string, error) {
 			continue
 		}
 		if prefix, err := netip.ParsePrefix(item); err == nil {
-			if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			if prefix.Addr().Is4In6() {
+				if prefix.Bits() < 96 {
+					return nil, &ValidationError{
+						Field:   "ALLOW_CLIENTS",
+						Value:   item,
+						Message: "IPv4-mapped IPv6 CIDR must have prefix length >= 96 (or use plain IPv4 CIDR)",
+					}
+				}
 				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
 			}
 			out = append(out, prefix.Masked().String())
@@ -1040,6 +1047,13 @@ func parseSOCKS5Field(field, raw string) (string, error) {
 				Field:   field,
 				Value:   redactSOCKS5(raw),
 				Message: "credentials must be non-empty user:pass",
+			}
+		}
+		if colon > 255 || len(userInfo)-colon-1 > 255 {
+			return "", &ValidationError{
+				Field:   field,
+				Value:   redactSOCKS5(raw),
+				Message: "credentials username and password must each be at most 255 bytes",
 			}
 		}
 	}
@@ -1375,7 +1389,10 @@ func redactSOCKS5(raw string) string {
 		s = s[idx+3:]
 	}
 	if at := strings.LastIndex(s, "@"); at >= 0 {
-		return prefix + "***@" + s[at+1:]
+		return prefix + "***@" + maskSensitiveHostPort(s[at+1:])
+	}
+	if pctAt := strings.LastIndex(s, "%40"); pctAt >= 0 {
+		return prefix + "***@" + maskSensitiveHostPort(s[pctAt+3:])
 	}
 	if strings.ContainsAny(s, "/?#") {
 		return prefix + redactUpstream(s)
@@ -1393,7 +1410,7 @@ func RedactUpstreamValue(raw string) string {
 }
 
 func RedactSecretsInText(s string) string {
-	if !strings.Contains(s, "://") && !strings.Contains(s, "@") {
+	if !containsRedactionCandidate(s) {
 		return s
 	}
 	fields := strings.Fields(s)
@@ -1422,6 +1439,15 @@ func RedactSecretsInText(s string) string {
 				fields[i] = leadTrim + redacted + trailTrim
 				changed = true
 			}
+		} else if pctAt := strings.LastIndex(core, "%40"); pctAt > 0 && strings.Contains(core[:pctAt], ":") && !isIPOrBracketedIPPort(leadTrim, core[:pctAt]) {
+			redacted := redactSOCKS5(core)
+			if redacted != core {
+				fields[i] = leadTrim + redacted + trailTrim
+				changed = true
+			}
+		} else if masked := maskSensitiveHostPort(core); masked != core {
+			fields[i] = leadTrim + masked + trailTrim
+			changed = true
 		}
 	}
 	if !changed {
@@ -1495,7 +1521,7 @@ func redactUpstream(raw string) string {
 	firstDelim := firstTailDelim(rest)
 	beforeDelim := rest[:firstDelim]
 	if at := strings.LastIndex(beforeDelim, "@"); at >= 0 {
-		hostPart := beforeDelim[at+1:]
+		hostPart := maskSensitiveHostPort(beforeDelim[at+1:])
 		tail := maskPathTail(rest[firstDelim:])
 		return prefix + "***@" + hostPart + tail + dialSuffix
 	}
@@ -1503,14 +1529,96 @@ func redactUpstream(raw string) string {
 		if at := strings.LastIndex(rest, "@"); at >= 0 {
 			hostAndTail := rest[at+1:]
 			splitIdx := firstTailDelim(hostAndTail)
-			hostPart := hostAndTail[:splitIdx]
+			hostPart := maskSensitiveHostPort(hostAndTail[:splitIdx])
+			tail := maskPathTail(hostAndTail[splitIdx:])
+			return prefix + "***@" + hostPart + tail + dialSuffix
+		}
+		if pctAt := strings.LastIndex(rest, "%40"); pctAt >= 0 {
+			hostAndTail := rest[pctAt+3:]
+			splitIdx := firstTailDelim(hostAndTail)
+			hostPart := maskSensitiveHostPort(hostAndTail[:splitIdx])
 			tail := maskPathTail(hostAndTail[splitIdx:])
 			return prefix + "***@" + hostPart + tail + dialSuffix
 		}
 	}
+	if pctAt := strings.LastIndex(beforeDelim, "%40"); pctAt >= 0 {
+		hostPart := maskSensitiveHostPort(beforeDelim[pctAt+3:])
+		tail := maskPathTail(rest[firstDelim:])
+		return prefix + "***@" + hostPart + tail + dialSuffix
+	}
+	if !strings.HasPrefix(beforeDelim, "[") {
+		if colon := strings.Index(beforeDelim, ":"); colon >= 0 {
+			if _, ipErr := netip.ParseAddr(beforeDelim); ipErr != nil {
+				afterColon := beforeDelim[colon+1:]
+				if _, portErr := parsePort(afterColon); portErr != nil && !(strings.Contains(beforeDelim[:colon], ".") && isAllASCIIDigits(afterColon)) {
+					tail := maskPathTail(rest[firstDelim:])
+					return prefix + beforeDelim[:colon] + ":***" + tail + dialSuffix
+				}
+			}
+		}
+	}
 
 	tail := maskPathTail(rest[firstDelim:])
-	return prefix + beforeDelim + tail + dialSuffix
+	return prefix + maskSensitiveHostPort(beforeDelim) + tail + dialSuffix
+}
+
+var sensitiveHostSuffixes = []string{
+	".cloudflare-gateway.com",
+	".dns.nextdns.io",
+	".dns.controld.com",
+	".d.adguard-dns.com",
+}
+
+func containsRedactionCandidate(s string) bool {
+	if strings.Contains(s, "://") || strings.Contains(s, "@") || strings.Contains(s, "%40") {
+		return true
+	}
+	if !strings.Contains(s, ".") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, suffix := range sensitiveHostSuffixes {
+		if strings.Contains(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskSensitiveHostPort(hostPort string) string {
+	if hostPort == "" || strings.HasPrefix(hostPort, "[") {
+		return hostPort
+	}
+	host := hostPort
+	portSuffix := ""
+	if h, p, err := net.SplitHostPort(hostPort); err == nil {
+		host = h
+		portSuffix = ":" + p
+	}
+	trailingDot := ""
+	if strings.HasSuffix(host, ".") {
+		trailingDot = "."
+		host = host[:len(host)-1]
+	}
+	lower := strings.ToLower(host)
+	for _, suffix := range sensitiveHostSuffixes {
+		if len(lower) > len(suffix) && strings.HasSuffix(lower, suffix) {
+			return "***" + suffix + trailingDot + portSuffix
+		}
+	}
+	return hostPort
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isDialAddressAuthority(left string) bool {
@@ -1738,6 +1846,11 @@ func DetectConfigWarnings(cfg Config) []string {
 	if cfg.CNAuto && cfg.EffectiveSOCKS5Fallback() != "" && !cfg.APIEnable {
 		warnings = append(warnings,
 			"SOCKS5_FALLBACK active circuit breaker requires API_ENABLE=yes; falling back to threshold hedging",
+		)
+	}
+	if cfg.APIEnable && isLoopbackListen(cfg.APIListen) && cfg.APIUser == "" {
+		warnings = append(warnings,
+			"API_ENABLE=yes on loopback without API_USER/API_PASS; set API_USER and API_PASS on shared or network_mode: host servers",
 		)
 	}
 	if cfg.DNSSEC && cfg.CNAuto && cfg.CNFall {

@@ -753,6 +753,8 @@ esac
 
 func TestTestSubcommand(t *testing.T) {
 	var returnAAAA atomic.Bool
+	var blockedSOAMName atomic.Value
+	blockedSOAMName.Store(probe.DefaultSyntheticBlockedSOAMName)
 	var dnssecPassNoError atomic.Bool
 	var targetDNSSECLeakNoError atomic.Bool
 	unboundSrv := startMockDNS(t, false, func(qname string, qtype probe.QType, req []byte) []byte {
@@ -786,9 +788,9 @@ func TestTestSubcommand(t *testing.T) {
 					rdata: net.ParseIP("2001:db8::1").To16(),
 				}})
 			}
-			return buildDNSReply(req, probe.RcodeNoError, nil)
+			return buildDNSReplyWithAuthoritySOA(req, probe.RcodeNoError, nil, blockedSOAMName.Load().(string))
 		case probe.TypeHTTPS:
-			return buildDNSReply(req, probe.RcodeNoError, nil)
+			return buildDNSReplyWithAuthoritySOA(req, probe.RcodeNoError, nil, blockedSOAMName.Load().(string))
 		case probe.TypeA:
 			switch qname {
 			case "www.baidu.com", "cn.test":
@@ -1162,6 +1164,68 @@ func TestTestSubcommand(t *testing.T) {
 		}
 		if c := findJSONCheck(t, dsPassEnv, "unbound_dnssec"); !c.Passed || !strings.Contains(c.Detail, "addr="+unboundSrv.addr) {
 			t.Fatalf("expected unbound_dnssec PASS against unbound %s, got %+v", unboundSrv.addr, c)
+		}
+	})
+
+	t.Run("blocked_policy_soa_and_neg_cache_zero_env_modes", func(t *testing.T) {
+		blockedSOAMName.Store("dns.baidu.com")
+		defer blockedSOAMName.Store(probe.DefaultSyntheticBlockedSOAMName)
+
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"test",
+			"--unbound=",
+			"--overseas-domain=",
+			"--cn-domain", "cn.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 when upstream SOA leaks on blocked qtype, got %d\nstdout=%s", code, stdout.String())
+		}
+		if !strings.Contains(stdout.String(), "expected synthetic SOA ns.sodadns.invalid") {
+			t.Fatalf("expected synthetic SOA failure detail, got:\n%s", stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{
+			"test",
+			"--unbound=",
+			"--overseas-domain=",
+			"--cn-domain", "cn.test",
+			"--nx-domain", "nx.test",
+			"--expect-blocked-soa=",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit 0 with --expect-blocked-soa='', got %d\nstdout=%s", code, stdout.String())
+		}
+
+		t.Setenv("NEG_CACHE_TTL", "0")
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{
+			"test",
+			"--unbound=",
+			"--overseas-domain=",
+			"--cn-domain", "cn.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 with NEG_CACHE_TTL=0 when upstream SOA is present, got %d\nstdout=%s", code, stdout.String())
+		}
+
+		blockedSOAMName.Store("")
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{
+			"test",
+			"--unbound=",
+			"--overseas-domain=",
+			"--cn-domain", "cn.test",
+			"--nx-domain", "nx.test",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit 0 with NEG_CACHE_TTL=0 and 0-authority NODATA, got %d\nstdout=%s", code, stdout.String())
 		}
 	})
 
@@ -1576,6 +1640,10 @@ func parseQuestion(req []byte) (string, probe.QType, bool) {
 }
 
 func buildDNSReply(req []byte, rcode probe.Rcode, answers []mockRR) []byte {
+	return buildDNSReplyWithAuthoritySOA(req, rcode, answers, "")
+}
+
+func buildDNSReplyWithAuthoritySOA(req []byte, rcode probe.Rcode, answers []mockRR, soaMName string) []byte {
 	if len(req) < 17 {
 		return nil
 	}
@@ -1593,11 +1661,14 @@ func buildDNSReply(req []byte, rcode probe.Rcode, answers []mockRR) []byte {
 	}
 	question := req[12 : pos+4]
 
-	resp := make([]byte, 12, 12+len(question)+32)
+	resp := make([]byte, 12, 12+len(question)+64)
 	copy(resp[0:2], req[0:2])
 	binary.BigEndian.PutUint16(resp[2:4], 0x8180|(uint16(rcode)&0x000f))
 	binary.BigEndian.PutUint16(resp[4:6], 1)
 	binary.BigEndian.PutUint16(resp[6:8], uint16(len(answers)))
+	if soaMName != "" {
+		binary.BigEndian.PutUint16(resp[8:10], 1)
+	}
 	resp = append(resp, question...)
 	for _, rr := range answers {
 		resp = append(resp, 0xc0, 0x0c)
@@ -1606,6 +1677,31 @@ func buildDNSReply(req []byte, rcode probe.Rcode, answers []mockRR) []byte {
 		resp = binary.BigEndian.AppendUint32(resp, rr.ttl)
 		resp = binary.BigEndian.AppendUint16(resp, uint16(len(rr.rdata)))
 		resp = append(resp, rr.rdata...)
+	}
+	if soaMName != "" {
+		var rdata []byte
+		for _, label := range strings.Split(strings.TrimSuffix(soaMName, "."), ".") {
+			rdata = append(rdata, byte(len(label)))
+			rdata = append(rdata, label...)
+		}
+		rdata = append(rdata, 0)
+		for _, label := range []string{"hostmaster", "sodadns", "invalid"} {
+			rdata = append(rdata, byte(len(label)))
+			rdata = append(rdata, label...)
+		}
+		rdata = append(rdata, 0)
+		rdata = binary.BigEndian.AppendUint32(rdata, 1)
+		rdata = binary.BigEndian.AppendUint32(rdata, 3600)
+		rdata = binary.BigEndian.AppendUint32(rdata, 600)
+		rdata = binary.BigEndian.AppendUint32(rdata, 86400)
+		rdata = binary.BigEndian.AppendUint32(rdata, 300)
+
+		resp = append(resp, 0xc0, 0x0c)
+		resp = binary.BigEndian.AppendUint16(resp, uint16(probe.TypeSOA))
+		resp = binary.BigEndian.AppendUint16(resp, 1)
+		resp = binary.BigEndian.AppendUint32(resp, 300)
+		resp = binary.BigEndian.AppendUint16(resp, uint16(len(rdata)))
+		resp = append(resp, rdata...)
 	}
 	return resp
 }

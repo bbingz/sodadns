@@ -374,6 +374,7 @@ func (w *customWatcher) runPass(ctx context.Context, trigger string, immediate b
 }
 
 func (w *customWatcher) resetBackoffForImmediateReload() {
+	clear(w.hasLastStat)
 	clear(w.retryAt)
 	clear(w.retryBackoff)
 	clear(w.lastRetrySnap)
@@ -922,7 +923,11 @@ func (w *customWatcher) reloadOxiDNSProviders(ctx context.Context, items []chang
 		w.apiMu.Lock()
 		status, reloadErr := reloadOxiDNSProvider(reloadCtx, w.httpClient, w.cfg, baseURL, item.target.providerTag)
 		if reloadErr != nil {
-			_ = render.RollbackProviderFile(w.cfg, item.target.name)
+			if rbErr := render.RollbackProviderFile(w.cfg, item.target.name); rbErr == nil && status == 0 && ctx.Err() == nil {
+				rbCtx, rbCancel := context.WithTimeout(ctx, w.reloadTimeout)
+				_, _ = reloadOxiDNSProvider(rbCtx, w.httpClient, w.cfg, baseURL, item.target.providerTag)
+				rbCancel()
+			}
 		}
 		w.apiMu.Unlock()
 
@@ -1076,7 +1081,7 @@ func (w *customWatcher) applyStagedOxiDNSLocked(
 		reloadAttempted = true
 		status, body, err := doOxiDNSAPIRequest(reloadCtx, w.httpClient, w.cfg, http.MethodPost, baseURL+"/api/reload")
 		if err != nil {
-			_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
+			w.rollbackAndResyncOxiDNSLocked(ctx, baseURL, err)
 			if ctx.Err() != nil {
 				return false
 			}
@@ -1097,7 +1102,7 @@ func (w *customWatcher) applyStagedOxiDNSLocked(
 		}
 		if status == http.StatusAccepted {
 			if err := w.confirmAsyncReload(reloadCtx, baseURL, beforeStatus, hasBefore); err != nil {
-				_ = render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML)
+				w.rollbackAndResyncOxiDNSLocked(ctx, baseURL, err)
 				if ctx.Err() != nil {
 					return false
 				}
@@ -1154,6 +1159,75 @@ func (w *customWatcher) applyStagedOxiDNSLocked(
 	}
 	w.logf("restarted oxidns with updated config")
 	return true
+}
+
+func (w *customWatcher) rollbackAndResyncOxiDNSLocked(ctx context.Context, baseURL string, cause error) {
+	if rbErr := render.RollbackOxiDNS(w.cfg, w.paths.OxiDNSYAML); rbErr != nil {
+		if ctx.Err() == nil {
+			w.logf("warning: failed to roll back oxidns files after %v: %v", cause, rbErr)
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	resyncErr := w.reapplyRolledBackOxiDNSLocked(ctx, baseURL)
+	if resyncErr == nil {
+		w.logf("reloaded previous oxidns config via /api/reload after rollback")
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if w.restartOxiCh != nil {
+		w.logf("rollback /api/reload failed (%v); restarting oxidns with previous config", resyncErr)
+		if rstErr := sendControlReq(ctx, w.restartOxiCh, false); rstErr != nil && ctx.Err() == nil {
+			w.logf("warning: oxidns restart after rollback reload failure failed: %v", rstErr)
+		}
+		return
+	}
+	w.logf("warning: rollback /api/reload failed: %v", resyncErr)
+}
+
+func (w *customWatcher) reapplyRolledBackOxiDNSLocked(ctx context.Context, baseURL string) error {
+	rbCtx, rbCancel := context.WithTimeout(ctx, w.reloadTimeout)
+	defer rbCancel()
+
+	pollStep := asyncReloadPollStep
+	if w.reloadSettle > 0 && w.reloadSettle < pollStep {
+		pollStep = w.reloadSettle
+	}
+
+	for {
+		if err := rbCtx.Err(); err != nil {
+			return err
+		}
+		beforeStatus, hasBefore := w.fetchReloadStatus(rbCtx, baseURL)
+		if hasBefore && (beforeStatus.Pending || beforeStatus.InProgress) {
+			if !sleepContext(rbCtx, pollStep) {
+				return rbCtx.Err()
+			}
+			continue
+		}
+
+		status, body, err := doOxiDNSAPIRequest(rbCtx, w.httpClient, w.cfg, http.MethodPost, baseURL+"/api/reload")
+		if err != nil {
+			return err
+		}
+		if status == http.StatusConflict {
+			if !sleepContext(rbCtx, pollStep) {
+				return rbCtx.Err()
+			}
+			continue
+		}
+		if status < 200 || status >= 300 {
+			return fmt.Errorf("HTTP %d: %s", status, body)
+		}
+		if status == http.StatusAccepted {
+			return w.confirmAsyncReload(rbCtx, baseURL, beforeStatus, hasBefore)
+		}
+		return nil
+	}
 }
 
 func loadRulesGen(g *atomic.Uint64) uint64 {

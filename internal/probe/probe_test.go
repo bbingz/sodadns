@@ -1255,7 +1255,7 @@ func TestProbeReviewRegressions(t *testing.T) {
 				}
 				return buildMockResponse(req, RcodeServFail, nil)
 			}
-			if strings.HasSuffix(qname, ".invalid") {
+			if strings.HasPrefix(qname, "nx-probe-") {
 				return buildMockResponse(req, RcodeNXDomain, nil)
 			}
 			if qtype == TypeAAAA || qtype == TypeHTTPS {
@@ -1515,4 +1515,203 @@ func TestSameEndpoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func withAuthoritySOA(mname, rname string, ttl uint32) func([]byte) []byte {
+	return func(resp []byte) []byte {
+		mWire, err := encodeQName(mname)
+		if err != nil {
+			panic(err)
+		}
+		rWire, err := encodeQName(rname)
+		if err != nil {
+			panic(err)
+		}
+		rdata := make([]byte, 0, len(mWire)+len(rWire)+20)
+		rdata = append(rdata, mWire...)
+		rdata = append(rdata, rWire...)
+		rdata = binary.BigEndian.AppendUint32(rdata, 1)
+		rdata = binary.BigEndian.AppendUint32(rdata, 3600)
+		rdata = binary.BigEndian.AppendUint32(rdata, 600)
+		rdata = binary.BigEndian.AppendUint32(rdata, 86400)
+		rdata = binary.BigEndian.AppendUint32(rdata, ttl)
+
+		nsCount := binary.BigEndian.Uint16(resp[8:10])
+		binary.BigEndian.PutUint16(resp[8:10], nsCount+1)
+		resp = append(resp, 0xc0, 0x0c)
+		resp = binary.BigEndian.AppendUint16(resp, uint16(TypeSOA))
+		resp = binary.BigEndian.AppendUint16(resp, classIN)
+		resp = binary.BigEndian.AppendUint32(resp, ttl)
+		resp = binary.BigEndian.AppendUint16(resp, uint16(len(rdata)))
+		resp = append(resp, rdata...)
+		return resp
+	}
+}
+
+func TestSelfTestHardeningRegressions(t *testing.T) {
+	t.Run("quick_mode_rejects_nxdomain_and_empty_noerror", func(t *testing.T) {
+		loopbackIP := netip.MustParseAddr("127.0.0.1").As4()
+		for _, tc := range []struct {
+			name    string
+			rcode   Rcode
+			answers []mockRR
+			wantOK  bool
+		}{
+			{name: "nxdomain_fails", rcode: RcodeNXDomain, answers: nil, wantOK: false},
+			{name: "empty_noerror_fails", rcode: RcodeNoError, answers: nil, wantOK: false},
+			{name: "answered_noerror_passes", rcode: RcodeNoError, answers: []mockRR{{nameCompressed: true, qtype: TypeA, ttl: 60, rdata: loopbackIP[:]}}, wantOK: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := startMockDNSServer(t, false, func(req []byte) []byte {
+					return buildMockResponse(req, tc.rcode, tc.answers)
+				})
+				rep := RunSelfTest(context.Background(), SelfTestOptions{
+					TargetAddr: srv.addr,
+					Quick:      true,
+					CNDomain:   "localhost.",
+					Timeout:    2 * time.Second,
+				})
+				if rep.Passed != tc.wantOK {
+					t.Fatalf("Quick Passed=%v, want %v:\n%s", rep.Passed, tc.wantOK, rep.FormatText())
+				}
+			})
+		}
+	})
+
+	t.Run("default_nx_probe_avoids_local_invalid_zone", func(t *testing.T) {
+		cnIP := netip.MustParseAddr("220.181.38.148").As4()
+		var (
+			mu      sync.Mutex
+			nxNames []string
+		)
+		srv := startMockDNSServer(t, true, func(req []byte) []byte {
+			qname, qtype, _ := parseMockQuestion(req)
+			if strings.HasPrefix(qname, "nx-probe-") {
+				mu.Lock()
+				nxNames = append(nxNames, qname)
+				mu.Unlock()
+				return buildMockResponse(req, RcodeNXDomain, nil)
+			}
+			if qtype == TypeA {
+				return buildMockResponse(req, RcodeNoError, []mockRR{{nameCompressed: true, qtype: TypeA, ttl: 60, rdata: cnIP[:]}})
+			}
+			return buildMockResponse(req, RcodeNoError, nil)
+		})
+		rep := RunSelfTest(context.Background(), SelfTestOptions{
+			TargetAddr: srv.addr,
+			CNDomain:   "www.baidu.com",
+			Timeout:    2 * time.Second,
+		})
+		if !rep.Passed {
+			t.Fatalf("expected PASS:\n%s", rep.FormatText())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(nxNames) < 2 {
+			t.Fatalf("expected 2 nx-probe queries, got %v", nxNames)
+		}
+		for _, n := range nxNames {
+			if strings.HasSuffix(n, ".invalid") {
+				t.Fatalf("default nx-probe domain %q must not use local .invalid zone", n)
+			}
+			if !strings.HasSuffix(n, ".example.com") {
+				t.Fatalf("default nx-probe domain %q expected .example.com suffix", n)
+			}
+		}
+	})
+
+	t.Run("blocked_qtype_distinguishes_synthetic_soa_from_upstream_nodata", func(t *testing.T) {
+		cnIP := netip.MustParseAddr("220.181.38.148").As4()
+		for _, tc := range []struct {
+			name            string
+			authSOA         string
+			expectSOA       string
+			expectNoAuth    bool
+			wantPolicyPass  bool
+			wantDetailMatch string
+		}{
+			{
+				name:            "synthetic_soa_matches",
+				authSOA:         "ns.sodadns.invalid.",
+				expectSOA:       DefaultSyntheticBlockedSOAMName,
+				wantPolicyPass:  true,
+				wantDetailMatch: "soa=ns.sodadns.invalid",
+			},
+			{
+				name:            "upstream_soa_rejected",
+				authSOA:         "dns.baidu.com.",
+				expectSOA:       DefaultSyntheticBlockedSOAMName,
+				wantPolicyPass:  false,
+				wantDetailMatch: "expected synthetic SOA ns.sodadns.invalid",
+			},
+			{
+				name:            "missing_soa_rejected_when_expected",
+				authSOA:         "",
+				expectSOA:       DefaultSyntheticBlockedSOAMName,
+				wantPolicyPass:  false,
+				wantDetailMatch: "expected synthetic SOA ns.sodadns.invalid",
+			},
+			{
+				name:            "neg_cache_zero_rejects_upstream_soa",
+				authSOA:         "dns.baidu.com.",
+				expectNoAuth:    true,
+				wantPolicyPass:  false,
+				wantDetailMatch: "expected 0 authority records",
+			},
+			{
+				name:            "neg_cache_zero_accepts_empty_no_authority",
+				authSOA:         "",
+				expectNoAuth:    true,
+				wantPolicyPass:  true,
+				wantDetailMatch: "authorities=0",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := startMockDNSServer(t, true, func(req []byte) []byte {
+					qname, qtype, _ := parseMockQuestion(req)
+					switch {
+					case strings.HasPrefix(qname, "nx-"):
+						return buildMockResponse(req, RcodeNXDomain, nil)
+					case qtype == TypeAAAA || qtype == TypeHTTPS:
+						if tc.authSOA != "" {
+							return buildMockResponse(req, RcodeNoError, nil, withAuthoritySOA(tc.authSOA, "hostmaster.example.", 300))
+						}
+						return buildMockResponse(req, RcodeNoError, nil)
+					default:
+						return buildMockResponse(req, RcodeNoError, []mockRR{{nameCompressed: true, qtype: TypeA, ttl: 60, rdata: cnIP[:]}})
+					}
+				})
+				rep := RunSelfTest(context.Background(), SelfTestOptions{
+					TargetAddr:               srv.addr,
+					CNDomain:                 "www.baidu.com",
+					NXDomain:                 "nx-test.example.com",
+					ExpectIPv6Blocked:        true,
+					ExpectHTTPSBlocked:       true,
+					ExpectBlockedSOAMName:    tc.expectSOA,
+					ExpectBlockedNoAuthority: tc.expectNoAuth,
+					Timeout:                  2 * time.Second,
+				})
+				if rep.Passed != tc.wantPolicyPass {
+					t.Fatalf("Passed=%v, want %v:\n%s", rep.Passed, tc.wantPolicyPass, rep.FormatText())
+				}
+				for _, cname := range []string{"ipv6_policy", "https_qtype_policy"} {
+					var found bool
+					for _, c := range rep.Checks {
+						if c.Name == cname {
+							found = true
+							if c.Passed != tc.wantPolicyPass {
+								t.Errorf("%s Passed=%v, want %v (%s)", cname, c.Passed, tc.wantPolicyPass, c.Detail)
+							}
+							if !strings.Contains(c.Detail, tc.wantDetailMatch) {
+								t.Errorf("%s Detail=%q, want substring %q", cname, c.Detail, tc.wantDetailMatch)
+							}
+						}
+					}
+					if !found {
+						t.Fatalf("missing check %s", cname)
+					}
+				}
+			})
+		}
+	})
 }
