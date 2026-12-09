@@ -2,6 +2,22 @@
 
 All notable changes to SodaDNS are documented in reverse chronological order.
 
+## 2026-12-09 (v0.2.6 security, reload-recovery, self-test, and release-gate hardening, Closes #26, #27, #28)
+
+- **Security Boundaries & Campus Preset Hardening (`internal/config/config.go`, `internal/config/config_test.go`, `deploy/docker-compose.campus.yaml`, `internal/supervisor/rules_updater.go`, `internal/supervisor/rules_updater_test.go`, Closes #26)**:
+  - Required non-empty `API_USER` and `API_PASS` in `deploy/docker-compose.campus.yaml` via Compose interpolation (`${API_USER:?...}` / `${API_PASS:?...}`) so `network_mode: host` deployments cannot start with an unauthenticated loopback control API, enabled `RULES_REQUIRE_CHECKSUM: "yes"` in the campus preset, and added a `DetectConfigWarnings` startup warning when `API_ENABLE=yes` runs unauthenticated on loopback.
+  - Rejected IPv4-mapped IPv6 CIDRs with prefix length `< 96` in `parseAllowClients` (preventing inputs like `::ffff:10.0.0.0/8` from silently widening into `::/8`).
+  - Enforced RFC 1929's `<= 255`-byte username and password limit in `parseSOCKS5Field` (covering both `SOCKS5` and `SOCKS5_FALLBACK`) with full redaction at config load time.
+  - Extended `redactUpstream`, `redactSOCKS5`, and `RedactSecretsInText` to mask multi-tenant DoH/DoT host subdomains (`*.cloudflare-gateway.com`, `*.dns.nextdns.io`, `*.dns.controld.com`, `*.d.adguard-dns.com`), percent-encoded `%40` credentials, and malformed `user:secret` authorities.
+  - Hardened `newRuleDownloadHTTPClientForProxy` `CheckRedirect` and direct `DialContext` to block cross-host link-local/metadata redirects (`169.254.0.0/16`, `fe80::/10`, unspecified) and block redirects from public rule URLs to non-public hosts or DNS-resolved private/loopback/CGNAT/ULA IPs while preserving explicit LAN mirrors and loopback tests.
+- **Hot-Reload Recovery & Self-Test Verification Hardening (`internal/supervisor/watch.go`, `internal/supervisor/supervisor_test.go`, `internal/probe/dnswire.go`, `internal/probe/selftest.go`, `internal/probe/probe_test.go`, `cmd/sodadns/main.go`, `cmd/sodadns/main_test.go`, `docker/Dockerfile`, `scripts/live-e2e.sh`, Closes #27)**:
+  - Cleared `customWatcher.hasLastStat` in `resetBackoffForImmediateReload()` so explicit `SIGHUP` / manual reloads always re-hash file bytes even when `(size, mtime)` is unchanged (`cp -p`, `rsync -t`, coarse filesystems).
+  - Added `rollbackAndResyncOxiDNSLocked` / `reapplyRolledBackOxiDNSLocked` after `RollbackOxiDNS` on post-send `/api/reload` transport errors or `confirmAsyncReload` failures (waiting for in-flight reload completion, re-applying `.prev` via `/api/reload`, and falling back to restarting OxiDNS from disk `.prev` if rollback reload also fails), plus bounded rollback provider reload on transport-uncertain provider failures.
+  - Required `RcodeNoError && AnswerCount > 0` in `checkQuickTarget` (`sodadns test --quick`), parsed Authority count and SOA MNAME in `internal/probe/dnswire.go` so `ipv6_policy` and `https_qtype_policy` verify SodaDNS's synthetic `$empty_nodata` signature (`ns.sodadns.invalid` when `NEG_CACHE_TTL > 0`, configurable via `--expect-blocked-soa`; `AuthorityCount == 0` when `NEG_CACHE_TTL=0`), moved default negative-cache probes from local `.invalid` to `nx-probe-<ns>.example.com`, raised `docker/Dockerfile` `HEALTHCHECK --timeout` to `6s`, and extended `scripts/live-e2e.sh` Stages 7 and 12.
+- **Release Workflow Gating & Documentation Accuracy (`scripts/docker-smoke.sh`, `.github/workflows/ci.yml`, `.github/workflows/release-docker.yml`, `SECURITY.md`, `README.md`, `README.zh-CN.md`, `defaults/unbound_custom.conf`, `MEMO.md`, Closes #28)**:
+  - Extracted shared container smoke tests into `scripts/docker-smoke.sh` (linted by `shellcheck`) and gated `.github/workflows/release-docker.yml` `build-and-push` behind `verify`, `live-e2e`, and `docker-smoke` (honoring `no-cache` on scheduled weekly builds).
+  - Updated `SECURITY.md`, `README.md`, `README.zh-CN.md`, and `defaults/unbound_custom.conf` to distinguish static binary SHA-256 pins from build-time `releases/latest` `.sha256sum` checks and runtime `RULES_REQUIRE_CHECKSUM`, document mandatory campus API auth, and clarify Unbound non-wildcard `local-data` (use `local-zone ... redirect` for wildcards) and slow cold-recursion overseas hedging.
+
 ## 2026-12-07 (README Highlights, PaoPaoDNS comparison, and v0.2.5 live production failover telemetry refresh)
 
 - **Bilingual README Showcase Refresh (`README.md`, `README.zh-CN.md`, `MEMO.md`)**:

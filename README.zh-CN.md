@@ -26,7 +26,7 @@ SodaDNS 是原版 `kkkgo/PaoPaoDNS`（最后代码提交于 `2024-08-28`）的 G
 
 - **双进程极简架构**：Rust 热路径（`oxidns`）+ 本地根递归（`unbound`），由纯标准库 Go 控制器（`sodadns`）统一托管；多架构 Alpine 3.22 镜像（`linux/amd64`、`linux/arm64`）约 70 MB，附带 SBOM 与 provenance 证明。
 - **高吞吐与低长尾延迟**：容器压测 `96.1k QPS`（`p50 0.208 ms`，零错误）；16.5h 跨夜高并发现网实测（前置 AdGuardHome，累计 1,544 万前端 / 625 万 SodaDNS 查询）开启 `SERVE_EXPIRED_CLIENT_TIMEOUT=0` 后，跨夜唤醒 `p50` 仅 `0.69 ms`（2,674/2,674 全部 `<= 45 ms`），晚高峰过期重复 `A` `p50` 从 `59.45 ms` 降至 `1.05 ms`（降幅 `56×`），`lazy_refresh` 成功率 `99.9998%`，峰值 RSS 锁死 `476.4 MiB` 零泄漏，外网探针 0 失败。
-- **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、完整 RFC1918/CGNAT `100.64.0.0/10`/环回/链路本地/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的权威 `local-zone` 与全量 `local-data` 覆盖）、可选 `PTR_LOCAL_ONLY=yes` 公网反向查询本地收敛、本地 `NXDOMAIN` 与 `NODATA` 均严格留在本地，永不泄露至境外上游；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
+- **隐私优先的分流顺序**：本地域（`*.lan`、`*.local`、`home.arpa`、`invalid`、`internal`、完整 RFC1918/CGNAT `100.64.0.0/10`/环回/链路本地/ULA 反向区，以及从 `unbound_custom.conf` 自动提取的权威 `local-zone` 与精确 `local-data` 覆盖）、可选 `PTR_LOCAL_ONLY=yes` 公网反向查询本地收敛，以及本地返回的 `NXDOMAIN`/`NODATA` 均严格留在本地（未分类域名的慢冷递归超时对冲除外）；`geoip_cn` 严格仅匹配 `["cn"]`（不含 `"private"`），防止私网 IP 污染。
 - **原生无锁 SOCKS5 主动熔断高可用（`SOCKS5_FALLBACK`）**：无需额外部署宿主机代理负载均衡器，支持跨节点交叉主备 SOCKS5（含 `@`/`:`/`/`/`,` 密码全链路脱敏）。配合 `API_ENABLE=yes` 时，Go 监控器每 `5s` 做轻量 RFC 1928/1929 握手探活（零外网流量）并通过 OxiDNS 原生无锁 `MatcherRuntimeControl`（单次 `AtomicU8` 写入、零 `/api/reload`、零清缓存、零 Go 数据面代理）直切备代理，现网隔离实测主代理失联 `2s` 自动熔断、海外冷查降至 **`70.3 ms`**（较阈值对冲提速 **`22.4×`**），支持 `/api/reload` 与原地 `/api/restart` 自动对齐、`3` 次健康（`15s`）防抖回切，并与规则更新器及 `status.json`（`socks5_active`）共享状态。
 - **确定性校验护栏、只读预检与 LKG 自愈**：永不覆盖 `/data/custom/*`。`sodadns render --validate` 对 `DATA_DIR` 与 `RUN_DIR` 均严格只读（可直接用于 `/data:ro` 升级前预检）；自定义规则热重载（`WATCH_CUSTOM=yes` 或 `SIGHUP`）与 Go 托管规则更新（`UPDATE` 叠加主机错峰 `UPDATE_JITTER` 或 `SIGUSR1`）均先在临时目录经 `unbound-checkconf`、`oxidns check`、`.sha256sum` + `oxidns export-dat` 与独立环回 `oxidns start` 干跑校验再持 `apiMu` 原子晋升，失败回滚 `.prev`，损坏重启自动回退 `/data/.sodadns-lkg/custom/`。
 - **默认最小权限与 HA 就绪**：以非 root 用户 `sodadns`（`10001:10001`）运行，仅授予 `NET_BIND_SERVICE`（`cap_drop: [ALL]`）；默认内网 `ALLOW_CLIENTS`；支持多地址 `LISTEN_ADDR`；非环回 `API_LISTEN` 强制 Basic Auth；启动 `t=0` 即写入零空转写盘的 `${RUN_DIR}/status.json`（`sodadns status --json`，含实时 `swap_current_bytes` 与 `socks5_active`）并内置 `sodadns test --json`。
@@ -137,7 +137,7 @@ docker exec sodadns sodadns test
 
 ### 方式二：Docker Compose（高并发 / 校园网 / AdGuardHome 上游预设）
 
-使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（预设 `nofile=65536`、`mem_limit: 8g`、`memswap_limit: 8g`、`stop_grace_period: 20s`、`CNFALL=no`、`PTR_LOCAL_ONLY=yes`、`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`，并开启环回 Prometheus `/api/metrics` 与可选 `SOCKS5` + `SOCKS5_FALLBACK` 主动熔断代理）：
+使用 [`deploy/docker-compose.campus.yaml`](deploy/docker-compose.campus.yaml)（预设 `nofile=65536`、`mem_limit: 8g`、`memswap_limit: 8g`、`stop_grace_period: 20s`、`CNFALL=no`、`PTR_LOCAL_ONLY=yes`、`RULES_REQUIRE_CHECKSUM=yes`、`MIN_TTL=30`、`MAX_TTL=600`、`NEG_CACHE_TTL=300`、`LAZY_CACHE_TTL=300`、`SERVE_EXPIRED_TTL=86400`、`SERVE_EXPIRED_CLIENT_TIMEOUT=0`，强制要求配置 `API_USER`/`API_PASS` 保护环回控制面与 Prometheus `/api/metrics`，并支持可选 `SOCKS5` + `SOCKS5_FALLBACK` 主动熔断代理）：
 
 ```sh
 LISTEN_ADDR=192.168.1.2 API_USER=admin API_PASS=change-me \
@@ -211,7 +211,7 @@ mkdir -p ./data && chown -R 10001:10001 ./data
   # CNAME 重定向
   alias.example@@target.example
   ```
-- **`unbound_custom.conf`**（经 Unbound `include-toplevel:` 引入，每个块需自带节头；其中的 `forward-zone`/`stub-zone`/`auth-zone`、权威/拦截型 `local-zone`（`static`/`redirect`/`inform_redirect`/`deny`/`refuse`/`inform_deny`/`always_*`）与全量 `local-data` 覆盖都会自动提取进 OxiDNS `local_domains`，避免内网、公网 IP 静态覆盖或本地拦截区外泄或被 `!geoip:cn` 丢弃；根域 `"."` 及被后续 `transparent`/`typetransparent`/`inform` 覆写的区域不会误提取）：
+- **`unbound_custom.conf`**（经 Unbound `include-toplevel:` 引入，每个块需自带节头；其中的 `forward-zone`/`stub-zone`/`auth-zone`、权威/拦截型 `local-zone`（`static`/`redirect`/`inform_redirect`/`deny`/`refuse`/`inform_deny`/`always_*`）与精确 `local-data` 覆盖都会自动提取进 OxiDNS `local_domains`，避免内网、公网 IP 静态覆盖或本地拦截区外泄或被 `!geoip:cn` 丢弃；Unbound `local-data` 不展开 `*` 通配符，如需本地域通配解析请使用 `local-zone: "<domain>." redirect`；根域 `"."` 及被后续 `transparent`/`typetransparent`/`inform` 覆写的区域不会误提取）：
   ```conf
   server:
     private-domain: "corp.internal"

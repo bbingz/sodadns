@@ -2,6 +2,13 @@
 
 ## Changelog Memo
 
+### 2026-12-09
+
+- [修复] 完成 Grok 独立审计复核与 `v0.2.6` 全量加固（Closes #26、#27、#28；经本地真实 Unbound 1.26.2 实测否决“通配 `local-data` 漏提取”误报并仅作文档澄清）：
+  - `#26`：`deploy/docker-compose.campus.yaml` 强制要求 `API_USER`/`API_PASS`（`${VAR:?...}`）并启用 `RULES_REQUIRE_CHECKSUM=yes`；`DetectConfigWarnings` 对无鉴权环回 `API_ENABLE=yes` 告警；`parseAllowClients` 拒绝 `<96` 位 IPv4-mapped IPv6 CIDR；`parseSOCKS5Field` 在加载期拦截超 255 字节 SOCKS5 凭据；补齐多租户 DoH/DoT 子域（`*.cloudflare-gateway.com` 等）与 `%40`/畸形 `user:secret` 脱敏；规则下载器拦截跨主机链路本地/元数据重定向及公网源到非公网目标（含 DNS 解析直连）的 SSRF 重定向。
+  - `#27`：`SIGHUP`/手动重载清空 `hasLastStat` 强制按内容哈希检测；`/api/reload` 传输失败或异步确认失败回滚 `.prev` 后自动向运行态 OxiDNS 重载 `.prev`（失败回退受控重启）；`sodadns test --quick` 要求 `NOERROR` 且 `AnswerCount > 0`、`ipv6_policy`/`https_qtype_policy` 核验合成 SOA `ns.sodadns.invalid`（`NEG_CACHE_TTL=0` 核验 `authorities=0`，支持 `--expect-blocked-soa` 覆盖）、默认负缓存探针迁出 `.invalid` 至 `.example.com`；`Dockerfile` `HEALTHCHECK --timeout` 提升至 `6s` 并更新 `live-e2e.sh` Stage 7/12。
+  - `#28`：抽离共享 `scripts/docker-smoke.sh`，在 `release-docker.yml` 发布前补齐 `live-e2e` 与 `docker-smoke` 门禁（周度 `no-cache` 构建同步验收）；修正 `SECURITY.md`、中英文 README 与 `defaults/unbound_custom.conf` 口径。详见 [CHANGELOG.md](./CHANGELOG.md)。
+
 ### 2026-12-07
 
 - [变更] 刷新中英文 README（`README.md`、`README.zh-CN.md`）顶部核心特性、PaoPaoDNS 对比表与高并发预设说明，并补充脱敏后的 `v0.2.5` 双生产节点交叉主备与隔离主动熔断实测数据（`2s` 熔断、海外冷查 `70.3 ms` 较 `v0.2.4` 降 `22.4×`、`forward_overseas=0`、`POST /api/restart` `<= 8s` 自愈、`status.json` 零空闲写盘、零凭据泄露）。详见 [CHANGELOG.md](./CHANGELOG.md)。
