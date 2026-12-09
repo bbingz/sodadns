@@ -2736,3 +2736,192 @@ func TestSOCKS5FallbackConfigAndWarnings(t *testing.T) {
 		}
 	})
 }
+
+func TestAuditHardeningConfigRegressions(t *testing.T) {
+	t.Run("reject_short_ipv4_mapped_ipv6_allow_clients_cidr", func(t *testing.T) {
+		for _, bad := range []string{
+			"::ffff:10.0.0.0/8",
+			"::ffff:0.0.0.0/1",
+			"::ffff:192.168.1.0/24",
+			"::ffff:10.0.0.0/95",
+		} {
+			_, err := config.LoadFromEnv(envMap(map[string]string{
+				"ALLOW_CLIENTS": bad,
+			}), defaultLinuxRes)
+			assertValidationField(t, err, "ALLOW_CLIENTS")
+		}
+
+		cfg, err := config.LoadFromEnv(envMap(map[string]string{
+			"ALLOW_CLIENTS": "::ffff:10.0.0.0/104,::ffff:0.0.0.0/96",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("valid >=96 v4-mapped CIDRs failed: %v", err)
+		}
+		want := []string{"10.0.0.0/8", "0.0.0.0/0"}
+		if !reflect.DeepEqual(cfg.AllowClients, want) {
+			t.Fatalf("AllowClients = %v, want %v", cfg.AllowClients, want)
+		}
+	})
+
+	t.Run("reject_overlong_socks5_credentials_at_load_and_redact", func(t *testing.T) {
+		longUser := strings.Repeat("u", 256)
+		longPass := "SECRETPASS_" + strings.Repeat("p", 245)
+		ok255 := strings.Repeat("a", 255)
+
+		cfg, err := config.LoadFromEnv(envMap(map[string]string{
+			"SOCKS5":          ok255 + ":" + ok255 + "@198.51.100.1:1080",
+			"SOCKS5_FALLBACK": ok255 + ":" + ok255 + "@198.51.100.2:1080",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("255-byte SOCKS5 credentials should be accepted: %v", err)
+		}
+		if cfg.SOCKS5 == "" || cfg.SOCKS5Fallback == "" {
+			t.Fatalf("expected non-empty parsed SOCKS5 fields")
+		}
+
+		cases := []struct {
+			name   string
+			env    map[string]string
+			field  string
+			secret string
+		}{
+			{
+				name:   "primary_user_256",
+				env:    map[string]string{"SOCKS5": longUser + ":pass@198.51.100.1:1080"},
+				field:  "SOCKS5",
+				secret: longUser,
+			},
+			{
+				name:   "primary_pass_256",
+				env:    map[string]string{"SOCKS5": "alice:" + longPass + "@198.51.100.1:1080"},
+				field:  "SOCKS5",
+				secret: "SECRETPASS_",
+			},
+			{
+				name: "fallback_pass_256",
+				env: map[string]string{
+					"SOCKS5":          "198.51.100.1:1080",
+					"SOCKS5_FALLBACK": "socks5://bob:" + longPass + "@198.51.100.2:1080",
+				},
+				field:  "SOCKS5_FALLBACK",
+				secret: "SECRETPASS_",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := config.LoadFromEnv(envMap(tc.env), defaultLinuxRes)
+				assertValidationField(t, err, tc.field)
+				if strings.Contains(err.Error(), tc.secret) {
+					t.Fatalf("%s leaked secret in validation error: %v", tc.field, err)
+				}
+			})
+		}
+	})
+
+	t.Run("redact_tenant_hostnames_and_percent_encoded_at", func(t *testing.T) {
+		cases := []struct {
+			in      string
+			secrets []string
+			wantSub string
+		}{
+			{
+				in:      "https://gw-secret-99.cloudflare-gateway.com/dns-query",
+				secrets: []string{"gw-secret-99"},
+				wantSub: "https://***.cloudflare-gateway.com/dns-query",
+			},
+			{
+				in:      "tls://gw-secret-99.cloudflare-gateway.com:853",
+				secrets: []string{"gw-secret-99"},
+				wantSub: "tls://***.cloudflare-gateway.com:853",
+			},
+			{
+				in:      "https://profile123.dns.nextdns.io/dns-query",
+				secrets: []string{"profile123"},
+				wantSub: "https://***.dns.nextdns.io/dns-query",
+			},
+			{
+				in:      "https://acct77.dns.controld.com/dns-query",
+				secrets: []string{"acct77"},
+				wantSub: "https://***.dns.controld.com/dns-query",
+			},
+			{
+				in:      "https://dev42.d.adguard-dns.com/dns-query",
+				secrets: []string{"dev42"},
+				wantSub: "https://***.d.adguard-dns.com/dns-query",
+			},
+			{
+				in:      "https://user:SEKRIT%40dns.example/dns-query",
+				secrets: []string{"SEKRIT", "user:"},
+				wantSub: "https://***@dns.example/dns-query",
+			},
+			{
+				in:      "socks5://user:SEKRIT%40proxy.example:1080",
+				secrets: []string{"SEKRIT", "user:"},
+				wantSub: "socks5://***@proxy.example:1080",
+			},
+		}
+		for _, tc := range cases {
+			got := config.RedactUpstreamValue(tc.in)
+			for _, sec := range tc.secrets {
+				if strings.Contains(got, sec) {
+					t.Errorf("RedactUpstreamValue(%q) = %q leaked %q", tc.in, got, sec)
+				}
+			}
+			if !strings.Contains(got, tc.wantSub) {
+				t.Errorf("RedactUpstreamValue(%q) = %q, want substring %q", tc.in, got, tc.wantSub)
+			}
+		}
+
+		// Public non-tenant hosts must stay intact.
+		for _, pub := range []string{
+			"https://cloudflare-dns.com/dns-query",
+			"https://dns.google/dns-query",
+			"https://unfiltered.adguard-dns.com/dns-query",
+		} {
+			if got := config.RedactUpstreamValue(pub); got != pub {
+				t.Errorf("RedactUpstreamValue(%q) = %q, want unchanged", pub, got)
+			}
+		}
+
+		// RedactSecretsInText catches percent-encoded %40 and bare tenant hostnames too.
+		text := `dial tcp gw-secret-99.cloudflare-gateway.com:443 failed via user:SEKRIT%40proxy.example:1080 and socks5://u:PASS%4010.0.0.1:1080`
+		redacted := config.RedactSecretsInText(text)
+		for _, sec := range []string{"gw-secret-99", "SEKRIT", "PASS"} {
+			if strings.Contains(redacted, sec) {
+				t.Errorf("RedactSecretsInText leaked %q in %q", sec, redacted)
+			}
+		}
+		if !strings.Contains(redacted, "***.cloudflare-gateway.com:443") {
+			t.Errorf("RedactSecretsInText did not mask bare gateway hostname: %q", redacted)
+		}
+	})
+
+	t.Run("warn_unauthenticated_loopback_api_enable", func(t *testing.T) {
+		cfgNoAuth, err := config.LoadFromEnv(envMap(map[string]string{
+			"API_ENABLE": "yes",
+			"API_LISTEN": "127.0.0.1:9199",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		warns := strings.Join(config.DetectConfigWarnings(cfgNoAuth), "\n")
+		if !strings.Contains(warns, "API_USER") || !strings.Contains(warns, "loopback") {
+			t.Fatalf("expected loopback unauthenticated API warning, got %q", warns)
+		}
+
+		cfgAuth, err := config.LoadFromEnv(envMap(map[string]string{
+			"API_ENABLE": "yes",
+			"API_LISTEN": "127.0.0.1:9199",
+			"API_USER":   "admin",
+			"API_PASS":   "secret",
+		}), defaultLinuxRes)
+		if err != nil {
+			t.Fatalf("unexpected error with auth: %v", err)
+		}
+		for _, w := range config.DetectConfigWarnings(cfgAuth) {
+			if strings.Contains(w, "API_USER") {
+				t.Fatalf("unexpected loopback API auth warning when credentials are set: %q", w)
+			}
+		}
+	})
+}

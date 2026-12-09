@@ -45,6 +45,7 @@ services:
       PTR_LOCAL_ONLY: "yes"
       DNSSEC: "no"
       UPDATE: weekly
+      RULES_REQUIRE_CHECKSUM: "yes"
       WATCH_CUSTOM: "yes"
       MIN_TTL: "30"
       MAX_TTL: "600"
@@ -59,9 +60,9 @@ services:
       API_ENABLE: "yes"
       API_LISTEN: "127.0.0.1:9199"
       API_WEBUI: "no"
-      # Recommended on shared network_mode: host servers so co-located services cannot access the loopback API unauthenticated.
-      API_USER: "${API_USER:-}"
-      API_PASS: "${API_PASS:-}"
+      # Required on network_mode: host so co-located host processes cannot access the loopback control API unauthenticated.
+      API_USER: "${API_USER:?set API_USER in .env or environment for host-network API auth}"
+      API_PASS: "${API_PASS:?set API_PASS in .env or environment for host-network API auth}"
       SOCKS5: "${SOCKS5:-}"
       # Optional backup SOCKS5 proxy for cross-node HA (requires SOCKS5; prefer IP literals).
       # With API_ENABLE=yes (enabled above), sodadns actively probes primary (5s handshake) and flips OxiDNS's lock-free socks5_use_backup matcher (zero reload/cache flush) so tripped outages route straight to backup; fallback_overseas hedges the brief detection window.
